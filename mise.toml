@@ -1,0 +1,33 @@
+[tools]
+rust = "stable"
+
+[tasks.dev]
+description = "Run ethyr in development mode"
+run = "cargo run"
+
+[tasks.check]
+description = "Type-check the workspace"
+run = "cargo check --all-targets"
+
+[tasks.test]
+description = "Run unit and integration tests"
+run = "cargo test"
+
+[tasks.lint]
+description = "Run clippy and rustfmt check"
+run = """
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+"""
+
+[tasks.fmt]
+description = "Format Rust source files"
+run = "cargo fmt --all"
+
+[tasks.build]
+description = "Build optimized release binary"
+run = "cargo build --release"
+
+[tasks.install]
+description = "Install ethyr binary into ~/.cargo/bin"
+run = "cargo install --path ."
