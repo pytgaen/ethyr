@@ -56,6 +56,7 @@ pub fn parse_config_str(
 
     let mut current_blocks: Vec<SshHost> = Vec::new();
     let mut pending_tags: Vec<String> = Vec::new();
+    let mut pending_dir: Option<String> = None;
     let mut pending_notes: Vec<String> = Vec::new();
     let mut pending_pinned = false;
     let mut in_match_block = false;
@@ -69,6 +70,7 @@ pub fn parse_config_str(
             // Blank line breaks association of leading metadata/note comments outside a host block
             if current_blocks.is_empty() {
                 pending_tags.clear();
+                pending_dir = None;
                 pending_notes.clear();
                 pending_pinned = false;
             }
@@ -82,6 +84,7 @@ pub fn parse_config_str(
             if !current_blocks.is_empty() && (saw_blank || !is_indented) {
                 finalize_blocks(&mut current_blocks, idx, &mut hosts);
                 pending_tags.clear();
+                pending_dir = None;
                 pending_notes.clear();
                 pending_pinned = false;
             }
@@ -100,6 +103,16 @@ pub fn parse_config_str(
                             if !host.tags.contains(tag) {
                                 host.tags.push(tag.clone());
                             }
+                        }
+                    }
+                }
+            } else if let Some(dir) = parse_dir_comment(comment) {
+                if current_blocks.is_empty() {
+                    pending_dir = Some(dir);
+                } else {
+                    for host in &mut current_blocks {
+                        if host.landing_dir.is_none() {
+                            host.landing_dir = Some(dir.clone());
                         }
                     }
                 }
@@ -130,6 +143,7 @@ pub fn parse_config_str(
                 includes.push(token.trim_matches('"').to_string());
             }
             pending_tags.clear();
+            pending_dir = None;
             pending_notes.clear();
             pending_pinned = false;
             continue;
@@ -139,6 +153,7 @@ pub fn parse_config_str(
             finalize_blocks(&mut current_blocks, idx, &mut hosts);
             in_match_block = true;
             pending_tags.clear();
+            pending_dir = None;
             pending_notes.clear();
             pending_pinned = false;
             continue;
@@ -156,6 +171,10 @@ pub fn parse_config_str(
                         if !pending_tags.contains(&t) {
                             pending_tags.push(t);
                         }
+                    }
+                } else if let Some(dir) = parse_dir_comment(c) {
+                    if pending_dir.is_none() {
+                        pending_dir = Some(dir);
                     }
                 } else if !c.is_empty() && pending_notes.is_empty() {
                     pending_notes.push(c.to_string());
@@ -184,6 +203,7 @@ pub fn parse_config_str(
                     proxy_jump: None,
                     forwards: Vec::new(),
                     tags: pending_tags.clone(),
+                    landing_dir: pending_dir.clone(),
                     note: note.clone(),
                     pinned: pending_pinned,
                     extra_options: Vec::new(),
@@ -201,6 +221,7 @@ pub fn parse_config_str(
             }
 
             pending_tags.clear();
+            pending_dir = None;
             pending_notes.clear();
             pending_pinned = false;
             continue;
@@ -360,6 +381,20 @@ pub(crate) fn parse_tags_comment(comment: &str) -> Option<Vec<String>> {
         .map(ToString::to_string)
         .collect();
     if tags.is_empty() { None } else { Some(tags) }
+}
+
+pub(crate) fn parse_dir_comment(comment: &str) -> Option<String> {
+    let lower = comment.to_ascii_lowercase();
+    let rest = if lower.starts_with("dir:") {
+        &comment[4..]
+    } else if lower.starts_with("ethyr-dir:") {
+        &comment[10..]
+    } else {
+        return None;
+    };
+    super::validate_landing_dir(rest)
+        .ok()
+        .map(ToString::to_string)
 }
 
 pub(crate) fn parse_pinned_comment(comment: &str) -> Option<bool> {
@@ -553,5 +588,31 @@ Host gitlab.com
         );
         assert_eq!(hosts[1].note.as_deref(), Some("Gitlab"));
         assert_eq!(hosts[1].tags, vec!["git", "work"]);
+    }
+
+    #[test]
+    fn parses_landing_dir_with_spaces_apostrophes_and_tilde_preserving_neighbors() {
+        let cfg = r#"
+# tags: prod, web
+# dir: /srv/my app's dir
+Host api-prod
+    HostName 192.0.2.10
+    User deploy
+
+# dir: ~/work/project
+Host dev-box
+    HostName 192.0.2.20
+    RemoteCommand tmux attach
+"#;
+        let (hosts, _) = parse_config_str(cfg, Path::new("/tmp/config"), false);
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].alias, "api-prod");
+        assert_eq!(hosts[0].tags, vec!["prod", "web"]);
+        assert_eq!(hosts[0].landing_dir.as_deref(), Some("/srv/my app's dir"));
+        assert!(!hosts[0].has_remote_command());
+
+        assert_eq!(hosts[1].alias, "dev-box");
+        assert_eq!(hosts[1].landing_dir.as_deref(), Some("~/work/project"));
+        assert!(hosts[1].has_remote_command());
     }
 }

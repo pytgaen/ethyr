@@ -1,6 +1,6 @@
 use std::env;
 use std::path::Path;
-use std::process::{Command as StdCommand, ExitStatus, Stdio};
+use std::process::{Command as StdCommand, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -43,12 +43,22 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 /// Build the remote shell command that attaches/creates `session` via `tmux`,
-/// falling back gracefully to an interactive login shell if `tmux` is not installed.
-pub fn build_remote_attach_cmd(session: &str) -> String {
+/// applying an optional `landing_dir` ONLY when creating a new tmux session
+/// (tmux `-c` preserves the working directory of existing sessions per Spec §5).
+/// Falls back gracefully to an interactive login shell if `tmux` is not installed.
+pub fn build_remote_attach_cmd(session: &str, landing_dir: Option<&str>) -> String {
     let q = shell_quote(session);
-    format!(
-        "if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {q}; else exec \"${{SHELL:-/bin/sh}}\" -l; fi"
-    )
+    if let Some(dir) = landing_dir {
+        let dir_expr = crate::ssh::session::shell_dir_expr(dir);
+        let raw_q = shell_quote(dir);
+        format!(
+            "target_dir={dir_expr}; if [ ! -d \"$target_dir\" ]; then printf 'ethyr: warning: landing directory not accessible: %s (falling back to $HOME)\\n' {raw_q} >&2; target_dir=\"$HOME\"; fi; if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {q} -c \"$target_dir\"; else cd \"$target_dir\" 2>/dev/null || true; exec \"${{SHELL:-/bin/sh}}\" -l; fi"
+        )
+    } else {
+        format!(
+            "if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {q}; else exec \"${{SHELL:-/bin/sh}}\" -l; fi"
+        )
+    }
 }
 
 use crate::ssh::options::{HostKeyPolicy, enrich_host_key_error};
@@ -70,7 +80,7 @@ pub fn build_ssh_shell_command(
     if let Some(sess) = remote_tmux_session {
         parts.push("-t".to_string());
         parts.push(shell_quote(ssh_target));
-        parts.push(shell_quote(&build_remote_attach_cmd(sess)));
+        parts.push(shell_quote(&build_remote_attach_cmd(sess, None)));
     } else {
         parts.push(shell_quote(ssh_target));
     }
@@ -245,27 +255,60 @@ pub async fn rename_remote_session(
     }
 }
 
-/// Run interactive `ssh -t <target> "tmux new-session -A -s <session>"` while TUI is suspended (or from CLI).
-pub fn run_interactive_remote_attach(
+/// Hand off the current terminal directly to `ssh -t <target> "tmux new-session -A -s <session>"`.
+///
+/// On Unix, replaces the `ethyr` process via `exec(2)` so `ethyr` exits completely.
+pub fn exec_interactive_remote_attach(
     config_path: Option<&Path>,
     ssh_target: &str,
     session_name: &str,
     host_key_policy: HostKeyPolicy,
-) -> anyhow::Result<ExitStatus> {
+    landing_dir: Option<&str>,
+    has_remote_command: bool,
+) -> anyhow::Result<()> {
     let mut cmd = StdCommand::new("ssh");
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    let effective_dir = if let Some(dir) = landing_dir {
+        if has_remote_command {
+            eprintln!(
+                "ethyr: warning: host '{ssh_target}' defines OpenSSH RemoteCommand; preserving RemoteCommand instead of applying # dir: {dir}"
+            );
+            None
+        } else {
+            Some(dir)
+        }
+    } else {
+        None
+    };
     cmd.args(["-o", host_key_policy.ssh_option_arg()])
         .arg("-t")
         .arg(ssh_target)
-        .arg(build_remote_attach_cmd(session_name))
+        .arg(build_remote_attach_cmd(session_name, effective_dir))
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    cmd.status()
-        .with_context(|| format!("Failed to launch ssh+tmux attach for '{ssh_target}'"))
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        Err(anyhow::Error::new(err).context(format!(
+            "Failed to launch ssh+tmux attach for '{ssh_target}'"
+        )))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let status = cmd
+            .status()
+            .with_context(|| format!("Failed to launch ssh+tmux attach for '{ssh_target}'"))?;
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        Ok(())
+    }
 }
 
 /// Open an SSH (or SSH+remote tmux) session in a new local `tmux` window.
@@ -427,15 +470,28 @@ pub fn open_local_tmux_cluster(
 
     if !inside_tmux {
         let session_part = target_window.split(':').next().unwrap_or(&target_window);
-        let status = StdCommand::new("tmux")
-            .args(["attach-session", "-t", session_part])
+        let mut cmd = StdCommand::new("tmux");
+        cmd.args(["attach-session", "-t", session_part])
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .context("Failed to attach to newly created tmux cluster session")?;
-        if !status.success() {
-            bail!("tmux attach-session exited with {status}");
+            .stderr(Stdio::inherit());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = cmd.exec();
+            return Err(anyhow::Error::new(err)
+                .context("Failed to attach to newly created tmux cluster session"));
+        }
+
+        #[cfg(not(unix))]
+        {
+            let status = cmd
+                .status()
+                .context("Failed to attach to newly created tmux cluster session")?;
+            if !status.success() {
+                bail!("tmux attach-session exited with {status}");
+            }
         }
     }
 
@@ -477,5 +533,10 @@ mod tests {
             )
         );
         assert!(cmd.contains("tmux new-session -A -s work"));
+
+        // `# dir:` applies `-c "$target_dir"` to tmux new-session (only affects new sessions, preserves existing)
+        let attach_dir = build_remote_attach_cmd("main", Some("/srv/my app's dir"));
+        assert!(attach_dir.contains("'/srv/my app'\\''s dir'"));
+        assert!(attach_dir.contains("tmux new-session -A -s main -c \"$target_dir\""));
     }
 }

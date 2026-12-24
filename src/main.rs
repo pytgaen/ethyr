@@ -1,13 +1,16 @@
+mod actions;
 mod app;
 mod completions;
 mod config;
+mod doctor;
+mod editor;
 mod fsutil;
 mod sftp;
 mod ssh;
 mod ui;
 
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
@@ -23,10 +26,15 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use serde::Serialize;
 
-use crate::app::{App, PendingSuspend};
+use crate::app::{App, Modal, PendingSuspend};
+use crate::config::history::ConnectionKind;
+use crate::config::settings::{self, CliOverrides};
+use crate::config::state::LocalState;
 use crate::config::{SshHost, writer};
-use crate::sftp::{editor, sync};
-use crate::ssh::{keys, options, route, session, snippets, tailscale, tmux};
+use crate::editor::{EditorTarget, MAX_EDITOR_BYTES, MiniEditor};
+use crate::sftp::client::RemoteSftpClient;
+use crate::sftp::{editor as sftp_editor, sync};
+use crate::ssh::{control_master, keys, options, route, session, snippets, tailscale, tmux};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -65,40 +73,6 @@ enum CliCommand {
         #[arg(short = 'l', long = "user")]
         user: Option<String>,
     },
-    /// Open dual-pane SFTP directly on a host (supports `user@query` or `-l <user>`)
-    Sftp {
-        /// Host alias, hostname, IP or tag query (optionally `user@query`)
-        query: String,
-        /// Override SSH username for this SFTP session
-        #[arg(short = 'l', long = "user")]
-        user: Option<String>,
-    },
-    /// Attach to a remote tmux session, or launch a multi-host local tmux cluster
-    Attach {
-        /// One or more host queries (alias, hostname, IP or tag; optionally `user@query`)
-        queries: Vec<String>,
-        /// Target all hosts matching this tag (e.g. --tag prod)
-        #[arg(long)]
-        tag: Option<String>,
-        /// Override SSH username (applies to matched host(s))
-        #[arg(short = 'l', long = "user")]
-        user: Option<String>,
-        /// Remote tmux session name (defaults to `main` for single-host attach)
-        #[arg(short = 's', long = "session")]
-        session: Option<String>,
-        /// List active remote tmux sessions on the matched host
-        #[arg(long = "ls")]
-        list: bool,
-        /// Open in a new local tmux window (when already inside tmux)
-        #[arg(short = 'w', long = "window")]
-        window: bool,
-        /// Open in a local tmux vertical split pane (when already inside tmux)
-        #[arg(long = "split")]
-        split: bool,
-        /// Disable synchronize-panes when launching a multi-host cluster
-        #[arg(long = "no-sync")]
-        no_sync: bool,
-    },
     /// Execute a command in parallel across one or more hosts (e.g. `ethyr run s1 s2 -- df -h`)
     Run {
         /// Target host queries (fuzzy alias, hostname, or user@host)
@@ -119,9 +93,64 @@ enum CliCommand {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// List, inspect, and audit SSH config & Tailscale hosts
+    Host {
+        #[command(subcommand)]
+        action: HostAction,
+    },
+    /// Explore and edit local or remote files over SFTP
+    File {
+        #[command(subcommand)]
+        action: FileAction,
+    },
+    /// Manage remote tmux sessions and multi-host tmux clusters
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+    /// Configure local Ethyr preferences and shell integration
+    Setup {
+        #[command(subcommand)]
+        action: SetupAction,
+    },
+    /// Diagnose local environment, config.toml, OpenSSH, and optional tools (offline)
+    Doctor {
+        /// Emit structured JSON diagnostic report
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum HostAction {
+    /// List SSH config & Tailscale hosts
+    Ls {
+        /// Optional fuzzy query to filter hosts
+        query: Option<String>,
+        /// Filter by tag (e.g. --tag prod)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Print only host aliases, one per line (useful for scripts & shell completion)
+        #[arg(long)]
+        names: bool,
+        /// Skip Tailscale peer discovery (instant, ~/.ssh/config only)
+        #[arg(long = "no-tailscale")]
+        no_tailscale: bool,
+        /// Emit structured JSON inventory
+        #[arg(long)]
+        json: bool,
+    },
+    /// List unique tags across hosts (useful for scripts & shell completion)
+    Tags {
+        /// Skip Tailscale peer discovery (instant, ~/.ssh/config only)
+        #[arg(long = "no-tailscale")]
+        no_tailscale: bool,
+        /// Emit structured JSON tag list
+        #[arg(long)]
+        json: bool,
+    },
     /// Audit connectivity, host keys (`known_hosts`), and SSH auth across hosts
-    #[command(name = "host-validate")]
-    HostValidate {
+    Validate {
         /// Optional target host queries (defaults to all hosts)
         targets: Vec<String>,
         /// Validate only hosts matching this tag (e.g. --tag prod)
@@ -149,32 +178,99 @@ enum CliCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List SSH config & Tailscale hosts (supports `--tag`, `--names`, `--tags`, `--json`)
+}
+
+#[derive(Subcommand, Debug)]
+enum FileAction {
+    /// Open adaptive local or dual-pane remote file explorer (`[path | [user@]host[:/path]]`)
+    Open {
+        /// Local directory/file (e.g. `.`, `/etc`) or remote host (`host`, `user@host`, `host:/var/log`)
+        target: Option<String>,
+        /// Override SSH username when connecting to a remote host
+        #[arg(short = 'l', long = "user")]
+        user: Option<String>,
+    },
+    /// Edit a local or remote file directly in the built-in mini-editor (`<path | [user@]host:/path>`)
+    Edit {
+        /// Local file path (e.g. `./compose.yml`) or remote target (`host:/etc/nginx/nginx.conf`)
+        target: String,
+        /// Override SSH username when editing a remote file
+        #[arg(short = 'l', long = "user")]
+        user: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SessionAction {
+    /// Attach to (or create) a remote tmux session on a host
+    Attach {
+        /// Host alias, hostname, IP or tag query (optionally `user@query`)
+        query: String,
+        /// Override SSH username for this session
+        #[arg(short = 'l', long = "user")]
+        user: Option<String>,
+        /// Remote tmux session name (defaults to configured default_session, usually `main`)
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Open in a new local tmux window (when already inside tmux)
+        #[arg(short = 'w', long = "window", conflicts_with = "split")]
+        window: bool,
+        /// Open in a local tmux vertical split pane (when already inside tmux)
+        #[arg(long = "split", conflicts_with = "window")]
+        split: bool,
+    },
+    /// List active remote tmux sessions on a host
     Ls {
-        /// Optional fuzzy query to filter hosts
-        query: Option<String>,
-        /// Filter by tag (e.g. --tag prod)
+        /// Host alias, hostname, IP or tag query (optionally `user@query`)
+        query: String,
+        /// Override SSH username for this host
+        #[arg(short = 'l', long = "user")]
+        user: Option<String>,
+    },
+    /// Launch a multi-host local tmux cluster (one pane per host)
+    Cluster {
+        /// One or more host queries (alias, hostname, IP or tag; optionally `user@query`)
+        queries: Vec<String>,
+        /// Target all hosts matching this tag (e.g. --tag prod)
         #[arg(long)]
         tag: Option<String>,
-        /// Print only host aliases, one per line (useful for scripts & shell completion)
-        #[arg(long, conflicts_with = "tags")]
-        names: bool,
-        /// Print all unique tags, one per line (useful for shell completion)
-        #[arg(long, conflicts_with = "names")]
-        tags: bool,
-        /// Skip Tailscale peer discovery (instant, ~/.ssh/config only)
-        #[arg(long = "no-tailscale")]
-        no_tailscale: bool,
-        /// Emit structured JSON inventory
-        #[arg(long)]
-        json: bool,
+        /// Override SSH username for target host(s)
+        #[arg(short = 'l', long = "user")]
+        user: Option<String>,
+        /// Remote tmux session name to attach inside each cluster pane
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Disable synchronize-panes for this cluster window
+        #[arg(long = "no-sync")]
+        no_sync: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SetupAction {
+    /// Manage user preferences & keybindings (`~/.config/ethyr/config.toml`)
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
     },
     /// Generate dynamic shell completion script (`bash`, `zsh`, or `fish`)
-    Completions {
+    Completion {
         /// Target shell
         #[arg(value_enum)]
         shell: completions::ShellKind,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigAction {
+    /// Create a minimal config.toml without overwriting an existing file
+    Init,
+    /// Open config.toml in the configured editor ($VISUAL/$EDITOR) and validate it on exit
+    Edit,
+    /// Display all effective settings & keybindings with their provenance
+    Show,
+    /// Validate config.toml syntax, values, and keybinding collisions offline
+    Validate,
 }
 
 fn split_user_query(raw: &str) -> (Option<&str>, &str) {
@@ -186,6 +282,157 @@ fn split_user_query(raw: &str) -> (Option<&str>, &str) {
         return (Some(user), rest);
     }
     (None, raw)
+}
+
+fn expand_local_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw));
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn looks_like_explicit_local_path(raw: &str) -> bool {
+    raw == "."
+        || raw == ".."
+        || raw == "~"
+        || raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw.starts_with("~/")
+        || raw.starts_with('/')
+}
+
+fn split_host_and_path(raw: &str) -> (&str, Option<String>) {
+    if let Some((host, path)) = raw.split_once(':')
+        && !host.is_empty()
+    {
+        let remote_path = if path.is_empty() {
+            None
+        } else {
+            Some(path.to_string())
+        };
+        return (host, remote_path);
+    }
+    (raw, None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FilesTarget {
+    Local(PathBuf),
+    Remote {
+        host_query: String,
+        user: Option<String>,
+        remote_path: Option<String>,
+    },
+}
+
+fn parse_files_target(raw: Option<&str>, user_flag: Option<&str>) -> Result<FilesTarget, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        if user_flag.is_some() {
+            return Err("`-l/--user` requires a remote host target".to_string());
+        }
+        return Ok(FilesTarget::Local(
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        ));
+    };
+
+    if let Some(u_flag) = user_flag {
+        if looks_like_explicit_local_path(s) {
+            return Err(format!(
+                "`-l/--user` cannot be combined with local path '{s}'"
+            ));
+        }
+        let (host_part, remote_path) = split_host_and_path(s);
+        let (_inline_user, host_query) = split_user_query(host_part);
+        return Ok(FilesTarget::Remote {
+            host_query: host_query.to_string(),
+            user: Some(u_flag.to_string()),
+            remote_path,
+        });
+    }
+
+    if looks_like_explicit_local_path(s) {
+        return Ok(FilesTarget::Local(expand_local_path(s)));
+    }
+
+    if !s.contains(':') && !s.contains('@') && Path::new(s).exists() {
+        return Ok(FilesTarget::Local(PathBuf::from(s)));
+    }
+
+    let (host_part, remote_path) = split_host_and_path(s);
+    let (inline_user, host_query) = split_user_query(host_part);
+    Ok(FilesTarget::Remote {
+        host_query: host_query.to_string(),
+        user: inline_user.map(ToString::to_string),
+        remote_path,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditTarget {
+    Local(PathBuf),
+    Remote {
+        host_query: String,
+        user: Option<String>,
+        remote_path: String,
+    },
+}
+
+fn parse_edit_target(raw: &str, user_flag: Option<&str>) -> Result<EditTarget, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("provide a local file path or <host>:/path/to/file".to_string());
+    }
+
+    if let Some(u_flag) = user_flag {
+        if looks_like_explicit_local_path(s) {
+            return Err(format!(
+                "`-l/--user` cannot be combined with local path '{s}'"
+            ));
+        }
+        let Some((host_part, remote_path)) = s.split_once(':') else {
+            return Err(format!(
+                "remote edit requires <host>:/path/to/file (got '{s}')"
+            ));
+        };
+        if host_part.is_empty() || remote_path.is_empty() {
+            return Err(format!(
+                "remote edit requires <host>:/path/to/file (got '{s}')"
+            ));
+        }
+        let (_inline_user, host_query) = split_user_query(host_part);
+        return Ok(EditTarget::Remote {
+            host_query: host_query.to_string(),
+            user: Some(u_flag.to_string()),
+            remote_path: remote_path.to_string(),
+        });
+    }
+
+    if looks_like_explicit_local_path(s) {
+        return Ok(EditTarget::Local(expand_local_path(s)));
+    }
+
+    if Path::new(s).exists() {
+        return Ok(EditTarget::Local(PathBuf::from(s)));
+    }
+
+    if let Some((host_part, remote_path)) = s.split_once(':')
+        && !host_part.is_empty()
+        && !remote_path.is_empty()
+    {
+        let (inline_user, host_query) = split_user_query(host_part);
+        return Ok(EditTarget::Remote {
+            host_query: host_query.to_string(),
+            user: inline_user.map(ToString::to_string),
+            remote_path: remote_path.to_string(),
+        });
+    }
+
+    Ok(EditTarget::Local(PathBuf::from(s)))
 }
 
 fn match_hosts_for_cli<'a>(hosts: &'a [SshHost], query: &str) -> Vec<&'a SshHost> {
@@ -225,20 +472,76 @@ fn match_hosts_for_cli<'a>(hosts: &'a [SshHost], query: &str) -> Vec<&'a SshHost
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    // Handle offline commands BEFORE loading SSH inventory or blocking on broken TOML
+    // so diagnostics and repair commands remain accessible offline.
+    match cli.command {
+        Some(CliCommand::Doctor { json }) => {
+            let env = doctor::DoctorEnv::from_system(cli.config.clone());
+            let report = doctor::run_doctor(&env);
+            if json {
+                if let Ok(serialized) = serde_json::to_string_pretty(&report) {
+                    println!("{serialized}");
+                }
+            } else {
+                print!("{}", report.format_human());
+            }
+            let code = report.exit_code();
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        Some(CliCommand::Setup {
+            action: SetupAction::Config { action },
+        }) => {
+            let code = handle_config_command(action, cli.theme, cli.route, cli.host_key);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        Some(CliCommand::Setup {
+            action: SetupAction::Completion { shell },
+        }) => {
+            print!("{}", completions::generate_completion(shell));
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    // Load & validate optional ~/.config/ethyr/config.toml (Spec §3)
+    let config_toml_path = settings::default_config_path();
+    let validated_cfg = match settings::load_and_validate(&config_toml_path) {
+        Ok(cfg) => cfg,
+        Err(errors) => {
+            eprintln!("ethyr: invalid configuration file:");
+            for err in &errors {
+                eprintln!("  - {err}");
+            }
+            eprintln!("Run `ethyr setup config edit` or `ethyr setup config validate` to repair.");
+            std::process::exit(1);
+        }
+    };
+
     let mut app = App::new(cli.config.clone())?;
     app.cli_route_override = cli.route;
     app.cli_host_key_override = cli.host_key;
     app.cli_theme_override = cli.theme;
+    app.apply_validated_config(&validated_cfg);
 
     match cli.command {
         None => {
             app.trigger_tailscale_refresh();
+            app.trigger_auto_ping_if_configured();
         }
         Some(CliCommand::Ssh { query, user }) => {
             let (inline_user, host_query) = split_user_query(&query);
             let effective_user = user.as_deref().or(inline_user).map(ToString::to_string);
-            let discovery = tailscale::discover_peers().await;
-            app.apply_tailscale_discovery(discovery);
+            if app.settings.tailscale_enabled.value {
+                let discovery = tailscale::discover_peers().await;
+                app.apply_tailscale_discovery(discovery);
+            }
             let matches = match_hosts_for_cli(&app.hosts, host_query);
             match matches.len() {
                 0 => {
@@ -251,6 +554,12 @@ async fn main() -> anyhow::Result<()> {
                         host.session_user = Some(u);
                     }
                     app.local_state.record_connection(&host.alias);
+                    app.record_history(
+                        &host.alias,
+                        host.effective_user(),
+                        ConnectionKind::Ssh,
+                        None,
+                    );
                     let policy = app.route_policy_for(&host.alias);
                     let resolved = route::resolve_route_with_policy(&host, policy).await;
                     if resolved.kind == route::RouteKind::TailscaleFallback
@@ -261,14 +570,13 @@ async fn main() -> anyhow::Result<()> {
                             host.alias, resolved.target
                         );
                     }
-                    let status = session::run_interactive_ssh(
+                    session::exec_interactive_ssh(
                         app.custom_config_arg.as_deref(),
                         &resolved.target,
                         app.host_key_policy(),
+                        host.landing_dir.as_deref(),
+                        host.has_remote_command(),
                     )?;
-                    if !status.success() {
-                        std::process::exit(status.code().unwrap_or(1));
-                    }
                     return Ok(());
                 }
                 n => {
@@ -285,15 +593,314 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        Some(CliCommand::Sftp { query, user }) => {
+        Some(CliCommand::File {
+            action: FileAction::Open { target, user },
+        }) => {
+            let parsed = match parse_files_target(target.as_deref(), user.as_deref()) {
+                Ok(t) => t,
+                Err(msg) => {
+                    eprintln!("ethyr file open: {msg}");
+                    std::process::exit(1);
+                }
+            };
+            match parsed {
+                FilesTarget::Local(path) => {
+                    let abs = if path.is_absolute() {
+                        path
+                    } else {
+                        std::env::current_dir()
+                            .unwrap_or_else(|_| PathBuf::from("."))
+                            .join(path)
+                    };
+                    let canonical = match std::fs::canonicalize(&abs) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            eprintln!("ethyr file open: cannot open '{}': {err}", abs.display());
+                            std::process::exit(1);
+                        }
+                    };
+                    if canonical.is_dir() {
+                        app.open_local_files(canonical, None);
+                    } else {
+                        let parent = canonical
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .to_path_buf();
+                        let fname = canonical
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(ToString::to_string);
+                        app.open_local_files(parent, fname.as_deref());
+                    }
+                    app.standalone_files = true;
+                    app.trigger_tailscale_refresh();
+                }
+                FilesTarget::Remote {
+                    host_query,
+                    user: effective_user,
+                    remote_path,
+                } => {
+                    let discovery = tailscale::discover_peers().await;
+                    app.apply_tailscale_discovery(discovery);
+                    let matches = match_hosts_for_cli(&app.hosts, &host_query);
+                    match matches.len() {
+                        0 => {
+                            eprintln!(
+                                "ethyr file open: no host matching '{host_query}' in SSH config or Tailscale."
+                            );
+                            std::process::exit(1);
+                        }
+                        1 => {
+                            let mut host = matches[0].clone();
+                            if let Some(u) = effective_user {
+                                host.session_user = Some(u);
+                            }
+                            app.standalone_files = true;
+                            app.connect_sftp_at(&host, remote_path);
+                        }
+                        n => {
+                            let aliases: Vec<String> =
+                                matches.iter().map(|h| h.alias.clone()).collect();
+                            apply_cli_user_override(&mut app, &aliases, effective_user.as_deref());
+                            app.search_query = host_query.clone();
+                            let user_note = effective_user
+                                .as_deref()
+                                .map(|u| format!(" as '{u}'"))
+                                .unwrap_or_default();
+                            app.set_info(format!(
+                                "{n} hosts matched '{host_query}'{user_note} — select one and press 'f' for Files"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Some(CliCommand::File {
+            action: FileAction::Edit { target, user },
+        }) => {
+            let parsed = match parse_edit_target(&target, user.as_deref()) {
+                Ok(t) => t,
+                Err(msg) => {
+                    eprintln!("ethyr file edit: {msg}");
+                    std::process::exit(1);
+                }
+            };
+            match parsed {
+                EditTarget::Local(path) => {
+                    let abs = if path.is_absolute() {
+                        path
+                    } else {
+                        std::env::current_dir()
+                            .unwrap_or_else(|_| PathBuf::from("."))
+                            .join(path)
+                    };
+                    let file_name = abs
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| abs.display().to_string());
+
+                    let is_ssh_config = {
+                        let cfg_canon = std::fs::canonicalize(&app.config_path)
+                            .unwrap_or_else(|_| app.config_path.clone());
+                        let abs_canon = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+                        abs_canon == cfg_canon
+                    };
+
+                    let (bytes, is_new) = match std::fs::metadata(&abs) {
+                        Ok(meta) => {
+                            if meta.is_dir() {
+                                eprintln!(
+                                    "ethyr file edit: '{}' is a directory (use `ethyr file open` instead)",
+                                    abs.display()
+                                );
+                                std::process::exit(1);
+                            }
+                            if meta.len() as usize > MAX_EDITOR_BYTES {
+                                eprintln!(
+                                    "ethyr file edit: '{}' is larger than 2 MiB ({} bytes)",
+                                    abs.display(),
+                                    meta.len()
+                                );
+                                std::process::exit(1);
+                            }
+                            match std::fs::read(&abs) {
+                                Ok(b) => (b, false),
+                                Err(err) => {
+                                    eprintln!(
+                                        "ethyr file edit: cannot read '{}': {err}",
+                                        abs.display()
+                                    );
+                                    std::process::exit(1);
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            let parent = abs
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("."));
+                            if !parent.is_dir() {
+                                eprintln!(
+                                    "ethyr file edit: parent directory '{}' does not exist",
+                                    parent.display()
+                                );
+                                std::process::exit(1);
+                            }
+                            (Vec::new(), true)
+                        }
+                        Err(err) => {
+                            eprintln!("ethyr file edit: cannot access '{}': {err}", abs.display());
+                            std::process::exit(1);
+                        }
+                    };
+
+                    let editor_target = if is_ssh_config {
+                        EditorTarget::SshConfig(abs)
+                    } else {
+                        EditorTarget::LocalFile(abs)
+                    };
+                    let mut ed = match MiniEditor::from_bytes(file_name, editor_target, &bytes) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            eprintln!("ethyr file edit: {err}");
+                            std::process::exit(1);
+                        }
+                    };
+                    if is_new {
+                        ed.status_hint = Some("New file — Ctrl+s to save".to_string());
+                    }
+                    app.standalone_editor = true;
+                    app.modal = Modal::MiniEditor(Box::new(ed));
+                }
+                EditTarget::Remote {
+                    host_query,
+                    user: effective_user,
+                    remote_path,
+                } => {
+                    let discovery = tailscale::discover_peers().await;
+                    app.apply_tailscale_discovery(discovery);
+                    let matches = match_hosts_for_cli(&app.hosts, &host_query);
+                    let mut host = match matches.len() {
+                        0 => {
+                            eprintln!(
+                                "ethyr file edit: no host matching '{host_query}' in SSH config or Tailscale."
+                            );
+                            std::process::exit(1);
+                        }
+                        1 => matches[0].clone(),
+                        _ => {
+                            let names: Vec<&str> =
+                                matches.iter().take(6).map(|h| h.alias.as_str()).collect();
+                            eprintln!(
+                                "ethyr file edit: ambiguous host '{host_query}' matches {} hosts ({}) — use a more specific alias",
+                                matches.len(),
+                                names.join(", ")
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    if let Some(u) = effective_user {
+                        host.session_user = Some(u);
+                    }
+                    let is_prod = host.tags.iter().any(|t| t.eq_ignore_ascii_case("prod"));
+                    let policy = app.route_policy_for(&host.alias);
+                    let resolved = route::resolve_route_with_policy(&host, policy).await;
+                    if resolved.kind == route::RouteKind::TailscaleFallback
+                        && policy == route::RoutePolicy::AutoLanFirst
+                    {
+                        eprintln!(
+                            "ethyr: LAN unreachable, routing '{}' via Tailscale ({})",
+                            host.alias, resolved.target
+                        );
+                    }
+
+                    let (client, home_dir) = match RemoteSftpClient::connect(
+                        app.custom_config_arg.as_deref(),
+                        &resolved.target,
+                        app.host_key_policy(),
+                    )
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            eprintln!("ethyr file edit: {err}");
+                            std::process::exit(1);
+                        }
+                    };
+
+                    let resolved_remote = client.resolve_file_path(&home_dir, &remote_path).await;
+                    let (bytes, is_new) = match client
+                        .read_for_edit(&resolved_remote, MAX_EDITOR_BYTES)
+                        .await
+                    {
+                        Ok(Some(b)) => (b, false),
+                        Ok(None) => (Vec::new(), true),
+                        Err(err) => {
+                            client.close().await;
+                            eprintln!("ethyr file edit: {err}");
+                            std::process::exit(1);
+                        }
+                    };
+
+                    let file_name = resolved_remote
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&resolved_remote)
+                        .to_string();
+
+                    let mut ed = match MiniEditor::from_bytes(
+                        file_name,
+                        EditorTarget::RemoteSftp {
+                            remote_path: resolved_remote,
+                            host_alias: host.alias.clone(),
+                            is_prod,
+                        },
+                        &bytes,
+                    ) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            client.close().await;
+                            eprintln!("ethyr file edit: {err}");
+                            std::process::exit(1);
+                        }
+                    };
+                    if is_new {
+                        ed.status_hint = Some("New remote file — Ctrl+s to create".to_string());
+                    }
+
+                    app.local_state.record_connection(&host.alias);
+                    app.sftp.remote_alias = Some(host.alias);
+                    app.sftp.remote_target = Some(resolved.target);
+                    app.sftp.remote_client = Some(client);
+                    app.standalone_editor = true;
+                    app.modal = Modal::MiniEditor(Box::new(ed));
+                }
+            }
+        }
+        Some(CliCommand::Session {
+            action:
+                SessionAction::Attach {
+                    query,
+                    user,
+                    session,
+                    window,
+                    split,
+                },
+        }) => {
+            if app.settings.tailscale_enabled.value {
+                let discovery = tailscale::discover_peers().await;
+                app.apply_tailscale_discovery(discovery);
+            }
             let (inline_user, host_query) = split_user_query(&query);
             let effective_user = user.as_deref().or(inline_user).map(ToString::to_string);
-            let discovery = tailscale::discover_peers().await;
-            app.apply_tailscale_discovery(discovery);
             let matches = match_hosts_for_cli(&app.hosts, host_query);
             match matches.len() {
                 0 => {
-                    eprintln!("ethyr: no host matching '{host_query}' in SSH config or Tailscale.");
+                    eprintln!(
+                        "ethyr session attach: no host matching '{host_query}' in SSH config or Tailscale."
+                    );
                     std::process::exit(1);
                 }
                 1 => {
@@ -301,102 +908,21 @@ async fn main() -> anyhow::Result<()> {
                     if let Some(u) = effective_user {
                         host.session_user = Some(u);
                     }
-                    app.connect_sftp(&host);
-                }
-                n => {
-                    let aliases: Vec<String> = matches.iter().map(|h| h.alias.clone()).collect();
-                    apply_cli_user_override(&mut app, &aliases, effective_user.as_deref());
-                    app.search_query = host_query.to_string();
-                    let user_note = effective_user
-                        .as_deref()
-                        .map(|u| format!(" as '{u}'"))
-                        .unwrap_or_default();
-                    app.set_info(format!(
-                        "{n} hosts matched '{host_query}'{user_note} — select one and press 'f' for SFTP"
-                    ));
-                }
-            }
-        }
-        Some(CliCommand::Attach {
-            queries,
-            tag,
-            user,
-            session,
-            list,
-            window,
-            split,
-            no_sync,
-        }) => {
-            if queries.is_empty() && tag.is_none() {
-                eprintln!(
-                    "ethyr attach: provide at least one <query> or --tag <tag> (see `ethyr attach --help`)"
-                );
-                std::process::exit(1);
-            }
-            let discovery = tailscale::discover_peers().await;
-            app.apply_tailscale_discovery(discovery);
-
-            let resolved =
-                resolve_attach_targets(&app.hosts, &queries, tag.as_deref(), user.as_deref());
-            match resolved {
-                AttachTargets::None(msg) => {
-                    eprintln!("ethyr attach: {msg}");
-                    std::process::exit(1);
-                }
-                AttachTargets::AmbiguousSingle {
-                    query,
-                    aliases,
-                    user: eff_user,
-                } => {
-                    let count = aliases.len();
-                    apply_cli_user_override(&mut app, &aliases, eff_user.as_deref());
-                    app.search_query = query.clone();
-                    let user_note = eff_user
-                        .as_deref()
-                        .map(|u| format!(" as '{u}'"))
-                        .unwrap_or_default();
-                    app.set_info(format!(
-                        "{count} hosts matched '{query}'{user_note} — press 'A' to attach or 'S' for remote sessions"
-                    ));
-                }
-                AttachTargets::Single(host) => {
                     let policy = app.route_policy_for(&host.alias);
                     let resolved = route::resolve_route_with_policy(&host, policy).await;
                     let target = resolved.target;
-                    if list {
-                        match tmux::list_remote_sessions(
-                            app.custom_config_arg.as_deref(),
-                            &target,
-                            app.host_key_policy(),
-                        )
-                        .await
-                        {
-                            Ok(sessions) if sessions.is_empty() => {
-                                println!("No active tmux sessions on '{}'.", host.alias);
-                            }
-                            Ok(sessions) => {
-                                println!("Remote tmux sessions on '{}':", host.alias);
-                                for s in sessions {
-                                    let st = if s.attached { "attached" } else { "detached" };
-                                    println!(
-                                        "  {:<20} {:>2} win   {:<8}   {}",
-                                        s.name,
-                                        s.windows,
-                                        st,
-                                        s.activity_label()
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!("ethyr attach --ls ({}): {err}", host.alias);
-                                std::process::exit(1);
-                            }
-                        }
-                        return Ok(());
-                    }
 
-                    let sess_name = session.as_deref().unwrap_or("main");
+                    let sess_name = session
+                        .as_deref()
+                        .unwrap_or(app.settings.default_session.value.as_str())
+                        .to_string();
                     app.local_state.record_connection(&host.alias);
+                    app.record_history(
+                        &host.alias,
+                        host.effective_user(),
+                        ConnectionKind::Tmux,
+                        Some(&sess_name),
+                    );
                     if resolved.kind == route::RouteKind::TailscaleFallback {
                         eprintln!(
                             "ethyr: LAN unreachable, routing '{}' via Tailscale ({target})",
@@ -409,7 +935,7 @@ async fn main() -> anyhow::Result<()> {
                             app.custom_config_arg.as_deref(),
                             &format!("ssh:{}", host.alias),
                             &target,
-                            Some(sess_name),
+                            Some(&sess_name),
                             app.host_key_policy(),
                         )?;
                         return Ok(());
@@ -418,42 +944,148 @@ async fn main() -> anyhow::Result<()> {
                         tmux::open_in_local_tmux_split(
                             app.custom_config_arg.as_deref(),
                             &target,
-                            Some(sess_name),
+                            Some(&sess_name),
                             app.host_key_policy(),
                         )?;
                         return Ok(());
                     }
 
-                    let status = tmux::run_interactive_remote_attach(
+                    tmux::exec_interactive_remote_attach(
                         app.custom_config_arg.as_deref(),
                         &target,
-                        sess_name,
+                        &sess_name,
                         app.host_key_policy(),
+                        host.landing_dir.as_deref(),
+                        host.has_remote_command(),
                     )?;
-                    if !status.success() {
-                        std::process::exit(status.code().unwrap_or(1));
-                    }
                     return Ok(());
                 }
-                AttachTargets::Cluster { label, hosts } => {
-                    let mut targets: Vec<(String, String)> = Vec::with_capacity(hosts.len());
-                    for h in &hosts {
-                        let policy = app.route_policy_for(&h.alias);
-                        let resolved = route::resolve_route_with_policy(h, policy).await;
-                        app.local_state.record_connection(&h.alias);
-                        targets.push((h.alias.clone(), resolved.target));
-                    }
-                    tmux::open_local_tmux_cluster(
-                        app.custom_config_arg.as_deref(),
-                        &label,
-                        &targets,
-                        session.as_deref(),
-                        !no_sync,
-                        app.host_key_policy(),
-                    )?;
-                    return Ok(());
+                n => {
+                    let aliases: Vec<String> = matches.iter().map(|h| h.alias.clone()).collect();
+                    apply_cli_user_override(&mut app, &aliases, effective_user.as_deref());
+                    app.search_query = host_query.to_string();
+                    let user_note = effective_user
+                        .as_deref()
+                        .map(|u| format!(" as '{u}'"))
+                        .unwrap_or_default();
+                    app.set_info(format!(
+                        "{n} hosts matched '{host_query}'{user_note} — press 'A' to attach or 'S' for remote sessions"
+                    ));
                 }
             }
+        }
+        Some(CliCommand::Session {
+            action: SessionAction::Ls { query, user },
+        }) => {
+            if app.settings.tailscale_enabled.value {
+                let discovery = tailscale::discover_peers().await;
+                app.apply_tailscale_discovery(discovery);
+            }
+            let (inline_user, host_query) = split_user_query(&query);
+            let effective_user = user.as_deref().or(inline_user).map(ToString::to_string);
+            let matches = match_hosts_for_cli(&app.hosts, host_query);
+            let mut host = match matches.len() {
+                0 => {
+                    eprintln!(
+                        "ethyr session ls: no host matching '{host_query}' in SSH config or Tailscale."
+                    );
+                    std::process::exit(1);
+                }
+                1 => matches[0].clone(),
+                _ => {
+                    let names: Vec<&str> =
+                        matches.iter().take(6).map(|h| h.alias.as_str()).collect();
+                    eprintln!(
+                        "ethyr session ls: ambiguous host '{host_query}' matches {} hosts ({}) — use a more specific alias",
+                        matches.len(),
+                        names.join(", ")
+                    );
+                    std::process::exit(1);
+                }
+            };
+            if let Some(u) = effective_user {
+                host.session_user = Some(u);
+            }
+            let policy = app.route_policy_for(&host.alias);
+            let resolved = route::resolve_route_with_policy(&host, policy).await;
+            match tmux::list_remote_sessions(
+                app.custom_config_arg.as_deref(),
+                &resolved.target,
+                app.host_key_policy(),
+            )
+            .await
+            {
+                Ok(sessions) if sessions.is_empty() => {
+                    println!("No active tmux sessions on '{}'.", host.alias);
+                }
+                Ok(sessions) => {
+                    println!("Remote tmux sessions on '{}':", host.alias);
+                    for s in sessions {
+                        let st = if s.attached { "attached" } else { "detached" };
+                        println!(
+                            "  {:<20} {:>2} win   {:<8}   {}",
+                            s.name,
+                            s.windows,
+                            st,
+                            s.activity_label()
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!("ethyr session ls ({}): {err}", host.alias);
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        Some(CliCommand::Session {
+            action:
+                SessionAction::Cluster {
+                    queries,
+                    tag,
+                    user,
+                    session,
+                    no_sync,
+                },
+        }) => {
+            if queries.is_empty() && tag.is_none() {
+                eprintln!(
+                    "ethyr session cluster: provide at least one <query> or --tag <tag> (see `ethyr session cluster --help`)"
+                );
+                std::process::exit(1);
+            }
+            if app.settings.tailscale_enabled.value {
+                let discovery = tailscale::discover_peers().await;
+                app.apply_tailscale_discovery(discovery);
+            }
+            let (label, hosts) = match resolve_cluster_targets(
+                &app.hosts,
+                &queries,
+                tag.as_deref(),
+                user.as_deref(),
+            ) {
+                Ok(res) => res,
+                Err(msg) => {
+                    eprintln!("ethyr session cluster: {msg}");
+                    std::process::exit(1);
+                }
+            };
+            let mut targets: Vec<(String, String)> = Vec::with_capacity(hosts.len());
+            for h in &hosts {
+                let policy = app.route_policy_for(&h.alias);
+                let resolved = route::resolve_route_with_policy(h, policy).await;
+                app.local_state.record_connection(&h.alias);
+                targets.push((h.alias.clone(), resolved.target));
+            }
+            tmux::open_local_tmux_cluster(
+                app.custom_config_arg.as_deref(),
+                &label,
+                &targets,
+                session.as_deref(),
+                !no_sync,
+                app.host_key_policy(),
+            )?;
+            return Ok(());
         }
         Some(CliCommand::Run {
             targets,
@@ -491,19 +1123,24 @@ async fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        Some(CliCommand::HostValidate {
-            targets,
-            tag,
-            interactive,
-            accept_new,
-            only_issues,
-            include_git,
-            timeout,
-            user,
-            json,
+        Some(CliCommand::Host {
+            action:
+                HostAction::Validate {
+                    targets,
+                    tag,
+                    interactive,
+                    accept_new,
+                    only_issues,
+                    include_git,
+                    timeout,
+                    user,
+                    json,
+                },
         }) => {
-            let discovery = tailscale::discover_peers().await;
-            app.apply_tailscale_discovery(discovery);
+            if app.settings.tailscale_enabled.value {
+                let discovery = tailscale::discover_peers().await;
+                app.apply_tailscale_discovery(discovery);
+            }
 
             let (hosts, skipped_git) = if targets.is_empty() && tag.is_none() {
                 let mut selected = Vec::new();
@@ -528,14 +1165,14 @@ async fn main() -> anyhow::Result<()> {
                 match resolve_run_targets(&app.hosts, &targets, tag.as_deref(), user.as_deref()) {
                     Ok(h) => (h, 0),
                     Err(msg) => {
-                        eprintln!("ethyr host-validate: {msg}");
+                        eprintln!("ethyr host validate: {msg}");
                         std::process::exit(1);
                     }
                 }
             };
 
             if hosts.is_empty() {
-                eprintln!("ethyr host-validate: no hosts to validate");
+                eprintln!("ethyr host validate: no hosts to validate");
                 std::process::exit(1);
             }
 
@@ -555,37 +1192,206 @@ async fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        Some(CliCommand::Ls {
-            query,
-            tag,
-            names,
-            tags,
-            no_tailscale,
-            json,
+        Some(CliCommand::Host {
+            action:
+                HostAction::Ls {
+                    query,
+                    tag,
+                    names,
+                    no_tailscale,
+                    json,
+                },
         }) => {
-            if !no_tailscale {
+            if !no_tailscale && app.settings.tailscale_enabled.value {
                 let discovery = tailscale::discover_peers().await;
                 app.apply_tailscale_discovery(discovery);
             }
-            execute_cli_ls(&app, query.as_deref(), tag.as_deref(), names, tags, json);
+            execute_cli_ls(&app, query.as_deref(), tag.as_deref(), names, false, json);
             return Ok(());
         }
-        Some(CliCommand::Completions { shell }) => {
-            print!("{}", completions::generate_completion(shell));
+        Some(CliCommand::Host {
+            action: HostAction::Tags { no_tailscale, json },
+        }) => {
+            if !no_tailscale && app.settings.tailscale_enabled.value {
+                let discovery = tailscale::discover_peers().await;
+                app.apply_tailscale_discovery(discovery);
+            }
+            execute_cli_ls(&app, None, None, false, true, json);
             return Ok(());
+        }
+        Some(CliCommand::Doctor { .. }) | Some(CliCommand::Setup { .. }) => {
+            unreachable!("handled before config.toml loading")
         }
     }
 
     let mut terminal = setup_terminal()?;
     let run_result = run_event_loop(&mut terminal, &mut app).await;
     restore_terminal(&mut terminal)?;
+    drop(terminal);
 
     app.tunnels.stop_all();
     if let Some(client) = app.sftp.remote_client.take() {
         client.close().await;
     }
+    app.control_masters.close_all_owned();
 
-    run_result
+    match run_result? {
+        None => Ok(()),
+        Some(ExitHandoff::Ssh {
+            target,
+            landing_dir,
+            has_remote_command,
+        }) => session::exec_interactive_ssh(
+            app.custom_config_arg.as_deref(),
+            &target,
+            app.host_key_policy(),
+            landing_dir.as_deref(),
+            has_remote_command,
+        ),
+        Some(ExitHandoff::RemoteTmuxAttach {
+            target,
+            session,
+            landing_dir,
+            has_remote_command,
+        }) => tmux::exec_interactive_remote_attach(
+            app.custom_config_arg.as_deref(),
+            &target,
+            &session,
+            app.host_key_policy(),
+            landing_dir.as_deref(),
+            has_remote_command,
+        ),
+        Some(ExitHandoff::TmuxCluster {
+            window_name,
+            targets,
+            remote_session,
+            sync,
+        }) => tmux::open_local_tmux_cluster(
+            app.custom_config_arg.as_deref(),
+            &window_name,
+            &targets,
+            remote_session.as_deref(),
+            sync,
+            app.host_key_policy(),
+        ),
+    }
+}
+
+fn handle_config_command(
+    action: ConfigAction,
+    cli_theme: Option<ui::theme::ThemeName>,
+    cli_route: Option<route::RoutePolicy>,
+    cli_host_key: Option<options::HostKeyPolicy>,
+) -> i32 {
+    let path = settings::default_config_path();
+    match action {
+        ConfigAction::Init => match settings::init_config_file(&path) {
+            Ok(()) => {
+                println!("Created configuration template at {}", path.display());
+                0
+            }
+            Err(msg) => {
+                eprintln!("ethyr setup config init: {msg}");
+                1
+            }
+        },
+        ConfigAction::Edit => {
+            if !path.exists()
+                && let Err(msg) = settings::init_config_file(&path)
+            {
+                eprintln!("ethyr setup config edit: {msg}");
+                return 1;
+            }
+            let configured_editor = settings::load_and_validate(&path)
+                .ok()
+                .and_then(|c| c.raw.general.editor);
+            if let Err(err) = sftp_editor::open_in_editor_with(&path, configured_editor.as_deref())
+            {
+                eprintln!("ethyr setup config edit: {err}");
+                return 1;
+            }
+            match settings::load_and_validate(&path) {
+                Ok(_) => {
+                    println!("Configuration valid: {}", path.display());
+                    0
+                }
+                Err(errors) => {
+                    eprintln!("Configuration has validation error(s):");
+                    for err in &errors {
+                        eprintln!("  - {err}");
+                    }
+                    1
+                }
+            }
+        }
+        ConfigAction::Validate => match settings::load_and_validate(&path) {
+            Ok(cfg) => {
+                if cfg.exists {
+                    println!(
+                        "OK: {} is valid (no syntax, value, or keybinding errors)",
+                        path.display()
+                    );
+                } else {
+                    println!(
+                        "OK: {} does not exist yet (using built-in defaults)",
+                        path.display()
+                    );
+                }
+                0
+            }
+            Err(errors) => {
+                eprintln!("Configuration validation failed:");
+                for err in &errors {
+                    eprintln!("  - {err}");
+                }
+                1
+            }
+        },
+        ConfigAction::Show => match settings::load_and_validate(&path) {
+            Ok(cfg) => {
+                let (state, presence) = LocalState::load_with_presence();
+                let eff = settings::resolve_effective(
+                    &cfg,
+                    &state,
+                    &presence,
+                    &CliOverrides {
+                        theme: cli_theme,
+                        route: cli_route,
+                        host_key: cli_host_key,
+                    },
+                );
+                println!("{}", eff.format_show_table());
+                0
+            }
+            Err(errors) => {
+                eprintln!("Cannot show effective settings — configuration is invalid:");
+                for err in &errors {
+                    eprintln!("  - {err}");
+                }
+                1
+            }
+        },
+    }
+}
+
+enum ExitHandoff {
+    Ssh {
+        target: String,
+        landing_dir: Option<String>,
+        has_remote_command: bool,
+    },
+    RemoteTmuxAttach {
+        target: String,
+        session: String,
+        landing_dir: Option<String>,
+        has_remote_command: bool,
+    },
+    TmuxCluster {
+        window_name: String,
+        targets: Vec<(String, String)>,
+        remote_session: Option<String>,
+        sync: bool,
+    },
 }
 
 fn setup_terminal() -> anyhow::Result<Terminal<CrosstermBackend<io::Stdout>>> {
@@ -619,7 +1425,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> an
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<ExitHandoff>> {
     let mut last_tick = Instant::now();
     let tick_rate = Duration::from_millis(250);
 
@@ -637,13 +1443,63 @@ async fn run_event_loop(
         terminal.draw(|frame| ui::render(frame, app))?;
 
         if app.should_quit {
-            break;
+            return Ok(None);
         }
 
         if let Some(suspend) = app.pending_suspend.take() {
-            handle_suspend(terminal, app, suspend).await?;
-            last_tick = Instant::now();
-            continue;
+            match suspend {
+                PendingSuspend::Ssh {
+                    alias,
+                    target,
+                    landing_dir,
+                    has_remote_command,
+                } => {
+                    let final_target = ensure_resolved_target(app, &alias, target).await;
+                    return Ok(Some(ExitHandoff::Ssh {
+                        target: final_target,
+                        landing_dir,
+                        has_remote_command,
+                    }));
+                }
+                PendingSuspend::RemoteTmuxAttach {
+                    alias,
+                    target,
+                    session,
+                    landing_dir,
+                    has_remote_command,
+                } => {
+                    let final_target = ensure_resolved_target(app, &alias, target).await;
+                    return Ok(Some(ExitHandoff::RemoteTmuxAttach {
+                        target: final_target,
+                        session,
+                        landing_dir,
+                        has_remote_command,
+                    }));
+                }
+                PendingSuspend::TmuxCluster {
+                    window_name,
+                    targets,
+                    remote_session,
+                    sync,
+                } => {
+                    let mut resolved_targets = Vec::with_capacity(targets.len());
+                    for (alias, target) in targets {
+                        let final_target = ensure_resolved_target(app, &alias, target).await;
+                        resolved_targets.push((alias, final_target));
+                    }
+                    return Ok(Some(ExitHandoff::TmuxCluster {
+                        window_name,
+                        targets: resolved_targets,
+                        remote_session,
+                        sync,
+                    }));
+                }
+                other => {
+                    handle_suspend(terminal, app, other).await?;
+                    last_tick = Instant::now();
+                    continue;
+                }
+            }
         }
 
         // Poll stdin synchronously with a short timeout (no background EventStream reader thread,
@@ -664,8 +1520,6 @@ async fn run_event_loop(
             tokio::task::yield_now().await;
         }
     }
-
-    Ok(())
 }
 
 async fn handle_suspend(
@@ -673,52 +1527,13 @@ async fn handle_suspend(
     app: &mut App,
     suspend: PendingSuspend,
 ) -> anyhow::Result<()> {
-    // If an interactive SSH/Attach targets a dual-route host whose background probe
-    // hasn't completed yet, resolve the best route before leaving the TUI.
-    let suspend = match suspend {
-        PendingSuspend::Ssh { alias, target } => {
-            let final_target = ensure_resolved_target(app, &alias, target).await;
-            PendingSuspend::Ssh {
-                alias,
-                target: final_target,
-            }
-        }
-        PendingSuspend::RemoteTmuxAttach {
-            alias,
-            target,
-            session,
-        } => {
-            let final_target = ensure_resolved_target(app, &alias, target).await;
-            PendingSuspend::RemoteTmuxAttach {
-                alias,
-                target: final_target,
-                session,
-            }
-        }
-        other => other,
-    };
-
     restore_terminal(terminal)?;
 
     match suspend {
-        PendingSuspend::Ssh { alias, target } => {
-            let res = session::run_interactive_ssh(
-                app.custom_config_arg.as_deref(),
-                &target,
-                app.host_key_policy(),
-            );
-            reenter_tui(terminal)?;
-            match res {
-                Ok(status) if status.success() => {
-                    app.set_info(format!("Closed SSH session '{alias}'"));
-                }
-                Ok(status) => {
-                    app.set_info(format!("SSH session '{alias}' exited with {status}"));
-                }
-                Err(err) => {
-                    app.set_error(err.to_string());
-                }
-            }
+        PendingSuspend::Ssh { .. }
+        | PendingSuspend::RemoteTmuxAttach { .. }
+        | PendingSuspend::TmuxCluster { .. } => {
+            unreachable!("SSH / Attach handoffs exit the TUI before handle_suspend")
         }
         PendingSuspend::CopyKey {
             alias,
@@ -791,7 +1606,7 @@ async fn handle_suspend(
             }
         }
         PendingSuspend::EditLocal { path } => {
-            let res = editor::open_in_editor(&path);
+            let res = sftp_editor::open_in_editor_with(&path, app.settings.editor.value.as_deref());
             reenter_tui(terminal)?;
             let _ = app.sftp.refresh_local();
             match res {
@@ -800,11 +1615,36 @@ async fn handle_suspend(
             }
         }
         PendingSuspend::EditRemote { temp } => {
-            let res = editor::open_in_editor(&temp.local_path);
+            let res = sftp_editor::open_in_editor_with(
+                &temp.local_path,
+                app.settings.editor.value.as_deref(),
+            );
             reenter_tui(terminal)?;
             match res {
                 Ok(()) => app.finish_remote_edit(temp),
                 Err(err) => app.set_error(err.to_string()),
+            }
+        }
+        PendingSuspend::InteractiveSftpAuth {
+            alias,
+            target,
+            initial_path,
+        } => {
+            let persist_secs = app.settings.sftp_control_persist_seconds.value;
+            let res = control_master::run_interactive_master_auth(
+                app.custom_config_arg.as_deref(),
+                &target,
+                app.host_key_policy(),
+                persist_secs,
+            );
+            reenter_tui(terminal)?;
+            match res {
+                Ok(sock) => {
+                    app.retry_sftp_with_control_path(&alias, &target, initial_path, sock);
+                }
+                Err(err) => {
+                    app.set_error(err.to_string());
+                }
             }
         }
         PendingSuspend::Rsync { job } => {
@@ -828,50 +1668,6 @@ async fn handle_suspend(
                 }
             }
         }
-        PendingSuspend::RemoteTmuxAttach {
-            alias,
-            target,
-            session,
-        } => {
-            let res = tmux::run_interactive_remote_attach(
-                app.custom_config_arg.as_deref(),
-                &target,
-                &session,
-                app.host_key_policy(),
-            );
-            reenter_tui(terminal)?;
-            match res {
-                Ok(status) if status.success() => {
-                    app.set_info(format!("Detached from tmux '{session}' on '{alias}'"));
-                }
-                Ok(status) => {
-                    app.set_info(format!(
-                        "Remote tmux '{session}' on '{alias}' exited with {status}"
-                    ));
-                }
-                Err(err) => app.set_error(err.to_string()),
-            }
-        }
-        PendingSuspend::TmuxCluster {
-            window_name,
-            targets,
-            remote_session,
-            sync,
-        } => {
-            let res = tmux::open_local_tmux_cluster(
-                app.custom_config_arg.as_deref(),
-                &window_name,
-                &targets,
-                remote_session.as_deref(),
-                sync,
-                app.host_key_policy(),
-            );
-            reenter_tui(terminal)?;
-            match res {
-                Ok(()) => app.set_info(format!("Closed tmux cluster '{window_name}'")),
-                Err(err) => app.set_error(err.to_string()),
-            }
-        }
     }
 
     Ok(())
@@ -887,106 +1683,18 @@ fn apply_cli_user_override(app: &mut App, aliases: &[String], user: Option<&str>
     app.rebuild_merged_hosts();
 }
 
-enum AttachTargets {
-    None(String),
-    AmbiguousSingle {
-        query: String,
-        aliases: Vec<String>,
-        user: Option<String>,
-    },
-    Single(Box<SshHost>),
-    Cluster {
-        label: String,
-        hosts: Vec<SshHost>,
-    },
-}
-
-fn resolve_attach_targets(
+fn resolve_cluster_targets(
     hosts: &[SshHost],
     queries: &[String],
     tag: Option<&str>,
     global_user: Option<&str>,
-) -> AttachTargets {
-    if let Some(t) = tag {
-        let matched: Vec<SshHost> = hosts
-            .iter()
-            .filter(|h| h.tags.iter().any(|ht| ht.eq_ignore_ascii_case(t)))
-            .cloned()
-            .map(|mut h| {
-                if let Some(u) = global_user {
-                    h.session_user = Some(u.to_string());
-                }
-                h
-            })
-            .collect();
-        return match matched.len() {
-            0 => AttachTargets::None(format!("no host found with tag '{t}'")),
-            1 => AttachTargets::Single(Box::new(matched.into_iter().next().unwrap())),
-            _ => AttachTargets::Cluster {
-                label: format!("tag:{t}"),
-                hosts: matched,
-            },
-        };
-    }
-
-    if queries.len() == 1 {
-        let (inline_user, q) = split_user_query(&queries[0]);
-        let eff_user = global_user.or(inline_user);
-        let matched = match_hosts_for_cli(hosts, q);
-        return match matched.len() {
-            0 => AttachTargets::None(format!("no host matching '{q}' in SSH config or Tailscale")),
-            1 => {
-                let mut h = matched[0].clone();
-                if let Some(u) = eff_user {
-                    h.session_user = Some(u.to_string());
-                }
-                AttachTargets::Single(Box::new(h))
-            }
-            _ => AttachTargets::AmbiguousSingle {
-                query: q.to_string(),
-                aliases: matched.iter().map(|h| h.alias.clone()).collect(),
-                user: eff_user.map(ToString::to_string),
-            },
-        };
-    }
-
-    let mut chosen: Vec<SshHost> = Vec::new();
-    for raw_q in queries {
-        let (inline_user, q) = split_user_query(raw_q);
-        let eff_user = global_user.or(inline_user);
-        let matched = match_hosts_for_cli(hosts, q);
-        match matched.len() {
-            0 => return AttachTargets::None(format!("no host matching '{q}'")),
-            1 => {
-                let mut h = matched[0].clone();
-                if let Some(u) = eff_user {
-                    h.session_user = Some(u.to_string());
-                }
-                if !chosen.iter().any(|existing| {
-                    existing.alias == h.alias && existing.session_user == h.session_user
-                }) {
-                    chosen.push(h);
-                }
-            }
-            _ => {
-                let candidates: Vec<&str> = matched.iter().map(|h| h.alias.as_str()).collect();
-                return AttachTargets::None(format!(
-                    "ambiguous host query '{q}' matches {} hosts: {} — use exact aliases or --tag",
-                    candidates.len(),
-                    candidates.join(", ")
-                ));
-            }
-        }
-    }
-
-    match chosen.len() {
-        0 => AttachTargets::None("no matching hosts".to_string()),
-        1 => AttachTargets::Single(Box::new(chosen.into_iter().next().unwrap())),
-        n => AttachTargets::Cluster {
-            label: format!("cluster:{n}"),
-            hosts: chosen,
-        },
-    }
+) -> Result<(String, Vec<SshHost>), String> {
+    let chosen = resolve_run_targets(hosts, queries, tag, global_user)?;
+    let label = match (tag, queries.is_empty()) {
+        (Some(t), true) => format!("tag:{t}"),
+        _ => format!("cluster:{}", chosen.len()),
+    };
+    Ok((label, chosen))
 }
 
 fn reenter_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow::Result<()> {
@@ -1319,7 +2027,7 @@ async fn execute_cli_host_validate(
 
     if interactive && !json_out {
         if !io::stdin().is_terminal() {
-            eprintln!("ethyr host-validate: --interactive requires a TTY");
+            eprintln!("ethyr host validate: --interactive requires a TTY");
         } else {
             let unknown_indices: Vec<usize> = results
                 .iter()
@@ -1452,7 +2160,7 @@ async fn execute_cli_host_validate(
         println!("Summary: {}", summary_parts.join(" • "));
         if unknown_count > 0 && !interactive && !accept_new {
             println!(
-                "Tip: run `ethyr host-validate -i` to verify fingerprints interactively, or `--accept-new` (TOFU)."
+                "Tip: run `ethyr host validate -i` to verify fingerprints interactively, or `--accept-new` (TOFU)."
             );
         }
     }
@@ -1633,6 +2341,7 @@ mod tests {
             proxy_jump: None,
             forwards: Vec::new(),
             tags: Vec::new(),
+            landing_dir: None,
             note: None,
             pinned: false,
             extra_options: Vec::new(),
@@ -1669,7 +2378,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_attach_targets_handles_tag_and_multi_queries() {
+    fn resolve_cluster_targets_handles_tag_and_multi_queries() {
         let mut h1 = mk_host("prod-1", "10.0.0.1");
         h1.tags = vec!["prod".into()];
         let mut h2 = mk_host("prod-2", "10.0.0.2");
@@ -1677,27 +2386,23 @@ mod tests {
         let h3 = mk_host("dev-1", "10.0.0.3");
         let hosts = vec![h1, h2, h3];
 
-        match resolve_attach_targets(&hosts, &[], Some("prod"), Some("root")) {
-            AttachTargets::Cluster { label, hosts } => {
-                assert_eq!(label, "tag:prod");
-                assert_eq!(hosts.len(), 2);
-                assert_eq!(hosts[0].ssh_target(), "root@prod-1");
-            }
-            _ => panic!("Expected Cluster for --tag prod"),
-        }
+        let (label, cluster) =
+            resolve_cluster_targets(&hosts, &[], Some("prod"), Some("root")).unwrap();
+        assert_eq!(label, "tag:prod");
+        assert_eq!(cluster.len(), 2);
+        assert_eq!(cluster[0].ssh_target(), "root@prod-1");
 
-        match resolve_attach_targets(&hosts, &["prod-1".into(), "dev-1".into()], None, None) {
-            AttachTargets::Cluster { hosts, .. } => assert_eq!(hosts.len(), 2),
-            _ => panic!("Expected Cluster for 2 queries"),
-        }
+        let (label, cluster) =
+            resolve_cluster_targets(&hosts, &["prod-1".into(), "dev-1".into()], None, None)
+                .unwrap();
+        assert_eq!(label, "cluster:2");
+        assert_eq!(cluster.len(), 2);
 
-        match resolve_attach_targets(&hosts, &["admin@dev-1".into()], None, None) {
-            AttachTargets::Single(h) => {
-                assert_eq!(h.alias, "dev-1");
-                assert_eq!(h.ssh_target(), "admin@dev-1");
-            }
-            _ => panic!("Expected Single for admin@dev-1"),
-        }
+        let (_, cluster) =
+            resolve_cluster_targets(&hosts, &["admin@dev-1".into()], None, None).unwrap();
+        assert_eq!(cluster.len(), 1);
+        assert_eq!(cluster[0].alias, "dev-1");
+        assert_eq!(cluster[0].ssh_target(), "admin@dev-1");
     }
 
     #[test]
@@ -1787,10 +2492,11 @@ mod tests {
                 .unwrap();
         assert_eq!(cli_tofu.host_key, Some(options::HostKeyPolicy::AcceptNew));
 
-        // `ethyr host-validate` parses flags cleanly and rejects conflicting `-i` + `--accept-new`
+        // `ethyr host validate` parses flags cleanly and rejects conflicting `-i` + `--accept-new`
         let cli_val = Cli::try_parse_from([
             "ethyr",
-            "host-validate",
+            "host",
+            "validate",
             "--tag",
             "prod",
             "-i",
@@ -1800,14 +2506,17 @@ mod tests {
         ])
         .unwrap();
         match cli_val.command {
-            Some(CliCommand::HostValidate {
-                targets,
-                tag,
-                interactive,
-                accept_new,
-                only_issues,
-                timeout,
-                ..
+            Some(CliCommand::Host {
+                action:
+                    HostAction::Validate {
+                        targets,
+                        tag,
+                        interactive,
+                        accept_new,
+                        only_issues,
+                        timeout,
+                        ..
+                    },
             }) => {
                 assert!(targets.is_empty());
                 assert_eq!(tag.as_deref(), Some("prod"));
@@ -1816,38 +2525,112 @@ mod tests {
                 assert!(only_issues);
                 assert_eq!(timeout, 3);
             }
-            _ => panic!("Expected HostValidate subcommand"),
+            _ => panic!("Expected Host Validate subcommand"),
         }
 
-        assert!(Cli::try_parse_from(["ethyr", "host-validate", "-i", "--accept-new"]).is_err());
+        assert!(Cli::try_parse_from(["ethyr", "host", "validate", "-i", "--accept-new"]).is_err());
 
-        // `ethyr ls` & `ethyr completions`
-        let cli_ls = Cli::try_parse_from(["ethyr", "ls", "--tag", "prod", "--names"]).unwrap();
+        // `ethyr host ls`, `ethyr host tags`, `ethyr setup completion`, `ethyr doctor`
+        let cli_ls =
+            Cli::try_parse_from(["ethyr", "host", "ls", "--tag", "prod", "--names"]).unwrap();
         match cli_ls.command {
-            Some(CliCommand::Ls {
-                tag,
-                names,
-                tags,
-                json,
-                ..
+            Some(CliCommand::Host {
+                action: HostAction::Ls {
+                    tag, names, json, ..
+                },
             }) => {
                 assert_eq!(tag.as_deref(), Some("prod"));
                 assert!(names);
-                assert!(!tags);
                 assert!(!json);
             }
-            _ => panic!("Expected Ls subcommand"),
+            _ => panic!("Expected Host Ls subcommand"),
         }
-        assert!(Cli::try_parse_from(["ethyr", "ls", "--names", "--tags"]).is_err());
+
+        let cli_tags =
+            Cli::try_parse_from(["ethyr", "host", "tags", "--no-tailscale", "--json"]).unwrap();
+        assert!(matches!(
+            cli_tags.command,
+            Some(CliCommand::Host {
+                action: HostAction::Tags {
+                    no_tailscale: true,
+                    json: true
+                }
+            })
+        ));
 
         let cli_comp =
-            Cli::try_parse_from(["ethyr", "--theme", "nord", "completions", "zsh"]).unwrap();
+            Cli::try_parse_from(["ethyr", "--theme", "nord", "setup", "completion", "zsh"])
+                .unwrap();
         assert_eq!(cli_comp.theme, Some(ui::theme::ThemeName::Nord));
         match cli_comp.command {
-            Some(CliCommand::Completions { shell }) => {
+            Some(CliCommand::Setup {
+                action: SetupAction::Completion { shell },
+            }) => {
                 assert_eq!(shell, completions::ShellKind::Zsh);
             }
-            _ => panic!("Expected Completions subcommand"),
+            _ => panic!("Expected Setup Completion subcommand"),
+        }
+
+        let cli_doc = Cli::try_parse_from(["ethyr", "doctor", "--json"]).unwrap();
+        assert!(matches!(
+            cli_doc.command,
+            Some(CliCommand::Doctor { json: true })
+        ));
+
+        // `ethyr session attach | ls | cluster`
+        assert!(matches!(
+            Cli::try_parse_from(["ethyr", "session", "attach", "prod", "-s", "work", "-w"])
+                .unwrap()
+                .command,
+            Some(CliCommand::Session {
+                action: SessionAction::Attach {
+                    ref query,
+                    session: Some(ref s),
+                    window: true,
+                    split: false,
+                    ..
+                }
+            }) if query == "prod" && s == "work"
+        ));
+        assert!(
+            Cli::try_parse_from(["ethyr", "session", "attach", "prod", "-w", "--split"]).is_err()
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["ethyr", "session", "ls", "prod"])
+                .unwrap()
+                .command,
+            Some(CliCommand::Session {
+                action: SessionAction::Ls { ref query, .. }
+            }) if query == "prod"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["ethyr", "session", "cluster", "--tag", "prod", "--no-sync"])
+                .unwrap()
+                .command,
+            Some(CliCommand::Session {
+                action: SessionAction::Cluster {
+                    tag: Some(ref t),
+                    no_sync: true,
+                    ..
+                }
+            }) if t == "prod"
+        ));
+
+        // Old v0.2 top-level commands are cleanly removed
+        for removed in [
+            vec!["ethyr", "ls"],
+            vec!["ethyr", "host-validate"],
+            vec!["ethyr", "files"],
+            vec!["ethyr", "edit", "foo"],
+            vec!["ethyr", "attach", "prod"],
+            vec!["ethyr", "config", "show"],
+            vec!["ethyr", "completions", "bash"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&removed).is_err(),
+                "expected removed command {:?} to fail",
+                removed
+            );
         }
     }
 
@@ -1919,5 +2702,164 @@ Host api-prod
         assert_eq!(prod.effective_user(), Some("auditor"));
         assert_eq!(dev.ssh_target(), "auditor@api-dev");
         assert_eq!(prod.ssh_target(), "auditor@api-prod");
+    }
+
+    #[test]
+    fn files_and_edit_cli_parse_local_and_remote_targets() {
+        // `ethyr file open` & `ethyr file edit` replace removed top-level `sftp`/`files`/`edit`
+        assert!(Cli::try_parse_from(["ethyr", "sftp", "lab1"]).is_err());
+
+        let cli_files_cwd = Cli::try_parse_from(["ethyr", "file", "open"]).unwrap();
+        assert!(matches!(
+            cli_files_cwd.command,
+            Some(CliCommand::File {
+                action: FileAction::Open {
+                    target: None,
+                    user: None
+                }
+            })
+        ));
+
+        let cli_files_remote =
+            Cli::try_parse_from(["ethyr", "file", "open", "-l", "root", "lab1:/var/log"]).unwrap();
+        assert!(matches!(
+            cli_files_remote.command,
+            Some(CliCommand::File {
+                action: FileAction::Open {
+                    target: Some(ref t),
+                    user: Some(ref u)
+                }
+            }) if t == "lab1:/var/log" && u == "root"
+        ));
+
+        let cli_edit =
+            Cli::try_parse_from(["ethyr", "file", "edit", "lab1:/etc/nginx/nginx.conf"]).unwrap();
+        assert!(matches!(
+            cli_edit.command,
+            Some(CliCommand::File {
+                action: FileAction::Edit {
+                    target: ref t,
+                    user: None
+                }
+            }) if t == "lab1:/etc/nginx/nginx.conf"
+        ));
+
+        // Adaptive `parse_files_target`
+        assert!(matches!(
+            parse_files_target(None, None).unwrap(),
+            FilesTarget::Local(_)
+        ));
+        assert!(parse_files_target(None, Some("root")).is_err());
+        assert_eq!(
+            parse_files_target(Some("/etc"), None).unwrap(),
+            FilesTarget::Local(PathBuf::from("/etc"))
+        );
+        assert_eq!(
+            parse_files_target(Some("./src"), None).unwrap(),
+            FilesTarget::Local(PathBuf::from("./src"))
+        );
+        assert_eq!(
+            parse_files_target(Some("lab1"), None).unwrap(),
+            FilesTarget::Remote {
+                host_query: "lab1".into(),
+                user: None,
+                remote_path: None
+            }
+        );
+        assert_eq!(
+            parse_files_target(Some("deploy@lab1:/var/log"), None).unwrap(),
+            FilesTarget::Remote {
+                host_query: "lab1".into(),
+                user: Some("deploy".into()),
+                remote_path: Some("/var/log".into())
+            }
+        );
+        assert_eq!(
+            parse_files_target(Some("lab1:~/app"), Some("root")).unwrap(),
+            FilesTarget::Remote {
+                host_query: "lab1".into(),
+                user: Some("root".into()),
+                remote_path: Some("~/app".into())
+            }
+        );
+
+        // Adaptive `parse_edit_target`
+        assert_eq!(
+            parse_edit_target("./compose.yml", None).unwrap(),
+            EditTarget::Local(PathBuf::from("./compose.yml"))
+        );
+        assert_eq!(
+            parse_edit_target("brand-new-file.yaml", None).unwrap(),
+            EditTarget::Local(PathBuf::from("brand-new-file.yaml"))
+        );
+        assert_eq!(
+            parse_edit_target("lab1:/etc/nginx/nginx.conf", None).unwrap(),
+            EditTarget::Remote {
+                host_query: "lab1".into(),
+                user: None,
+                remote_path: "/etc/nginx/nginx.conf".into()
+            }
+        );
+        assert_eq!(
+            parse_edit_target("dev@lab1:~/app.env", None).unwrap(),
+            EditTarget::Remote {
+                host_query: "lab1".into(),
+                user: Some("dev".into()),
+                remote_path: "~/app.env".into()
+            }
+        );
+        assert_eq!(
+            parse_edit_target("lab1:/etc/hosts", Some("root")).unwrap(),
+            EditTarget::Remote {
+                host_query: "lab1".into(),
+                user: Some("root".into()),
+                remote_path: "/etc/hosts".into()
+            }
+        );
+        // `-l` without `host:/path` must error cleanly
+        assert!(parse_edit_target("lab1", Some("root")).is_err());
+        assert!(parse_edit_target("./local.yml", Some("root")).is_err());
+
+        // `ethyr setup config init|edit|show|validate`
+        assert!(matches!(
+            Cli::try_parse_from(["ethyr", "setup", "config", "init"])
+                .unwrap()
+                .command,
+            Some(CliCommand::Setup {
+                action: SetupAction::Config {
+                    action: ConfigAction::Init
+                }
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["ethyr", "setup", "config", "edit"])
+                .unwrap()
+                .command,
+            Some(CliCommand::Setup {
+                action: SetupAction::Config {
+                    action: ConfigAction::Edit
+                }
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["ethyr", "setup", "config", "show"])
+                .unwrap()
+                .command,
+            Some(CliCommand::Setup {
+                action: SetupAction::Config {
+                    action: ConfigAction::Show
+                }
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["ethyr", "setup", "config", "validate"])
+                .unwrap()
+                .command,
+            Some(CliCommand::Setup {
+                action: SetupAction::Config {
+                    action: ConfigAction::Validate
+                }
+            })
+        ));
     }
 }

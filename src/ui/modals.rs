@@ -4,14 +4,16 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
+use crate::actions::{ActionId, KeyBindingMap};
 use crate::app::{
-    CopyKeyModalState, FilePreviewState, HostFormState, Modal, OverwriteGuardState,
-    RemoteTmuxModalState, SnippetFormState, TunnelFormState,
+    App, CopyKeyModalState, FilePreviewState, HostFormState, HostKeyDiagModalState,
+    InteractiveAuthModalState, Modal, OverwriteGuardState, RemoteTmuxModalState, SnippetFormState,
+    TunnelFormState,
 };
 use crate::sftp::format_size;
 use crate::sftp::sync::{RsyncJob, SyncDirection, build_rsync_args};
 use crate::ssh::options::HostKeyPolicy;
-use crate::ui::theme;
+use crate::ui::{bookmarks, history, palette, settings, theme};
 
 pub fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     let vertical = Layout::default()
@@ -33,10 +35,17 @@ pub fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
-pub fn render_modal(frame: &mut Frame, modal: &Modal, host_key_policy: HostKeyPolicy) {
+pub fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, host_key_policy: HostKeyPolicy) {
     match modal {
         Modal::None => {}
-        Modal::Help(scroll) => render_help_modal(frame, *scroll),
+        Modal::Help(scroll) => render_help_modal(frame, *scroll, &app.settings.keybindings),
+        Modal::Palette(state) => palette::render_palette(frame, app, state),
+        Modal::Settings(state) => settings::render_settings_modal(frame, app, state),
+        Modal::Bookmarks(state) => bookmarks::render_bookmarks_modal(frame, app, state),
+        Modal::BookmarkForm(form) => bookmarks::render_bookmark_form(frame, form),
+        Modal::History(state) => history::render_history_modal(frame, app, state),
+        Modal::InteractiveAuthRetry(state) => render_interactive_auth_modal(frame, state),
+        Modal::HostKeyDiag(state) => render_host_key_diag_modal(frame, state),
         Modal::HostForm(form) => render_host_form(frame, form),
         Modal::TunnelForm(form) => render_tunnel_form(frame, form),
         Modal::CopyKey(state) => render_copy_key_modal(frame, state),
@@ -44,6 +53,7 @@ pub fn render_modal(frame: &mut Frame, modal: &Modal, host_key_policy: HostKeyPo
         Modal::SnippetForm(form) => render_snippet_form(frame, form),
         Modal::SyncConfirm(job) => render_sync_confirm_modal(frame, job, host_key_policy),
         Modal::OverwriteGuard(state) => render_overwrite_guard_modal(frame, state),
+        Modal::MiniEditor(_) => {}
         Modal::RemoteTmux(state) => render_remote_tmux_modal(frame, state),
         Modal::Confirm { title, message, .. } => render_confirm_modal(frame, title, message),
         Modal::Input {
@@ -56,7 +66,7 @@ pub fn render_modal(frame: &mut Frame, modal: &Modal, host_key_policy: HostKeyPo
 }
 
 fn render_host_form(frame: &mut Frame, form: &HostFormState) {
-    let area = centered_rect(64, 21, frame.area());
+    let area = centered_rect(68, 23, frame.area());
     frame.render_widget(Clear, area);
 
     let title = if let Some(orig) = &form.original_alias {
@@ -90,6 +100,11 @@ fn render_host_form(frame: &mut Frame, form: &HostFormState) {
         ),
         ("ProxyJump", &form.draft.proxy_jump, "e.g. bastion"),
         ("Tags", &form.draft.tags, "comma-separated, e.g. prod, web"),
+        (
+            "Landing Dir",
+            &form.draft.landing_dir,
+            "optional # dir:, e.g. /srv/app or ~/work",
+        ),
     ];
 
     let mut lines: Vec<Line> = Vec::new();
@@ -451,7 +466,9 @@ fn render_file_preview_modal(frame: &mut Frame, preview: &FilePreviewState) {
         Span::styled("g/G", theme::key_badge_style()),
         Span::styled(" top/end  ", theme::muted_style()),
         Span::styled("e", theme::key_badge_style()),
-        Span::styled(" edit in $EDITOR  ", theme::muted_style()),
+        Span::styled(" mini-edit  ", theme::muted_style()),
+        Span::styled("E", theme::key_badge_style()),
+        Span::styled(" $EDITOR  ", theme::muted_style()),
         Span::styled("Esc/q", theme::key_badge_style()),
         Span::styled(" close", theme::muted_style()),
     ]);
@@ -909,14 +926,180 @@ fn render_overwrite_guard_modal(frame: &mut Frame, state: &OverwriteGuardState) 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_help_modal(frame: &mut Frame, scroll: usize) {
+fn render_interactive_auth_modal(frame: &mut Frame, state: &InteractiveAuthModalState) {
+    let pct_x = if frame.area().width < 80 { 92 } else { 72 };
+    let area = centered_rect(pct_x, 12, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::default()
+        .title(format!(" Interactive SFTP Auth — {} ", state.alias))
+        .title_style(theme::title_style())
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::accent_yellow()))
+        .style(Style::default().bg(theme::bg_surface()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines = vec![
+        Line::from(Span::styled(
+            format!(
+                " Non-interactive SFTP auth was refused for '{}'.",
+                state.target
+            ),
+            Style::default().fg(theme::text_primary()),
+        )),
+        Line::raw(""),
+        Line::from(Span::styled(
+            format!(" Detail: {}", state.error_summary),
+            theme::muted_style(),
+        )),
+        Line::raw(""),
+        Line::from(Span::styled(
+            " OpenSSH can authenticate interactively (password / passphrase / 2FA) via an isolated ControlMaster socket.",
+            Style::default().fg(theme::accent_teal()),
+        )),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" Enter/y", theme::key_badge_style()),
+            Span::styled(" Authenticate in OpenSSH   ", theme::muted_style()),
+            Span::styled("Esc/n", theme::key_badge_style()),
+            Span::styled(" Cancel", theme::muted_style()),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_host_key_diag_modal(frame: &mut Frame, state: &HostKeyDiagModalState) {
+    let pct_x = if frame.area().width < 80 { 94 } else { 78 };
+    let area = centered_rect(pct_x, 19, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::default()
+        .title(format!(" ⚠ HOST KEY CHANGED — {} ", state.diagnostic.alias))
+        .title_style(
+            Style::default()
+                .fg(theme::accent_red())
+                .add_modifier(Modifier::BOLD),
+        )
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::accent_red()))
+        .style(Style::default().bg(theme::bg_surface()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let diag = &state.diagnostic;
+    let kh_label = match (&diag.known_hosts_path, diag.line_number) {
+        (Some(p), Some(line)) => format!("{}:{line}", p.display()),
+        (Some(p), None) => format!("{} (line unknown)", p.display()),
+        (None, _) => "(not identified — manual inspection required)".to_string(),
+    };
+    let fp_label = diag
+        .presented_fingerprint
+        .as_deref()
+        .unwrap_or("(not reported by OpenSSH)");
+    let kt_label = diag.key_type.as_deref().unwrap_or("unknown");
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            " Connection aborted: the server's SSH host key differs from known_hosts!",
+            Style::default()
+                .fg(theme::accent_red())
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" Target:       ", theme::muted_style()),
+            Span::styled(
+                format!("{} (port {})", diag.target, diag.port),
+                Style::default().fg(theme::text_primary()),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" known_hosts:  ", theme::muted_style()),
+            Span::styled(kh_label, Style::default().fg(theme::accent_yellow())),
+        ]),
+        Line::from(vec![
+            Span::styled(" Fingerprint:  ", theme::muted_style()),
+            Span::styled(
+                format!("{kt_label}  {fp_label}"),
+                Style::default().fg(theme::accent_teal()),
+            ),
+        ]),
+        Line::raw(""),
+        Line::from(Span::styled(
+            format!(" {}", diag.verification_hint()),
+            theme::muted_style(),
+        )),
+        Line::raw(""),
+    ];
+
+    if diag.can_safely_remove() {
+        let check_box = if state.verified_out_of_band {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {check_box} "),
+                Style::default()
+                    .fg(if state.verified_out_of_band {
+                        theme::accent_green()
+                    } else {
+                        theme::accent_yellow()
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "I verified the new fingerprint via an independent channel (Space to toggle)",
+                Style::default().fg(theme::text_primary()),
+            ),
+        ]));
+        lines.push(Line::raw(""));
+        if state.verified_out_of_band {
+            lines.push(Line::from(vec![
+                Span::styled(" Esc", theme::key_badge_style()),
+                Span::styled(" Cancel (default)   ", theme::muted_style()),
+                Span::styled("r/Enter", theme::key_badge_style()),
+                Span::styled(
+                    " Backup known_hosts & remove offending entry",
+                    Style::default().fg(theme::accent_red()),
+                ),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(" Esc", theme::key_badge_style()),
+                Span::styled(" Cancel (default)   ", theme::muted_style()),
+                Span::styled("Space", theme::key_badge_style()),
+                Span::styled(
+                    " confirm out-of-band verification first",
+                    theme::muted_style(),
+                ),
+            ]));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            " Offending entry is ambiguous — ethyr will NOT modify known_hosts automatically.",
+            Style::default().fg(theme::accent_yellow()),
+        )));
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled(" Esc/Enter", theme::key_badge_style()),
+            Span::styled(" Close & cancel", theme::muted_style()),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_help_modal(frame: &mut Frame, scroll: usize, kb: &KeyBindingMap) {
     let height = frame.area().height.saturating_sub(2).clamp(10, 34);
     let area = centered_rect(82, height, frame.area());
     frame.render_widget(Clear, area);
 
-    let entry = |k: &'static str, desc: &'static str| {
+    let entry = |k: String, desc: &'static str| {
         Line::from(vec![
-            Span::styled(format!("  {k:<15}"), theme::key_badge_style()),
+            Span::styled(format!("  {k:<17}"), theme::key_badge_style()),
             Span::styled(desc, Style::default().fg(theme::text_primary())),
         ])
     };
@@ -929,69 +1112,178 @@ fn render_help_modal(frame: &mut Frame, scroll: usize) {
         ))
     };
 
+    let k = |id: ActionId| kb.label_for(id);
+
     let lines = vec![
         section("Global"),
         entry(
-            "1 / 2 / 3 / 4",
-            "Switch tabs: Hosts / SFTP / Tunnels / Snippets",
+            format!(
+                "{} / {} / {}",
+                k(ActionId::CommandPalette),
+                k(ActionId::History),
+                k(ActionId::EditEthyrConfig)
+            ),
+            "Command Palette  |  Connection History  |  Settings",
         ),
-        entry("T / ? / q", "Cycle theme  |  Toggle help  |  Quit ethyr"),
+        entry(
+            format!(
+                "{} / {} / {} / {}",
+                k(ActionId::TabHosts),
+                k(ActionId::TabFiles),
+                k(ActionId::TabTunnels),
+                k(ActionId::TabSnippets)
+            ),
+            "Switch tabs: Hosts / Files / Tunnels / Snippets",
+        ),
+        entry(
+            format!(
+                "{} / {} / {}",
+                k(ActionId::CycleTheme),
+                k(ActionId::Help),
+                k(ActionId::Quit)
+            ),
+            "Cycle theme  |  Toggle help  |  Quit ethyr",
+        ),
         Line::raw(""),
         section("Hosts [1]"),
         entry(
-            "Enter / A / f",
-            "SSH  |  Attach (1 host or marked/tag panes)  |  SFTP",
+            format!(
+                "{} / {} / {}",
+                k(ActionId::HostConnect),
+                k(ActionId::HostAttach),
+                k(ActionId::HostSftp)
+            ),
+            "SSH  |  Attach (1 host or marked/tag panes)  |  Files (SFTP)",
         ),
         entry(
-            "S / w / |",
-            "Remote sessions  |  Local window / vertical split",
+            format!(
+                "{} / {} / {} / {}",
+                k(ActionId::HostSessions),
+                k(ActionId::ToggleInspector),
+                k(ActionId::HostTmuxWindow),
+                k(ActionId::HostTmuxSplit)
+            ),
+            "Remote sessions | Inspector | Local window / vertical split",
         ),
         entry(
-            "i / u / c / m / x",
+            format!(
+                "{} / {} / {} / {} / {}",
+                k(ActionId::HostTelemetry),
+                k(ActionId::HostUserOverride),
+                k(ActionId::HostCopyKey),
+                k(ActionId::HostMark),
+                k(ActionId::HostOpenSnippets)
+            ),
             "Telemetry | User override | Copy Key | Mark | Snippets",
         ),
         entry(
-            "/ / g / G / o",
+            format!(
+                "{} / {} / {} / {}",
+                k(ActionId::HostSearch),
+                k(ActionId::HostTagFilter),
+                k(ActionId::HostGroupToggle),
+                k(ActionId::HostSort)
+            ),
             "Search (tag:,user:,host:,ts:) | Tag | Group | Sort",
         ),
         entry(
-            "a / e / d",
-            "Add / Edit (or Import TS) / Delete host (auto-backup)",
+            format!(
+                "{} / {} / {} / {}",
+                k(ActionId::HostAdd),
+                k(ActionId::HostEdit),
+                k(ActionId::HostEditRawConfig),
+                k(ActionId::HostDelete)
+            ),
+            "Add / Edit (Import TS) / Raw ssh_config / Delete host",
         ),
         entry(
-            "p/P/*/V/H/L/R/K",
+            format!(
+                "{}/{}/{}/{}/{}/{}/{}/{}",
+                k(ActionId::HostPing),
+                k(ActionId::HostPingAll),
+                k(ActionId::HostPin),
+                k(ActionId::HostToggleTailscaleAll),
+                k(ActionId::HostToggleGit),
+                k(ActionId::HostGlobalRoute),
+                k(ActionId::HostPerHostRoute),
+                k(ActionId::HostKeyPolicy)
+            ),
             "Ping|All|Pin|TS-All|HideGit|Route|HostKey",
         ),
         Line::raw(""),
-        section("SFTP Dual-Pane [2]"),
-        entry("Tab / h / l", "Switch between Local & Remote panes"),
-        entry("Enter / Bksp", "Open directory / Go to parent directory"),
-        entry("m / a", "Mark/unmark item  |  Select/deselect all in pane"),
+        section("Files [2] (Local / Dual-Pane SFTP)"),
         entry(
-            "/  /  g  /  o",
+            format!(
+                "{} / {} / {}",
+                k(ActionId::OpenBookmarks),
+                k(ActionId::AddBookmark),
+                k(ActionId::FilesDisconnect)
+            ),
+            "Open Bookmarks  |  Add current dir bookmark  |  Disconnect",
+        ),
+        entry(
+            "Tab / h / l".to_string(),
+            "Switch Local/Remote panes (when connected)",
+        ),
+        entry(
+            "Enter / Bksp".to_string(),
+            "Open directory / Go to parent directory",
+        ),
+        entry(
+            "m / a".to_string(),
+            "Mark/unmark item  |  Select/deselect all in pane",
+        ),
+        entry(
+            format!(
+                "{} / {} / {}",
+                k(ActionId::FilesFilter),
+                k(ActionId::FilesGotoPath),
+                k(ActionId::FilesSort)
+            ),
             "Filter pane  |  Jump to path (cd)  |  Cycle sort",
         ),
-        entry("D / S / |", "Toggle Diff  |  Rsync sync  |  SSH tmux split"),
         entry(
-            "u / Space",
+            format!(
+                "{} / {} / {}",
+                k(ActionId::FilesToggleDiff),
+                k(ActionId::FilesRsyncSync),
+                k(ActionId::FilesSplit)
+            ),
+            "Toggle Diff  |  Rsync sync  |  SSH tmux split",
+        ),
+        entry(
+            format!("{} / Space", k(ActionId::FilesTransfer)),
             "Upload/Download (overwrite guard, atomic, Ctrl+x cancel)",
         ),
         entry(
-            "v / e / M",
-            "Quick preview  |  Edit in $EDITOR  |  chmod (octal)",
+            format!(
+                "{} / {} / {} / {}",
+                k(ActionId::FilesPreview),
+                k(ActionId::FilesMiniEdit),
+                k(ActionId::FilesExternalEdit),
+                k(ActionId::FilesChmod)
+            ),
+            "Preview  |  Mini-editor  |  $EDITOR  |  chmod (octal)",
         ),
         entry(
-            "n / R / d / .",
-            "Mkdir  |  Rename  |  Delete  |  Toggle dotfiles",
+            format!(
+                "{} / {} / {} / {}",
+                k(ActionId::FilesNewFile),
+                k(ActionId::FilesMkdir),
+                k(ActionId::FilesRename),
+                k(ActionId::FilesDelete)
+            ),
+            "New file  |  Mkdir  |  Rename  |  Delete",
         ),
+        entry(k(ActionId::FilesToggleHidden), "Toggle dotfiles"),
         Line::raw(""),
         section("Tunnels [3] & Snippets [4]"),
         entry(
-            "Tunnels",
+            "Tunnels".to_string(),
             "Enter/Space: Toggle  |  a: New  |  d: Del  |  X: Stop all",
         ),
         entry(
-            "Snippets",
+            "Snippets".to_string(),
             "Enter: Run multi-host  |  t: Target scope  |  a/e/d: CRUD  |  Tab: Scroll",
         ),
     ];

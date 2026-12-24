@@ -1,4 +1,6 @@
+pub mod control_master;
 pub mod keys;
+pub mod known_hosts;
 pub mod options;
 pub mod ping;
 pub mod route;

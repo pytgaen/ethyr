@@ -29,5 +29,10 @@ description = "Build optimized release binary"
 run = "cargo build --release"
 
 [tasks.install]
-description = "Install ethyr binary into ~/.cargo/bin"
-run = "cargo install --path ."
+description = "Install ethyr binary atomically into ~/.cargo/bin (safe while running)"
+run = """
+cargo build --release
+mkdir -p ~/.cargo/bin
+install -m 755 target/release/ethyr ~/.cargo/bin/.ethyr.new
+mv -f ~/.cargo/bin/.ethyr.new ~/.cargo/bin/ethyr
+"""

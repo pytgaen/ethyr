@@ -6,20 +6,24 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, bail};
 use tempfile::TempDir;
 
-/// Resolve the user's preferred terminal editor from `$VISUAL`, `$EDITOR`, or sensible fallbacks.
-pub fn resolve_editor_command() -> Vec<String> {
-    let raw = env::var("VISUAL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+/// Resolve the user's preferred terminal editor from an optional configured editor,
+/// `$VISUAL`, `$EDITOR`, or sensible fallbacks.
+pub fn resolve_editor_command(configured: Option<&str>) -> Vec<String> {
+    let raw = configured
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| env::var("VISUAL").ok().filter(|s| !s.trim().is_empty()))
         .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| "vi".to_string());
 
     shlex::split(&raw).unwrap_or_else(|| vec![raw])
 }
 
-/// Open a local file in `$VISUAL` / `$EDITOR`. Must be called while the TUI is suspended.
-pub fn open_in_editor(path: &Path) -> anyhow::Result<()> {
-    let parts = resolve_editor_command();
+/// Open a local file in the configured editor or `$VISUAL` / `$EDITOR`.
+/// Must be called while the TUI is suspended (or from CLI).
+pub fn open_in_editor_with(path: &Path, configured: Option<&str>) -> anyhow::Result<()> {
+    let parts = resolve_editor_command(configured);
     let Some((program, args)) = parts.split_first() else {
         bail!("Empty editor command");
     };

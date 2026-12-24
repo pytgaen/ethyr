@@ -101,7 +101,7 @@ pub fn enrich_host_key_error(stderr: &str, ssh_target: &str, policy: HostKeyPoli
             "Host key CHANGED for '{host_only}' (reinstalled server or MITM). Reset with: ssh-keygen -R {host_only}"
         ),
         Some(HostKeyIssue::Unknown) if policy == HostKeyPolicy::Ask => format!(
-            "Unknown host key for '{host_only}' (policy: ask). Connect once via SSH, run `ethyr host-validate -i`, or use `--host-key accept-new`."
+            "Unknown host key for '{host_only}' (policy: ask). Connect once via SSH, run `ethyr host validate -i`, or use `--host-key accept-new`."
         ),
         _ => trimmed.to_string(),
     }
@@ -140,7 +140,7 @@ pub fn prompt_accept_host_key(config_path: Option<&Path>, ssh_target: &str) -> a
     Ok(())
 }
 
-/// Result status for `ethyr host-validate`.
+/// Result status for `ethyr host validate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostValidationStatus {
@@ -174,7 +174,7 @@ pub struct HostValidationOutcome {
     pub detail: String,
 }
 
-/// Classify a non-zero `ssh -o BatchMode=yes ... exit` stderr output for `host-validate`.
+/// Classify a non-zero `ssh -o BatchMode=yes ... exit` stderr output for `host validate`.
 pub fn classify_validation_failure(
     stderr: &str,
     ssh_target: &str,

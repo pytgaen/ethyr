@@ -231,6 +231,7 @@ mod tests {
             proxy_jump: None,
             forwards: Vec::new(),
             tags: vec!["tailscale".into(), "ts-ssh".into()],
+            landing_dir: None,
             note: None,
             pinned: false,
             extra_options: Vec::new(),

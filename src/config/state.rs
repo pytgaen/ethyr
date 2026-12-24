@@ -31,17 +31,38 @@ pub struct LocalState {
     pub hide_git_hosts: bool,
 }
 
+/// Tracks which preference keys were explicitly present in `state.json`
+/// so settings resolution can distinguish `state.json` from built-in defaults.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StatePresence {
+    pub route_policy: bool,
+    pub host_key_checking: bool,
+    pub theme: bool,
+    pub hide_git_hosts: bool,
+}
+
 impl LocalState {
     pub fn state_path() -> PathBuf {
         crate::fsutil::ethyr_config_dir().join("state.json")
     }
 
-    pub fn load() -> Self {
+    pub fn load_with_presence() -> (Self, StatePresence) {
         let path = Self::state_path();
-        fs::read_to_string(path)
+        let Ok(raw) = fs::read_to_string(path) else {
+            return (Self::default(), StatePresence::default());
+        };
+        let presence = serde_json::from_str::<serde_json::Value>(&raw)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .and_then(|v| v.as_object().cloned())
+            .map(|obj| StatePresence {
+                route_policy: obj.contains_key("route_policy"),
+                host_key_checking: obj.contains_key("host_key_checking"),
+                theme: obj.contains_key("theme"),
+                hide_git_hosts: obj.contains_key("hide_git_hosts"),
+            })
+            .unwrap_or_default();
+        let state = serde_json::from_str(&raw).unwrap_or_default();
+        (state, presence)
     }
 
     pub fn save(&self) {
@@ -109,6 +130,7 @@ impl LocalState {
         self.save();
     }
 
+    #[cfg(test)]
     pub fn effective_route_policy(&self, alias: &str) -> RoutePolicy {
         self.host_route_policies
             .get(alias)

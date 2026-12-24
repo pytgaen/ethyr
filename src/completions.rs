@@ -8,7 +8,7 @@ pub enum ShellKind {
 }
 
 /// Generate a self-contained shell completion script with dynamic host & tag lookup
-/// powered by `ethyr ls --names` and `ethyr ls --tags`.
+/// powered by `ethyr host ls --names` and `ethyr host tags`.
 pub fn generate_completion(shell: ShellKind) -> &'static str {
     match shell {
         ShellKind::Bash => BASH_COMPLETION,
@@ -18,18 +18,19 @@ pub fn generate_completion(shell: ShellKind) -> &'static str {
 }
 
 const BASH_COMPLETION: &str = r#"# ethyr dynamic completion for bash
-# Install: eval "$(ethyr completions bash)"
+# Install: eval "$(ethyr setup completion bash)"
 _ethyr_completions() {
-    local cur prev words cword
+    local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local subcommands="ssh sftp attach run host-validate ls completions help"
+    local subcommands="ssh run host file session setup doctor help"
     local global_opts="-F --config --route --host-key --theme -h --help -V --version"
 
-    # Find active subcommand & detect whether `--` has already been passed
-    local subcmd=""
+    # Collect positional command path before COMP_CWORD, skipping option values
+    local -a pos=()
     local after_double_dash=0
+    local skip_next=0
     local i
     for ((i=1; i<COMP_CWORD; i++)); do
         local w="${COMP_WORDS[i]}"
@@ -37,13 +38,22 @@ _ethyr_completions() {
             after_double_dash=1
             break
         fi
-        if [[ -z "$subcmd" && "$w" != -* ]]; then
-            case "$w" in
-                ssh|sftp|attach|run|host-validate|ls|completions|help)
-                    subcmd="$w"
-                    ;;
-            esac
+        if [[ "$skip_next" -eq 1 ]]; then
+            skip_next=0
+            continue
         fi
+        case "$w" in
+            -F|--config|--route|--host-key|--theme|--tag|-l|--user|-s|--session|-c|--cmd|--timeout)
+                skip_next=1
+                continue
+                ;;
+            -*)
+                continue
+                ;;
+            *)
+                pos+=("$w")
+                ;;
+        esac
     done
 
     # After `--` in `ethyr run`, defer to default command/file completion
@@ -72,13 +82,16 @@ _ethyr_completions() {
             ;;
         --tag)
             local tags
-            tags="$(ethyr ls --tags 2>/dev/null)"
+            tags="$(ethyr host tags 2>/dev/null)"
             COMPREPLY=( $(compgen -W "$tags" -- "$cur") )
             return 0
             ;;
     esac
 
-    if [[ -z "$subcmd" ]]; then
+    local cmd1="${pos[0]:-}"
+    local cmd2="${pos[1]:-}"
+
+    if [[ -z "$cmd1" ]]; then
         if [[ "$cur" == -* ]]; then
             COMPREPLY=( $(compgen -W "$global_opts" -- "$cur") )
         else
@@ -87,27 +100,13 @@ _ethyr_completions() {
         return 0
     fi
 
-    case "$subcmd" in
-        completions)
-            COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
-            return 0
-            ;;
-        ssh|sftp)
+    case "$cmd1" in
+        ssh)
             if [[ "$cur" == -* ]]; then
                 COMPREPLY=( $(compgen -W "-l --user $global_opts" -- "$cur") )
             else
                 local hosts
-                hosts="$(ethyr ls --names 2>/dev/null)"
-                COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
-            fi
-            return 0
-            ;;
-        attach)
-            if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--tag -l --user -s --session --ls -w --window --split --no-sync $global_opts" -- "$cur") )
-            else
-                local hosts
-                hosts="$(ethyr ls --names 2>/dev/null)"
+                hosts="$(ethyr host ls --names 2>/dev/null)"
                 COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
             fi
             return 0
@@ -117,29 +116,117 @@ _ethyr_completions() {
                 COMPREPLY=( $(compgen -W "--tag -c --cmd -l --user --json $global_opts" -- "$cur") )
             else
                 local hosts
-                hosts="$(ethyr ls --names 2>/dev/null)"
+                hosts="$(ethyr host ls --names 2>/dev/null)"
                 COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
             fi
             return 0
             ;;
-        host-validate)
+        doctor)
             if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--tag -i --interactive --accept-new --only-issues --include-git --timeout -l --user --json $global_opts" -- "$cur") )
-            else
-                local hosts
-                hosts="$(ethyr ls --names 2>/dev/null)"
-                COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--json $global_opts" -- "$cur") )
             fi
             return 0
             ;;
-        ls)
-            if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--tag --names --tags --no-tailscale --json $global_opts" -- "$cur") )
-            else
-                local hosts
-                hosts="$(ethyr ls --names 2>/dev/null)"
-                COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
+        host)
+            if [[ -z "$cmd2" ]]; then
+                COMPREPLY=( $(compgen -W "ls tags validate" -- "$cur") )
+                return 0
             fi
+            case "$cmd2" in
+                ls)
+                    if [[ "$cur" == -* ]]; then
+                        COMPREPLY=( $(compgen -W "--tag --names --no-tailscale --json $global_opts" -- "$cur") )
+                    else
+                        local hosts
+                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
+                    fi
+                    ;;
+                tags)
+                    if [[ "$cur" == -* ]]; then
+                        COMPREPLY=( $(compgen -W "--no-tailscale --json $global_opts" -- "$cur") )
+                    fi
+                    ;;
+                validate)
+                    if [[ "$cur" == -* ]]; then
+                        COMPREPLY=( $(compgen -W "--tag -i --interactive --accept-new --only-issues --include-git --timeout -l --user --json $global_opts" -- "$cur") )
+                    else
+                        local hosts
+                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
+                    fi
+                    ;;
+            esac
+            return 0
+            ;;
+        file)
+            if [[ -z "$cmd2" ]]; then
+                COMPREPLY=( $(compgen -W "open edit" -- "$cur") )
+                return 0
+            fi
+            case "$cmd2" in
+                open|edit)
+                    if [[ "$cur" == -* ]]; then
+                        COMPREPLY=( $(compgen -W "-l --user $global_opts" -- "$cur") )
+                    else
+                        local hosts files
+                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        files="$(compgen -f -- "$cur")"
+                        COMPREPLY=( $(compgen -W "$hosts" -- "$cur") $files )
+                    fi
+                    ;;
+            esac
+            return 0
+            ;;
+        session)
+            if [[ -z "$cmd2" ]]; then
+                COMPREPLY=( $(compgen -W "attach ls cluster" -- "$cur") )
+                return 0
+            fi
+            case "$cmd2" in
+                attach)
+                    if [[ "$cur" == -* ]]; then
+                        COMPREPLY=( $(compgen -W "-l --user -s --session -w --window --split $global_opts" -- "$cur") )
+                    else
+                        local hosts
+                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
+                    fi
+                    ;;
+                ls)
+                    if [[ "$cur" == -* ]]; then
+                        COMPREPLY=( $(compgen -W "-l --user $global_opts" -- "$cur") )
+                    else
+                        local hosts
+                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
+                    fi
+                    ;;
+                cluster)
+                    if [[ "$cur" == -* ]]; then
+                        COMPREPLY=( $(compgen -W "--tag -l --user -s --session --no-sync $global_opts" -- "$cur") )
+                    else
+                        local hosts
+                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
+                    fi
+                    ;;
+            esac
+            return 0
+            ;;
+        setup)
+            if [[ -z "$cmd2" ]]; then
+                COMPREPLY=( $(compgen -W "config completion" -- "$cur") )
+                return 0
+            fi
+            case "$cmd2" in
+                config)
+                    COMPREPLY=( $(compgen -W "init edit show validate" -- "$cur") )
+                    ;;
+                completion)
+                    COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+                    ;;
+            esac
             return 0
             ;;
     esac
@@ -149,17 +236,17 @@ complete -F _ethyr_completions ethyr
 
 const ZSH_COMPLETION: &str = r#"#compdef ethyr
 # ethyr dynamic completion for zsh
-# Install: eval "$(ethyr completions zsh)"
+# Install: eval "$(ethyr setup completion zsh)"
 
 _ethyr_hosts() {
     local -a hosts
-    hosts=(${(f)"$(ethyr ls --names 2>/dev/null)"})
+    hosts=(${(f)"$(ethyr host ls --names 2>/dev/null)"})
     _describe -t hosts 'ssh/tailscale host' hosts
 }
 
 _ethyr_tags() {
     local -a tags
-    tags=(${(f)"$(ethyr ls --tags 2>/dev/null)"})
+    tags=(${(f)"$(ethyr host tags 2>/dev/null)"})
     _describe -t tags 'host tag' tags
 }
 
@@ -168,12 +255,12 @@ _ethyr() {
     local -a subcommands
     subcommands=(
         'ssh:Quick-connect via SSH'
-        'sftp:Open dual-pane SFTP directly on a host'
-        'attach:Attach to remote tmux or launch multi-host cluster'
         'run:Execute a command in parallel across hosts'
-        'host-validate:Audit connectivity, known_hosts, and SSH auth'
-        'ls:List SSH config & Tailscale hosts'
-        'completions:Generate dynamic shell completion script'
+        'host:List, inspect, and audit SSH & Tailscale hosts'
+        'file:Explore and edit local or remote files over SFTP'
+        'session:Manage remote tmux sessions and multi-host clusters'
+        'setup:Configure Ethyr preferences and shell integration'
+        'doctor:Diagnose local environment, config.toml, and OpenSSH (offline)'
         'help:Print help'
     )
 
@@ -196,21 +283,10 @@ _ethyr() {
             ;;
         args)
             case "${line[1]}" in
-                ssh|sftp)
+                ssh)
                     _arguments $global_args \
                         '(-l --user)'{-l,--user}'[Override SSH username]:user:' \
                         '1:host:_ethyr_hosts'
-                    ;;
-                attach)
-                    _arguments $global_args \
-                        '--tag[Target hosts by tag]:tag:_ethyr_tags' \
-                        '(-l --user)'{-l,--user}'[Override SSH username]:user:' \
-                        '(-s --session)'{-s,--session}'[Remote tmux session name]:session:' \
-                        '--ls[List active remote tmux sessions]' \
-                        '(-w --window)'{-w,--window}'[Open in new local tmux window]' \
-                        '--split[Open in local tmux vertical split]' \
-                        '--no-sync[Disable synchronize-panes for clusters]' \
-                        '*:host:_ethyr_hosts'
                     ;;
                 run)
                     # Stop completing hosts after `--`
@@ -225,29 +301,144 @@ _ethyr() {
                         '--json[Emit structured JSON output]' \
                         '*:host:_ethyr_hosts'
                     ;;
-                host-validate)
+                doctor)
                     _arguments $global_args \
-                        '--tag[Validate hosts matching tag]:tag:_ethyr_tags' \
-                        '(-i --interactive --accept-new)'{-i,--interactive}'[Prompt OpenSSH to accept unknown fingerprints]' \
-                        '(-i --interactive --accept-new)--accept-new[Auto-accept unknown fingerprints (TOFU)]' \
-                        '--only-issues[Only display hosts needing attention]' \
-                        '--include-git[Include Git forge hosts (User git)]' \
-                        '--timeout[SSH connect timeout in seconds]:seconds:' \
-                        '(-l --user)'{-l,--user}'[Override SSH username]:user:' \
-                        '--json[Emit structured JSON output]' \
-                        '*:host:_ethyr_hosts'
+                        '--json[Emit structured JSON diagnostic report]'
                     ;;
-                ls)
-                    _arguments $global_args \
-                        '--tag[Filter by tag]:tag:_ethyr_tags' \
-                        '--names[Print only host aliases]' \
-                        '--tags[Print unique tags]' \
-                        '--no-tailscale[Skip Tailscale discovery]' \
-                        '--json[Emit structured JSON inventory]' \
-                        '1:host:_ethyr_hosts'
+                host)
+                    local -a host_cmds
+                    host_cmds=(
+                        'ls:List SSH config & Tailscale hosts'
+                        'tags:List unique tags across hosts'
+                        'validate:Audit connectivity, known_hosts, and SSH auth'
+                    )
+                    _arguments -C \
+                        '1: :->host_cmd' \
+                        '*::arg:->host_args'
+                    case "$state" in
+                        host_cmd)
+                            _describe -t commands 'host action' host_cmds
+                            ;;
+                        host_args)
+                            case "${line[1]}" in
+                                ls)
+                                    _arguments $global_args \
+                                        '--tag[Filter by tag]:tag:_ethyr_tags' \
+                                        '--names[Print only host aliases]' \
+                                        '--no-tailscale[Skip Tailscale discovery]' \
+                                        '--json[Emit structured JSON inventory]' \
+                                        '1:host:_ethyr_hosts'
+                                    ;;
+                                tags)
+                                    _arguments $global_args \
+                                        '--no-tailscale[Skip Tailscale discovery]' \
+                                        '--json[Emit structured JSON tag list]'
+                                    ;;
+                                validate)
+                                    _arguments $global_args \
+                                        '--tag[Validate hosts matching tag]:tag:_ethyr_tags' \
+                                        '(-i --interactive --accept-new)'{-i,--interactive}'[Prompt OpenSSH to accept unknown fingerprints]' \
+                                        '(-i --interactive --accept-new)--accept-new[Auto-accept unknown fingerprints (TOFU)]' \
+                                        '--only-issues[Only display hosts needing attention]' \
+                                        '--include-git[Include Git forge hosts (User git)]' \
+                                        '--timeout[SSH connect timeout in seconds]:seconds:' \
+                                        '(-l --user)'{-l,--user}'[Override SSH username]:user:' \
+                                        '--json[Emit structured JSON output]' \
+                                        '*:host:_ethyr_hosts'
+                                    ;;
+                            esac
+                            ;;
+                    esac
                     ;;
-                completions)
-                    _arguments '1:shell:(bash zsh fish)'
+                file)
+                    local -a file_cmds
+                    file_cmds=(
+                        'open:Open local or dual-pane remote file explorer'
+                        'edit:Edit a local or remote file in the built-in mini-editor'
+                    )
+                    _arguments -C \
+                        '1: :->file_cmd' \
+                        '*::arg:->file_args'
+                    case "$state" in
+                        file_cmd)
+                            _describe -t commands 'file action' file_cmds
+                            ;;
+                        file_args)
+                            case "${line[1]}" in
+                                open|edit)
+                                    _arguments $global_args \
+                                        '(-l --user)'{-l,--user}'[Override SSH username]:user:' \
+                                        '1:path or host:_alternative "files:local file:_files" "hosts:ssh host:_ethyr_hosts"'
+                                    ;;
+                            esac
+                            ;;
+                    esac
+                    ;;
+                session)
+                    local -a session_cmds
+                    session_cmds=(
+                        'attach:Attach to or create a remote tmux session'
+                        'ls:List active remote tmux sessions on a host'
+                        'cluster:Launch a multi-host local tmux cluster'
+                    )
+                    _arguments -C \
+                        '1: :->session_cmd' \
+                        '*::arg:->session_args'
+                    case "$state" in
+                        session_cmd)
+                            _describe -t commands 'session action' session_cmds
+                            ;;
+                        session_args)
+                            case "${line[1]}" in
+                                attach)
+                                    _arguments $global_args \
+                                        '(-l --user)'{-l,--user}'[Override SSH username]:user:' \
+                                        '(-s --session)'{-s,--session}'[Remote tmux session name]:session:' \
+                                        '(-w --window --split)'{-w,--window}'[Open in new local tmux window]' \
+                                        '(-w --window --split)--split[Open in local tmux vertical split]' \
+                                        '1:host:_ethyr_hosts'
+                                    ;;
+                                ls)
+                                    _arguments $global_args \
+                                        '(-l --user)'{-l,--user}'[Override SSH username]:user:' \
+                                        '1:host:_ethyr_hosts'
+                                    ;;
+                                cluster)
+                                    _arguments $global_args \
+                                        '--tag[Target hosts by tag]:tag:_ethyr_tags' \
+                                        '(-l --user)'{-l,--user}'[Override SSH username]:user:' \
+                                        '(-s --session)'{-s,--session}'[Remote tmux session name]:session:' \
+                                        '--no-sync[Disable synchronize-panes]' \
+                                        '*:host:_ethyr_hosts'
+                                    ;;
+                            esac
+                            ;;
+                    esac
+                    ;;
+                setup)
+                    local -a setup_cmds
+                    setup_cmds=(
+                        'config:Manage user preferences & keybindings (config.toml)'
+                        'completion:Generate dynamic shell completion script'
+                    )
+                    _arguments -C \
+                        '1: :->setup_cmd' \
+                        '*::arg:->setup_args'
+                    case "$state" in
+                        setup_cmd)
+                            _describe -t commands 'setup action' setup_cmds
+                            ;;
+                        setup_args)
+                            case "${line[1]}" in
+                                config)
+                                    _arguments '1:action:(init edit show validate)'
+                                    ;;
+                                completion)
+                                    _arguments '1:shell:(bash zsh fish)'
+                                    ;;
+                            esac
+                            ;;
+                    esac
                     ;;
             esac
             ;;
@@ -258,52 +449,84 @@ compdef _ethyr ethyr
 "#;
 
 const FISH_COMPLETION: &str = r#"# ethyr dynamic completion for fish
-# Install: ethyr completions fish | source
+# Install: ethyr setup completion fish | source
 
 function __ethyr_hosts
-    ethyr ls --names 2>/dev/null
+    ethyr host ls --names 2>/dev/null
 end
 
 function __ethyr_tags
-    ethyr ls --tags 2>/dev/null
+    ethyr host tags 2>/dev/null
 end
 
-function __ethyr_needs_subcommand
+function __ethyr_pos_args
     set -l cmd (commandline -opc)
-    for w in $cmd[2..-1]
-        switch $w
-            case ssh sftp attach run host-validate ls completions help
-                return 1
-        end
-    end
-    return 0
-end
-
-function __ethyr_using_subcommand
-    set -l target $argv[1]
-    set -l cmd (commandline -opc)
+    set -l skip 0
     for w in $cmd[2..-1]
         if test "$w" = "--"
-            return 1
+            break
         end
-        if test "$w" = "$target"
-            return 0
+        if test $skip -eq 1
+            set skip 0
+            continue
+        end
+        switch $w
+            case -F --config --route --host-key --theme --tag -l --user -s --session -c --cmd --timeout
+                set skip 1
+            case '-*'
+                continue
+            case '*'
+                echo $w
         end
     end
-    return 1
+end
+
+function __ethyr_after_double_dash
+    set -l cmd (commandline -opc)
+    contains -- -- $cmd
+end
+
+function __ethyr_at_root
+    set -l pos (__ethyr_pos_args)
+    test (count $pos) -eq 0
+end
+
+function __ethyr_at_sub1
+    set -l target $argv[1]
+    set -l pos (__ethyr_pos_args)
+    test (count $pos) -eq 1; and test "$pos[1]" = "$target"
+end
+
+function __ethyr_in_sub1
+    if __ethyr_after_double_dash
+        return 1
+    end
+    set -l target $argv[1]
+    set -l pos (__ethyr_pos_args)
+    test (count $pos) -ge 1; and test "$pos[1]" = "$target"
+end
+
+function __ethyr_in_sub2
+    if __ethyr_after_double_dash
+        return 1
+    end
+    set -l t1 $argv[1]
+    set -l t2 $argv[2]
+    set -l pos (__ethyr_pos_args)
+    test (count $pos) -ge 2; and test "$pos[1]" = "$t1"; and test "$pos[2]" = "$t2"
 end
 
 # Disable file completions by default
 complete -c ethyr -f
 
-# Subcommands
-complete -c ethyr -n __ethyr_needs_subcommand -a ssh -d 'Quick-connect via SSH'
-complete -c ethyr -n __ethyr_needs_subcommand -a sftp -d 'Open dual-pane SFTP on a host'
-complete -c ethyr -n __ethyr_needs_subcommand -a attach -d 'Attach to remote tmux or multi-host cluster'
-complete -c ethyr -n __ethyr_needs_subcommand -a run -d 'Execute a command in parallel across hosts'
-complete -c ethyr -n __ethyr_needs_subcommand -a host-validate -d 'Audit connectivity, known_hosts, and SSH auth'
-complete -c ethyr -n __ethyr_needs_subcommand -a ls -d 'List SSH config & Tailscale hosts'
-complete -c ethyr -n __ethyr_needs_subcommand -a completions -d 'Generate shell completion script'
+# Top-level subcommands
+complete -c ethyr -n __ethyr_at_root -a ssh -d 'Quick-connect via SSH'
+complete -c ethyr -n __ethyr_at_root -a run -d 'Execute a command in parallel across hosts'
+complete -c ethyr -n __ethyr_at_root -a host -d 'List, inspect, and audit SSH & Tailscale hosts'
+complete -c ethyr -n __ethyr_at_root -a file -d 'Explore and edit local or remote files over SFTP'
+complete -c ethyr -n __ethyr_at_root -a session -d 'Manage remote tmux sessions and clusters'
+complete -c ethyr -n __ethyr_at_root -a setup -d 'Configure Ethyr preferences and shell integration'
+complete -c ethyr -n __ethyr_at_root -a doctor -d 'Diagnose local environment, config.toml, and OpenSSH'
 
 # Global options
 complete -c ethyr -s F -l config -rF -d 'Alternate OpenSSH config file'
@@ -311,47 +534,78 @@ complete -c ethyr -l route -xa 'lan-first ts-first config tailscale' -d 'Routing
 complete -c ethyr -l host-key -xa 'accept-new ask' -d 'StrictHostKeyChecking policy'
 complete -c ethyr -l theme -xa 'catppuccin tokyo-night gruvbox nord dracula' -d 'TUI color theme'
 
-# Dynamic host completions
-complete -c ethyr -n '__ethyr_using_subcommand ssh' -a '(__ethyr_hosts)'
-complete -c ethyr -n '__ethyr_using_subcommand sftp' -a '(__ethyr_hosts)'
-complete -c ethyr -n '__ethyr_using_subcommand attach' -a '(__ethyr_hosts)'
-complete -c ethyr -n '__ethyr_using_subcommand run' -a '(__ethyr_hosts)'
-complete -c ethyr -n '__ethyr_using_subcommand host-validate' -a '(__ethyr_hosts)'
-complete -c ethyr -n '__ethyr_using_subcommand ls' -a '(__ethyr_hosts)'
+# Level 2 subcommands
+complete -c ethyr -n '__ethyr_at_sub1 host' -a ls -d 'List SSH config & Tailscale hosts'
+complete -c ethyr -n '__ethyr_at_sub1 host' -a tags -d 'List unique tags across hosts'
+complete -c ethyr -n '__ethyr_at_sub1 host' -a validate -d 'Audit connectivity, known_hosts, and SSH auth'
 
-# Subcommand options
-complete -c ethyr -n '__ethyr_using_subcommand ssh' -s l -l user -x -d 'Override SSH username'
-complete -c ethyr -n '__ethyr_using_subcommand sftp' -s l -l user -x -d 'Override SSH username'
+complete -c ethyr -n '__ethyr_at_sub1 file' -a open -d 'Open local or dual-pane remote file explorer'
+complete -c ethyr -n '__ethyr_at_sub1 file' -a edit -d 'Edit a local or remote file in the mini-editor'
 
-complete -c ethyr -n '__ethyr_using_subcommand attach' -l tag -xa '(__ethyr_tags)' -d 'Target hosts by tag'
-complete -c ethyr -n '__ethyr_using_subcommand attach' -s l -l user -x -d 'Override SSH username'
-complete -c ethyr -n '__ethyr_using_subcommand attach' -s s -l session -x -d 'Remote tmux session name'
-complete -c ethyr -n '__ethyr_using_subcommand attach' -l ls -d 'List active remote tmux sessions'
-complete -c ethyr -n '__ethyr_using_subcommand attach' -s w -l window -d 'Open in local tmux window'
-complete -c ethyr -n '__ethyr_using_subcommand attach' -l split -d 'Open in local tmux split'
-complete -c ethyr -n '__ethyr_using_subcommand attach' -l no-sync -d 'Disable synchronize-panes'
+complete -c ethyr -n '__ethyr_at_sub1 session' -a attach -d 'Attach to or create a remote tmux session'
+complete -c ethyr -n '__ethyr_at_sub1 session' -a ls -d 'List active remote tmux sessions on a host'
+complete -c ethyr -n '__ethyr_at_sub1 session' -a cluster -d 'Launch a multi-host local tmux cluster'
 
-complete -c ethyr -n '__ethyr_using_subcommand run' -l tag -xa '(__ethyr_tags)' -d 'Target hosts by tag'
-complete -c ethyr -n '__ethyr_using_subcommand run' -s c -l cmd -x -d 'Explicit command string'
-complete -c ethyr -n '__ethyr_using_subcommand run' -s l -l user -x -d 'Override SSH username'
-complete -c ethyr -n '__ethyr_using_subcommand run' -l json -d 'Emit JSON output'
+complete -c ethyr -n '__ethyr_at_sub1 setup' -a config -d 'Manage config.toml preferences & keybindings'
+complete -c ethyr -n '__ethyr_at_sub1 setup' -a completion -d 'Generate shell completion script'
 
-complete -c ethyr -n '__ethyr_using_subcommand host-validate' -l tag -xa '(__ethyr_tags)' -d 'Validate hosts by tag'
-complete -c ethyr -n '__ethyr_using_subcommand host-validate' -s i -l interactive -d 'Prompt OpenSSH for unknown keys'
-complete -c ethyr -n '__ethyr_using_subcommand host-validate' -l accept-new -d 'Auto-accept unknown keys (TOFU)'
-complete -c ethyr -n '__ethyr_using_subcommand host-validate' -l only-issues -d 'Only show hosts needing attention'
-complete -c ethyr -n '__ethyr_using_subcommand host-validate' -l include-git -d 'Include User git hosts'
-complete -c ethyr -n '__ethyr_using_subcommand host-validate' -l timeout -x -d 'Connect timeout in seconds'
-complete -c ethyr -n '__ethyr_using_subcommand host-validate' -s l -l user -x -d 'Override SSH username'
-complete -c ethyr -n '__ethyr_using_subcommand host-validate' -l json -d 'Emit JSON output'
+# ssh & run & doctor
+complete -c ethyr -n '__ethyr_in_sub1 ssh' -a '(__ethyr_hosts)'
+complete -c ethyr -n '__ethyr_in_sub1 ssh' -s l -l user -x -d 'Override SSH username'
 
-complete -c ethyr -n '__ethyr_using_subcommand ls' -l tag -xa '(__ethyr_tags)' -d 'Filter by tag'
-complete -c ethyr -n '__ethyr_using_subcommand ls' -l names -d 'Print only host aliases'
-complete -c ethyr -n '__ethyr_using_subcommand ls' -l tags -d 'Print unique tags'
-complete -c ethyr -n '__ethyr_using_subcommand ls' -l no-tailscale -d 'Skip Tailscale discovery'
-complete -c ethyr -n '__ethyr_using_subcommand ls' -l json -d 'Emit JSON inventory'
+complete -c ethyr -n '__ethyr_in_sub1 run' -a '(__ethyr_hosts)'
+complete -c ethyr -n '__ethyr_in_sub1 run' -l tag -xa '(__ethyr_tags)' -d 'Target hosts by tag'
+complete -c ethyr -n '__ethyr_in_sub1 run' -s c -l cmd -x -d 'Explicit command string'
+complete -c ethyr -n '__ethyr_in_sub1 run' -s l -l user -x -d 'Override SSH username'
+complete -c ethyr -n '__ethyr_in_sub1 run' -l json -d 'Emit JSON output'
 
-complete -c ethyr -n '__ethyr_using_subcommand completions' -a 'bash zsh fish' -d 'Target shell'
+complete -c ethyr -n '__ethyr_in_sub1 doctor' -l json -d 'Emit JSON diagnostic report'
+
+# host ls | tags | validate
+complete -c ethyr -n '__ethyr_in_sub2 host ls' -a '(__ethyr_hosts)'
+complete -c ethyr -n '__ethyr_in_sub2 host ls' -l tag -xa '(__ethyr_tags)' -d 'Filter by tag'
+complete -c ethyr -n '__ethyr_in_sub2 host ls' -l names -d 'Print only host aliases'
+complete -c ethyr -n '__ethyr_in_sub2 host ls' -l no-tailscale -d 'Skip Tailscale discovery'
+complete -c ethyr -n '__ethyr_in_sub2 host ls' -l json -d 'Emit JSON inventory'
+
+complete -c ethyr -n '__ethyr_in_sub2 host tags' -l no-tailscale -d 'Skip Tailscale discovery'
+complete -c ethyr -n '__ethyr_in_sub2 host tags' -l json -d 'Emit JSON tag list'
+
+complete -c ethyr -n '__ethyr_in_sub2 host validate' -a '(__ethyr_hosts)'
+complete -c ethyr -n '__ethyr_in_sub2 host validate' -l tag -xa '(__ethyr_tags)' -d 'Validate hosts by tag'
+complete -c ethyr -n '__ethyr_in_sub2 host validate' -s i -l interactive -d 'Prompt OpenSSH for unknown keys'
+complete -c ethyr -n '__ethyr_in_sub2 host validate' -l accept-new -d 'Auto-accept unknown keys (TOFU)'
+complete -c ethyr -n '__ethyr_in_sub2 host validate' -l only-issues -d 'Only show hosts needing attention'
+complete -c ethyr -n '__ethyr_in_sub2 host validate' -l include-git -d 'Include User git hosts'
+complete -c ethyr -n '__ethyr_in_sub2 host validate' -l timeout -x -d 'Connect timeout in seconds'
+complete -c ethyr -n '__ethyr_in_sub2 host validate' -s l -l user -x -d 'Override SSH username'
+complete -c ethyr -n '__ethyr_in_sub2 host validate' -l json -d 'Emit JSON output'
+
+# file open | edit
+complete -c ethyr -n '__ethyr_in_sub2 file open' -F -a '(__ethyr_hosts)'
+complete -c ethyr -n '__ethyr_in_sub2 file open' -s l -l user -x -d 'Override SSH username'
+complete -c ethyr -n '__ethyr_in_sub2 file edit' -F -a '(__ethyr_hosts)'
+complete -c ethyr -n '__ethyr_in_sub2 file edit' -s l -l user -x -d 'Override SSH username'
+
+# session attach | ls | cluster
+complete -c ethyr -n '__ethyr_in_sub2 session attach' -a '(__ethyr_hosts)'
+complete -c ethyr -n '__ethyr_in_sub2 session attach' -s l -l user -x -d 'Override SSH username'
+complete -c ethyr -n '__ethyr_in_sub2 session attach' -s s -l session -x -d 'Remote tmux session name'
+complete -c ethyr -n '__ethyr_in_sub2 session attach' -s w -l window -d 'Open in local tmux window'
+complete -c ethyr -n '__ethyr_in_sub2 session attach' -l split -d 'Open in local tmux split'
+
+complete -c ethyr -n '__ethyr_in_sub2 session ls' -a '(__ethyr_hosts)'
+complete -c ethyr -n '__ethyr_in_sub2 session ls' -s l -l user -x -d 'Override SSH username'
+
+complete -c ethyr -n '__ethyr_in_sub2 session cluster' -a '(__ethyr_hosts)'
+complete -c ethyr -n '__ethyr_in_sub2 session cluster' -l tag -xa '(__ethyr_tags)' -d 'Target hosts by tag'
+complete -c ethyr -n '__ethyr_in_sub2 session cluster' -s l -l user -x -d 'Override SSH username'
+complete -c ethyr -n '__ethyr_in_sub2 session cluster' -s s -l session -x -d 'Remote tmux session name'
+complete -c ethyr -n '__ethyr_in_sub2 session cluster' -l no-sync -d 'Disable synchronize-panes'
+
+# setup config | completion
+complete -c ethyr -n '__ethyr_in_sub2 setup config' -a 'init edit show validate' -d 'Config action'
+complete -c ethyr -n '__ethyr_in_sub2 setup completion' -a 'bash zsh fish' -d 'Target shell'
 "#;
 
 #[cfg(test)]
@@ -362,9 +616,15 @@ mod tests {
     fn generates_dynamic_completions_for_all_shells() {
         for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
             let script = generate_completion(shell);
-            assert!(script.contains("ethyr ls --names"));
-            assert!(script.contains("ethyr ls --tags"));
-            assert!(script.contains("host-validate"));
+            assert!(script.contains("ethyr host ls --names"));
+            assert!(script.contains("ethyr host tags"));
+            assert!(script.contains("ethyr setup completion"));
+            assert!(script.contains("doctor"));
+            assert!(script.contains("session"));
+            assert!(script.contains("cluster"));
+            assert!(script.contains("validate"));
+            assert!(!script.contains("host-validate"));
+            assert!(!script.contains("ethyr ls "));
             assert!(script.contains("accept-new"));
             assert!(script.contains("lan-first"));
         }

@@ -18,14 +18,28 @@ pub fn render_hosts(frame: &mut Frame, area: Rect, app: &mut App) {
 
     render_search_bar(frame, chunks[0], app);
 
-    let main_split = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-        .split(chunks[1]);
+    let show_inspector = app.show_inspector && area.width >= 80;
+    if show_inspector {
+        let (table_pct, insp_pct) = if area.width >= 140 {
+            (58, 42)
+        } else {
+            (65, 35)
+        };
+        let main_split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(table_pct),
+                Constraint::Percentage(insp_pct),
+            ])
+            .split(chunks[1]);
 
-    app.ui_rects.hosts_table = main_split[0];
-    render_host_table(frame, main_split[0], app);
-    render_host_details(frame, main_split[1], app);
+        app.ui_rects.hosts_table = main_split[0];
+        render_host_table(frame, main_split[0], app);
+        render_host_details(frame, main_split[1], app);
+    } else {
+        app.ui_rects.hosts_table = chunks[1];
+        render_host_table(frame, chunks[1], app);
+    }
 }
 
 fn render_search_bar(frame: &mut Frame, area: Rect, app: &App) {
@@ -368,6 +382,23 @@ fn render_host_details(frame: &mut Frame, area: Rect, app: &App) {
     if !host.tags.is_empty() {
         lines.push(kv("Tags", host.tags.join(", "), theme::accent_mauve()));
     }
+    if app.is_protected_host(host) {
+        lines.push(kv(
+            "Guard",
+            "⚠ PROTECTED (prod guard active)".to_string(),
+            theme::accent_red(),
+        ));
+    }
+    if let Some(dir) = &host.landing_dir {
+        lines.push(kv("LandingDir", dir.clone(), theme::accent_teal()));
+    }
+    if host.has_remote_command() && host.landing_dir.is_some() {
+        lines.push(kv(
+            "Warning",
+            "RemoteCommand set — # dir: will not override it".to_string(),
+            theme::accent_yellow(),
+        ));
+    }
     if let Some(note) = &host.note {
         lines.push(kv("Note", note.clone(), theme::accent_yellow()));
     }
@@ -580,7 +611,7 @@ fn render_host_details(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("A", theme::key_badge_style()),
         Span::styled(" Attach  ", theme::muted_style()),
         Span::styled("f", theme::key_badge_style()),
-        Span::styled(" SFTP  ", theme::muted_style()),
+        Span::styled(" Files  ", theme::muted_style()),
         Span::styled("i", theme::key_badge_style()),
         Span::styled(" Stats  ", theme::muted_style()),
         Span::styled("c", theme::key_badge_style()),

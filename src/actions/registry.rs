@@ -1,0 +1,1122 @@
+use crate::app::{ActiveTab, App, SftpPane};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionScope {
+    Global,
+    Hosts,
+    Files,
+    Tunnels,
+    Snippets,
+}
+
+impl ActionScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Global => "Global",
+            Self::Hosts => "Hosts",
+            Self::Files => "Files",
+            Self::Tunnels => "Tunnels",
+            Self::Snippets => "Snippets",
+        }
+    }
+
+    pub fn config_section(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Hosts => "hosts",
+            Self::Files => "sftp",
+            Self::Tunnels => "tunnels",
+            Self::Snippets => "snippets",
+        }
+    }
+
+    pub fn from_tab(tab: ActiveTab) -> Self {
+        match tab {
+            ActiveTab::Hosts => Self::Hosts,
+            ActiveTab::Sftp => Self::Files,
+            ActiveTab::Tunnels => Self::Tunnels,
+            ActiveTab::Snippets => Self::Snippets,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionId {
+    // Global
+    CommandPalette,
+    History,
+    EditEthyrConfig,
+    Help,
+    Quit,
+    CycleTheme,
+    TabHosts,
+    TabFiles,
+    TabTunnels,
+    TabSnippets,
+
+    // Hosts
+    HostConnect,
+    HostSftp,
+    HostAttach,
+    HostSessions,
+    ToggleInspector,
+    HostSearch,
+    HostAdd,
+    HostEdit,
+    HostEditRawConfig,
+    HostDelete,
+    HostTelemetry,
+    HostUserOverride,
+    HostCopyKey,
+    HostMark,
+    HostOpenSnippets,
+    HostPing,
+    HostPingAll,
+    HostPin,
+    HostTagFilter,
+    HostGroupToggle,
+    HostSort,
+    HostToggleGit,
+    HostToggleTailscaleAll,
+    HostGlobalRoute,
+    HostPerHostRoute,
+    HostKeyPolicy,
+    HostTmuxWindow,
+    HostTmuxSplit,
+    HostReload,
+
+    // Files / SFTP
+    OpenBookmarks,
+    AddBookmark,
+    FilesPreview,
+    FilesMiniEdit,
+    FilesExternalEdit,
+    FilesTransfer,
+    FilesNewFile,
+    FilesMkdir,
+    FilesRename,
+    FilesDelete,
+    FilesChmod,
+    FilesFilter,
+    FilesGotoPath,
+    FilesSort,
+    FilesToggleHidden,
+    FilesToggleDiff,
+    FilesRsyncSync,
+    FilesDisconnect,
+    FilesSsh,
+    FilesAttach,
+    FilesSplit,
+    FilesRefresh,
+
+    // Tunnels
+    TunnelToggle,
+    TunnelNew,
+    TunnelDelete,
+    TunnelStopAll,
+
+    // Snippets
+    SnippetRun,
+    SnippetCycleScope,
+    SnippetAdd,
+    SnippetEdit,
+    SnippetDelete,
+}
+
+impl ActionId {
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::CommandPalette => "command_palette",
+            Self::History => "history",
+            Self::EditEthyrConfig => "config",
+            Self::Help => "help",
+            Self::Quit => "quit",
+            Self::CycleTheme => "theme",
+            Self::TabHosts => "tab_hosts",
+            Self::TabFiles => "tab_files",
+            Self::TabTunnels => "tab_tunnels",
+            Self::TabSnippets => "tab_snippets",
+
+            Self::HostConnect => "connect",
+            Self::HostSftp => "sftp",
+            Self::HostAttach => "attach",
+            Self::HostSessions => "sessions",
+            Self::ToggleInspector => "inspector",
+            Self::HostSearch => "search",
+            Self::HostAdd => "add",
+            Self::HostEdit => "edit",
+            Self::HostEditRawConfig => "edit_ssh_config",
+            Self::HostDelete => "delete",
+            Self::HostTelemetry => "telemetry",
+            Self::HostUserOverride => "user_override",
+            Self::HostCopyKey => "copy_key",
+            Self::HostMark => "mark",
+            Self::HostOpenSnippets => "snippets",
+            Self::HostPing => "ping",
+            Self::HostPingAll => "ping_all",
+            Self::HostPin => "pin",
+            Self::HostTagFilter => "tag_filter",
+            Self::HostGroupToggle => "group",
+            Self::HostSort => "sort",
+            Self::HostToggleGit => "hide_git",
+            Self::HostToggleTailscaleAll => "tailscale_all",
+            Self::HostGlobalRoute => "global_route",
+            Self::HostPerHostRoute => "host_route",
+            Self::HostKeyPolicy => "host_key",
+            Self::HostTmuxWindow => "tmux_window",
+            Self::HostTmuxSplit => "tmux_split",
+            Self::HostReload => "reload",
+
+            Self::OpenBookmarks => "bookmarks",
+            Self::AddBookmark => "add_bookmark",
+            Self::FilesPreview => "preview",
+            Self::FilesMiniEdit => "edit",
+            Self::FilesExternalEdit => "external_edit",
+            Self::FilesTransfer => "transfer",
+            Self::FilesNewFile => "new_file",
+            Self::FilesMkdir => "mkdir",
+            Self::FilesRename => "rename",
+            Self::FilesDelete => "delete",
+            Self::FilesChmod => "chmod",
+            Self::FilesFilter => "filter",
+            Self::FilesGotoPath => "goto_path",
+            Self::FilesSort => "sort",
+            Self::FilesToggleHidden => "dotfiles",
+            Self::FilesToggleDiff => "diff",
+            Self::FilesRsyncSync => "rsync",
+            Self::FilesDisconnect => "disconnect",
+            Self::FilesSsh => "ssh",
+            Self::FilesAttach => "attach",
+            Self::FilesSplit => "split",
+            Self::FilesRefresh => "refresh",
+
+            Self::TunnelToggle => "toggle",
+            Self::TunnelNew => "new_tunnel",
+            Self::TunnelDelete => "delete",
+            Self::TunnelStopAll => "stop_all",
+
+            Self::SnippetRun => "run",
+            Self::SnippetCycleScope => "scope",
+            Self::SnippetAdd => "add",
+            Self::SnippetEdit => "edit",
+            Self::SnippetDelete => "delete",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionSpec {
+    pub id: ActionId,
+    pub label: &'static str,
+    pub keywords: &'static str,
+    pub category: &'static str,
+    pub scope: ActionScope,
+    pub default_key: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionAvailability {
+    Available { dynamic_label: Option<String> },
+    Unavailable { reason: String },
+}
+
+impl ActionAvailability {
+    pub fn available() -> Self {
+        Self::Available {
+            dynamic_label: None,
+        }
+    }
+
+    pub fn available_with(label: impl Into<String>) -> Self {
+        Self::Available {
+            dynamic_label: Some(label.into()),
+        }
+    }
+
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self::Unavailable {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Available { .. })
+    }
+}
+
+pub fn all_actions() -> &'static [ActionSpec] {
+    &ACTIONS
+}
+
+/// Evaluate whether an action can currently run and produce a contextual label (with target host/file).
+pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability {
+    let selected_host = app.selected_host();
+    let host_alias = selected_host.map(|h| h.alias.as_str());
+    let remote_alias = app
+        .sftp
+        .remote_alias
+        .as_deref()
+        .filter(|_| app.sftp.remote_client.is_some());
+    let active_entry = match app.sftp.active_pane {
+        SftpPane::Local => app.sftp.selected_local(),
+        SftpPane::Remote => app.sftp.selected_remote(),
+    };
+
+    match spec.id {
+        // Global
+        ActionId::CommandPalette
+        | ActionId::History
+        | ActionId::EditEthyrConfig
+        | ActionId::Help
+        | ActionId::Quit
+        | ActionId::CycleTheme
+        | ActionId::TabHosts
+        | ActionId::TabFiles
+        | ActionId::TabTunnels
+        | ActionId::TabSnippets => ActionAvailability::available(),
+
+        // Hosts
+        ActionId::HostConnect => match host_alias {
+            Some(a) => ActionAvailability::available_with(format!("Open SSH on {a}")),
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostSftp => match host_alias {
+            Some(a) => ActionAvailability::available_with(format!("Open SFTP / Files on {a}")),
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostAttach => {
+            if app.marked_hosts.len() >= 2 {
+                ActionAvailability::available_with(format!(
+                    "Attach tmux cluster ({} marked hosts)",
+                    app.marked_hosts.len()
+                ))
+            } else if let Some(a) = host_alias {
+                ActionAvailability::available_with(format!("Attach remote tmux on {a}"))
+            } else {
+                ActionAvailability::unavailable("Select a host first")
+            }
+        }
+        ActionId::HostSessions => match host_alias {
+            Some(a) => {
+                ActionAvailability::available_with(format!("List remote tmux sessions on {a}"))
+            }
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::ToggleInspector => ActionAvailability::available_with(if app.show_inspector {
+            "Hide Host Inspector"
+        } else {
+            "Show Host Inspector"
+        }),
+        ActionId::HostSearch
+        | ActionId::HostAdd
+        | ActionId::HostEditRawConfig
+        | ActionId::HostPingAll
+        | ActionId::HostTagFilter
+        | ActionId::HostGroupToggle
+        | ActionId::HostSort
+        | ActionId::HostToggleGit
+        | ActionId::HostToggleTailscaleAll
+        | ActionId::HostGlobalRoute
+        | ActionId::HostKeyPolicy
+        | ActionId::HostReload => ActionAvailability::available(),
+        ActionId::HostEdit => match selected_host {
+            Some(h) if h.is_tailscale_discovered() => ActionAvailability::available_with(format!(
+                "Import Tailscale host {} to config",
+                h.alias
+            )),
+            Some(h) if h.is_included => {
+                ActionAvailability::unavailable("Host comes from an included SSH config file")
+            }
+            Some(h) => ActionAvailability::available_with(format!("Edit host {}", h.alias)),
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostDelete => match selected_host {
+            Some(h) if h.is_tailscale_discovered() => ActionAvailability::unavailable(
+                "Tailscale peers cannot be deleted from ~/.ssh/config",
+            ),
+            Some(h) if h.is_included => {
+                ActionAvailability::unavailable("Host comes from an included SSH config file")
+            }
+            Some(h) => ActionAvailability::available_with(format!("Delete host {}", h.alias)),
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostTelemetry => match host_alias {
+            Some(a) => ActionAvailability::available_with(format!("Fetch telemetry for {a}")),
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostUserOverride => match host_alias {
+            Some(a) => ActionAvailability::available_with(format!("Override session user on {a}")),
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostCopyKey => match host_alias {
+            Some(a) => ActionAvailability::available_with(format!("Copy SSH public key to {a}")),
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostMark => match host_alias {
+            Some(a) => ActionAvailability::available_with(format!("Toggle mark on {a}")),
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostOpenSnippets => ActionAvailability::available(),
+        ActionId::HostPing => match host_alias {
+            Some(a) => ActionAvailability::available_with(format!("Ping {a}")),
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostPin => match host_alias {
+            Some(a) => ActionAvailability::available_with(format!("Pin / Unpin {a}")),
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostPerHostRoute => match selected_host {
+            Some(h) if crate::ssh::route::has_distinct_tailscale_route(h) => {
+                ActionAvailability::available_with(format!("Cycle route policy for {}", h.alias))
+            }
+            Some(_) => ActionAvailability::unavailable("Host has no dual Config + Tailscale route"),
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostTmuxWindow | ActionId::HostTmuxSplit => {
+            if !crate::ssh::tmux::in_local_tmux() {
+                ActionAvailability::unavailable("Requires running inside a local tmux session")
+            } else if let Some(a) = host_alias {
+                let kind = if spec.id == ActionId::HostTmuxWindow {
+                    "window"
+                } else {
+                    "split"
+                };
+                ActionAvailability::available_with(format!("Open {a} in tmux {kind}"))
+            } else {
+                ActionAvailability::unavailable("Select a host first")
+            }
+        }
+
+        // Files / SFTP
+        ActionId::OpenBookmarks => {
+            if app.sftp.active_pane == SftpPane::Remote && remote_alias.is_none() {
+                ActionAvailability::unavailable("Connect SFTP to a remote host first")
+            } else {
+                ActionAvailability::available()
+            }
+        }
+        ActionId::AddBookmark => {
+            if app.sftp.active_pane == SftpPane::Remote && remote_alias.is_none() {
+                ActionAvailability::unavailable("Connect SFTP to a remote host first")
+            } else {
+                let dir = match app.sftp.active_pane {
+                    SftpPane::Local => app.sftp.local_dir.display().to_string(),
+                    SftpPane::Remote => app.sftp.remote_dir.clone(),
+                };
+                ActionAvailability::available_with(format!("Bookmark current dir ({dir})"))
+            }
+        }
+        ActionId::FilesPreview => match active_entry {
+            Some(e) if !e.is_dir => {
+                ActionAvailability::available_with(format!("Preview {}", e.name))
+            }
+            _ => ActionAvailability::unavailable("Select a file in Files tab"),
+        },
+        ActionId::FilesMiniEdit => match active_entry {
+            Some(e) if !e.is_dir => {
+                ActionAvailability::available_with(format!("Edit {} (built-in editor)", e.name))
+            }
+            _ => ActionAvailability::unavailable("Select a file in Files tab"),
+        },
+        ActionId::FilesExternalEdit => match active_entry {
+            Some(e) if !e.is_dir => {
+                ActionAvailability::available_with(format!("Edit {} ($EDITOR)", e.name))
+            }
+            _ => ActionAvailability::unavailable("Select a file in Files tab"),
+        },
+        ActionId::FilesTransfer => {
+            if remote_alias.is_none() {
+                ActionAvailability::unavailable("Connect SFTP to a remote host first")
+            } else if active_entry.is_some_and(|e| !e.is_parent) {
+                let dir_label = match app.sftp.active_pane {
+                    SftpPane::Local => "Upload to remote",
+                    SftpPane::Remote => "Download to local",
+                };
+                ActionAvailability::available_with(dir_label)
+            } else {
+                ActionAvailability::unavailable("Select a file or directory to transfer")
+            }
+        }
+        ActionId::FilesNewFile | ActionId::FilesMkdir | ActionId::FilesGotoPath => {
+            if app.sftp.active_pane == SftpPane::Remote && remote_alias.is_none() {
+                ActionAvailability::unavailable("Connect SFTP to a remote host first")
+            } else {
+                ActionAvailability::available()
+            }
+        }
+        ActionId::FilesRename | ActionId::FilesChmod => match active_entry {
+            Some(e) if !e.is_parent => {
+                let verb = if spec.id == ActionId::FilesRename {
+                    "Rename"
+                } else {
+                    "chmod"
+                };
+                ActionAvailability::available_with(format!("{verb} {}", e.name))
+            }
+            _ => ActionAvailability::unavailable("Select a file or directory first"),
+        },
+        ActionId::FilesDelete => {
+            let has_targets = match app.sftp.active_pane {
+                SftpPane::Local => !app.sftp.marked_or_selected_local().is_empty(),
+                SftpPane::Remote => !app.sftp.marked_or_selected_remote().is_empty(),
+            };
+            if has_targets {
+                let pane = match app.sftp.active_pane {
+                    SftpPane::Local => "local",
+                    SftpPane::Remote => "remote",
+                };
+                ActionAvailability::available_with(format!("Delete selected {pane} item(s)"))
+            } else {
+                ActionAvailability::unavailable("Select a file or directory to delete")
+            }
+        }
+        ActionId::FilesFilter
+        | ActionId::FilesSort
+        | ActionId::FilesToggleHidden
+        | ActionId::FilesRefresh => ActionAvailability::available(),
+        ActionId::FilesToggleDiff | ActionId::FilesRsyncSync => {
+            if remote_alias.is_some() {
+                ActionAvailability::available()
+            } else {
+                ActionAvailability::unavailable("Connect SFTP to a remote host first")
+            }
+        }
+        ActionId::FilesDisconnect => match remote_alias {
+            Some(a) => ActionAvailability::available_with(format!("Disconnect SFTP ({a})")),
+            None => ActionAvailability::unavailable("No active SFTP connection"),
+        },
+        ActionId::FilesSsh => match remote_alias {
+            Some(a) => ActionAvailability::available_with(format!("Open SSH on {a}")),
+            None => ActionAvailability::unavailable("No active SFTP connection"),
+        },
+        ActionId::FilesAttach => match remote_alias {
+            Some(a) => ActionAvailability::available_with(format!("Attach remote tmux on {a}")),
+            None => ActionAvailability::unavailable("No active SFTP connection"),
+        },
+        ActionId::FilesSplit => {
+            if remote_alias.is_none() {
+                ActionAvailability::unavailable("No active SFTP connection")
+            } else if !crate::ssh::tmux::in_local_tmux() {
+                ActionAvailability::unavailable("Requires running inside a local tmux session")
+            } else {
+                ActionAvailability::available()
+            }
+        }
+
+        // Tunnels
+        ActionId::TunnelToggle => {
+            if app.tunnels.entries(&app.hosts).is_empty() {
+                ActionAvailability::unavailable("No tunnels configured")
+            } else {
+                ActionAvailability::available()
+            }
+        }
+        ActionId::TunnelNew => {
+            if app.hosts.is_empty() {
+                ActionAvailability::unavailable("Add an SSH host first")
+            } else {
+                ActionAvailability::available()
+            }
+        }
+        ActionId::TunnelDelete => {
+            if app.tunnels.entries(&app.hosts).is_empty() {
+                ActionAvailability::unavailable("No tunnel selected")
+            } else {
+                ActionAvailability::available()
+            }
+        }
+        ActionId::TunnelStopAll => {
+            if app.tunnels.active_count() > 0 {
+                ActionAvailability::available_with(format!(
+                    "Stop all active tunnels ({})",
+                    app.tunnels.active_count()
+                ))
+            } else {
+                ActionAvailability::unavailable("No active tunnels running")
+            }
+        }
+
+        // Snippets
+        ActionId::SnippetRun => match app.selected_snippet() {
+            Some(s) => ActionAvailability::available_with(format!("Run snippet '{}'", s.name)),
+            None => ActionAvailability::unavailable("No snippet selected"),
+        },
+        ActionId::SnippetCycleScope | ActionId::SnippetAdd => ActionAvailability::available(),
+        ActionId::SnippetEdit => match app.selected_snippet() {
+            Some(s) => ActionAvailability::available_with(format!("Edit snippet '{}'", s.name)),
+            None => ActionAvailability::unavailable("No snippet selected"),
+        },
+        ActionId::SnippetDelete => match app.selected_snippet() {
+            Some(s) => ActionAvailability::available_with(format!("Delete snippet '{}'", s.name)),
+            None => ActionAvailability::unavailable("No snippet selected"),
+        },
+    }
+}
+
+static ACTIONS: [ActionSpec; 70] = [
+    // Global
+    ActionSpec {
+        id: ActionId::CommandPalette,
+        label: "Open Command Palette",
+        keywords: "palette command search action run",
+        category: "Global",
+        scope: ActionScope::Global,
+        default_key: "ctrl+p",
+    },
+    ActionSpec {
+        id: ActionId::History,
+        label: "Connection History",
+        keywords: "history recent reconnect ssh sftp tmux",
+        category: "Global",
+        scope: ActionScope::Global,
+        default_key: "ctrl+r",
+    },
+    ActionSpec {
+        id: ActionId::EditEthyrConfig,
+        label: "Open Settings & Keybindings",
+        keywords: "settings config preferences options toml keybindings theme editor",
+        category: "Global",
+        scope: ActionScope::Global,
+        default_key: ",",
+    },
+    ActionSpec {
+        id: ActionId::Help,
+        label: "Show Keybindings & Help",
+        keywords: "help shortcuts keys manual",
+        category: "Global",
+        scope: ActionScope::Global,
+        default_key: "?",
+    },
+    ActionSpec {
+        id: ActionId::Quit,
+        label: "Quit ethyr",
+        keywords: "quit exit close",
+        category: "Global",
+        scope: ActionScope::Global,
+        default_key: "q",
+    },
+    ActionSpec {
+        id: ActionId::CycleTheme,
+        label: "Cycle Color Theme",
+        keywords: "theme color catppuccin tokyo gruvbox nord dracula",
+        category: "Global",
+        scope: ActionScope::Global,
+        default_key: "T",
+    },
+    ActionSpec {
+        id: ActionId::TabHosts,
+        label: "Go to Hosts tab",
+        keywords: "tab hosts servers inventory",
+        category: "Navigation",
+        scope: ActionScope::Global,
+        default_key: "1",
+    },
+    ActionSpec {
+        id: ActionId::TabFiles,
+        label: "Go to Files / SFTP tab",
+        keywords: "tab files sftp explorer",
+        category: "Navigation",
+        scope: ActionScope::Global,
+        default_key: "2",
+    },
+    ActionSpec {
+        id: ActionId::TabTunnels,
+        label: "Go to Tunnels tab",
+        keywords: "tab tunnels port forward socks",
+        category: "Navigation",
+        scope: ActionScope::Global,
+        default_key: "3",
+    },
+    ActionSpec {
+        id: ActionId::TabSnippets,
+        label: "Go to Snippets tab",
+        keywords: "tab snippets commands multi-host",
+        category: "Navigation",
+        scope: ActionScope::Global,
+        default_key: "4",
+    },
+    // Hosts
+    ActionSpec {
+        id: ActionId::HostConnect,
+        label: "Connect via SSH",
+        keywords: "ssh connect shell terminal login",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "enter",
+    },
+    ActionSpec {
+        id: ActionId::HostSftp,
+        label: "Open SFTP / Files on host",
+        keywords: "sftp files transfer browse remote",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "f",
+    },
+    ActionSpec {
+        id: ActionId::HostAttach,
+        label: "Attach remote tmux / cluster",
+        keywords: "tmux attach cluster panes session",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "A",
+    },
+    ActionSpec {
+        id: ActionId::HostSessions,
+        label: "Manage remote tmux sessions",
+        keywords: "tmux sessions list kill rename",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "S",
+    },
+    ActionSpec {
+        id: ActionId::ToggleInspector,
+        label: "Toggle Host Inspector panel",
+        keywords: "inspector details panel sidebar collapse",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "I",
+    },
+    ActionSpec {
+        id: ActionId::HostSearch,
+        label: "Search hosts",
+        keywords: "search filter fuzzy tag user host tailscale",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "/",
+    },
+    ActionSpec {
+        id: ActionId::HostAdd,
+        label: "Add new SSH host",
+        keywords: "add new host create ssh config",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "a",
+    },
+    ActionSpec {
+        id: ActionId::HostEdit,
+        label: "Edit selected SSH host",
+        keywords: "edit modify import tailscale host config",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "e",
+    },
+    ActionSpec {
+        id: ActionId::HostEditRawConfig,
+        label: "Edit raw ~/.ssh/config",
+        keywords: "ssh config raw file editor",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "C",
+    },
+    ActionSpec {
+        id: ActionId::HostDelete,
+        label: "Delete selected SSH host",
+        keywords: "delete remove host destructive",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "d",
+    },
+    ActionSpec {
+        id: ActionId::HostTelemetry,
+        label: "Fetch host telemetry (CPU/RAM/Disk)",
+        keywords: "telemetry stats cpu ram disk uptime",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "i",
+    },
+    ActionSpec {
+        id: ActionId::HostUserOverride,
+        label: "Override SSH user for session",
+        keywords: "user username login override account",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "u",
+    },
+    ActionSpec {
+        id: ActionId::HostCopyKey,
+        label: "Copy SSH public key (ssh-copy-id)",
+        keywords: "key copy ssh-copy-id authorized_keys identity",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "c",
+    },
+    ActionSpec {
+        id: ActionId::HostMark,
+        label: "Mark / Unmark host",
+        keywords: "mark select multi-host cluster snippet",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "m",
+    },
+    ActionSpec {
+        id: ActionId::HostOpenSnippets,
+        label: "Run snippets for host(s)",
+        keywords: "snippets run execute multi-host",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "x",
+    },
+    ActionSpec {
+        id: ActionId::HostPing,
+        label: "Ping selected host",
+        keywords: "ping latency check probe",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "p",
+    },
+    ActionSpec {
+        id: ActionId::HostPingAll,
+        label: "Ping all visible hosts",
+        keywords: "ping all latency probe batch",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "P",
+    },
+    ActionSpec {
+        id: ActionId::HostPin,
+        label: "Pin / Unpin selected host",
+        keywords: "pin favorite star top",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "*",
+    },
+    ActionSpec {
+        id: ActionId::HostTagFilter,
+        label: "Cycle tag filter",
+        keywords: "tag filter prod staging",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "g",
+    },
+    ActionSpec {
+        id: ActionId::HostGroupToggle,
+        label: "Toggle group by hostname",
+        keywords: "group hostname flat alias",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "G",
+    },
+    ActionSpec {
+        id: ActionId::HostSort,
+        label: "Cycle host sort order",
+        keywords: "sort alias recent latency",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "o",
+    },
+    ActionSpec {
+        id: ActionId::HostToggleGit,
+        label: "Hide / Show Git hosts",
+        keywords: "git github gitlab hide show filter",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "H",
+    },
+    ActionSpec {
+        id: ActionId::HostToggleTailscaleAll,
+        label: "Toggle all Tailscale peers",
+        keywords: "tailscale peers all ssh nodes",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "V",
+    },
+    ActionSpec {
+        id: ActionId::HostGlobalRoute,
+        label: "Cycle global route policy",
+        keywords: "route lan tailscale policy global",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "L",
+    },
+    ActionSpec {
+        id: ActionId::HostPerHostRoute,
+        label: "Cycle per-host route policy",
+        keywords: "route host lan tailscale override",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "R",
+    },
+    ActionSpec {
+        id: ActionId::HostKeyPolicy,
+        label: "Toggle host key policy (accept-new / ask)",
+        keywords: "host key checking strict known_hosts security",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "K",
+    },
+    ActionSpec {
+        id: ActionId::HostTmuxWindow,
+        label: "Open SSH in local tmux window",
+        keywords: "tmux window ssh local",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "w",
+    },
+    ActionSpec {
+        id: ActionId::HostTmuxSplit,
+        label: "Open SSH in local tmux split",
+        keywords: "tmux split pane ssh local",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "|",
+    },
+    ActionSpec {
+        id: ActionId::HostReload,
+        label: "Reload SSH config & Tailscale peers",
+        keywords: "reload refresh config tailscale",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "r",
+    },
+    // Files / SFTP
+    ActionSpec {
+        id: ActionId::OpenBookmarks,
+        label: "Open SFTP / Local Bookmarks",
+        keywords: "bookmarks favorites directory jump sftp",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "b",
+    },
+    ActionSpec {
+        id: ActionId::AddBookmark,
+        label: "Bookmark current directory",
+        keywords: "bookmark save add favorite directory",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "ctrl+b",
+    },
+    ActionSpec {
+        id: ActionId::FilesPreview,
+        label: "Preview selected file",
+        keywords: "preview view read hex text file",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "v",
+    },
+    ActionSpec {
+        id: ActionId::FilesMiniEdit,
+        label: "Edit file in built-in editor",
+        keywords: "edit mini editor file text syntax",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "e",
+    },
+    ActionSpec {
+        id: ActionId::FilesExternalEdit,
+        label: "Edit file in external $EDITOR",
+        keywords: "edit external editor vim nvim nano",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "E",
+    },
+    ActionSpec {
+        id: ActionId::FilesTransfer,
+        label: "Upload / Download selected items",
+        keywords: "transfer upload download copy sftp",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "u",
+    },
+    ActionSpec {
+        id: ActionId::FilesNewFile,
+        label: "Create new file",
+        keywords: "new file touch create",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "n",
+    },
+    ActionSpec {
+        id: ActionId::FilesMkdir,
+        label: "Create new directory (mkdir)",
+        keywords: "mkdir new directory folder create",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "N",
+    },
+    ActionSpec {
+        id: ActionId::FilesRename,
+        label: "Rename selected entry",
+        keywords: "rename move file directory",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "R",
+    },
+    ActionSpec {
+        id: ActionId::FilesDelete,
+        label: "Delete selected file(s)",
+        keywords: "delete remove rm destructive file directory",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "d",
+    },
+    ActionSpec {
+        id: ActionId::FilesChmod,
+        label: "Change permissions (chmod)",
+        keywords: "chmod permissions octal mode",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "M",
+    },
+    ActionSpec {
+        id: ActionId::FilesFilter,
+        label: "Filter active pane",
+        keywords: "filter search files pane",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "/",
+    },
+    ActionSpec {
+        id: ActionId::FilesGotoPath,
+        label: "Go to directory (cd)",
+        keywords: "cd goto jump path directory",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "g",
+    },
+    ActionSpec {
+        id: ActionId::FilesSort,
+        label: "Cycle file sort order",
+        keywords: "sort name size modified",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "o",
+    },
+    ActionSpec {
+        id: ActionId::FilesToggleHidden,
+        label: "Toggle hidden dotfiles",
+        keywords: "dotfiles hidden show hide",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: ".",
+    },
+    ActionSpec {
+        id: ActionId::FilesToggleDiff,
+        label: "Toggle Local vs Remote Diff",
+        keywords: "diff compare local remote sync",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "D",
+    },
+    ActionSpec {
+        id: ActionId::FilesRsyncSync,
+        label: "Sync directories with rsync",
+        keywords: "rsync sync mirror push pull",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "S",
+    },
+    ActionSpec {
+        id: ActionId::FilesDisconnect,
+        label: "Disconnect SFTP session",
+        keywords: "disconnect close remote sftp",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "x",
+    },
+    ActionSpec {
+        id: ActionId::FilesSsh,
+        label: "Open SSH on connected SFTP host",
+        keywords: "ssh shell connected host",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "s",
+    },
+    ActionSpec {
+        id: ActionId::FilesAttach,
+        label: "Attach tmux on connected SFTP host",
+        keywords: "tmux attach connected host",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "A",
+    },
+    ActionSpec {
+        id: ActionId::FilesSplit,
+        label: "Open SSH tmux split beside Files",
+        keywords: "tmux split pane ssh sftp",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "|",
+    },
+    ActionSpec {
+        id: ActionId::FilesRefresh,
+        label: "Refresh local & remote panes",
+        keywords: "refresh reload panes directory",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "r",
+    },
+    // Tunnels
+    ActionSpec {
+        id: ActionId::TunnelToggle,
+        label: "Start / Stop selected tunnel",
+        keywords: "tunnel start stop toggle forward",
+        category: "Tunnels",
+        scope: ActionScope::Tunnels,
+        default_key: "enter",
+    },
+    ActionSpec {
+        id: ActionId::TunnelNew,
+        label: "Create new SSH tunnel",
+        keywords: "tunnel new add local remote socks",
+        category: "Tunnels",
+        scope: ActionScope::Tunnels,
+        default_key: "a",
+    },
+    ActionSpec {
+        id: ActionId::TunnelDelete,
+        label: "Delete selected tunnel",
+        keywords: "tunnel delete remove destructive",
+        category: "Tunnels",
+        scope: ActionScope::Tunnels,
+        default_key: "d",
+    },
+    ActionSpec {
+        id: ActionId::TunnelStopAll,
+        label: "Stop all active tunnels",
+        keywords: "tunnel stop all kill",
+        category: "Tunnels",
+        scope: ActionScope::Tunnels,
+        default_key: "X",
+    },
+    // Snippets
+    ActionSpec {
+        id: ActionId::SnippetRun,
+        label: "Run selected snippet",
+        keywords: "snippet run execute command",
+        category: "Snippets",
+        scope: ActionScope::Snippets,
+        default_key: "enter",
+    },
+    ActionSpec {
+        id: ActionId::SnippetCycleScope,
+        label: "Cycle snippet target scope",
+        keywords: "snippet scope targets hosts tag marked",
+        category: "Snippets",
+        scope: ActionScope::Snippets,
+        default_key: "t",
+    },
+    ActionSpec {
+        id: ActionId::SnippetAdd,
+        label: "Add new snippet",
+        keywords: "snippet add new create",
+        category: "Snippets",
+        scope: ActionScope::Snippets,
+        default_key: "a",
+    },
+    ActionSpec {
+        id: ActionId::SnippetEdit,
+        label: "Edit selected snippet",
+        keywords: "snippet edit modify",
+        category: "Snippets",
+        scope: ActionScope::Snippets,
+        default_key: "e",
+    },
+    ActionSpec {
+        id: ActionId::SnippetDelete,
+        label: "Delete selected snippet",
+        keywords: "snippet delete remove destructive",
+        category: "Snippets",
+        scope: ActionScope::Snippets,
+        default_key: "d",
+    },
+];

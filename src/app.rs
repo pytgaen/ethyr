@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,8 +11,17 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::config::state::LocalState;
+use crate::actions::registry::evaluate_availability;
+use crate::actions::{ActionAvailability, ActionId, ActionScope, ActionSpec, all_actions};
+use crate::config::bookmarks::{Bookmark, BookmarkScope, BookmarkStore};
+use crate::config::history::{ConnectionKind, HistoryStore};
+use crate::config::settings::{
+    CliOverrides, EffectiveSettings, SettingDescriptor, SettingId, SettingKind, SortOrderConfig,
+    ValidatedConfig, all_setting_descriptors, resolve_effective, save_config_atomic,
+};
+use crate::config::state::{LocalState, StatePresence};
 use crate::config::{self, ForwardKind, ForwardRule, HostDraft, SshHost, writer};
+use crate::editor::{EditorCommand, EditorTarget, MAX_EDITOR_BYTES, MiniEditor};
 use crate::sftp::client::{BatchTransferContext, PREVIEW_MAX_BYTES, RemoteSftpClient};
 use crate::sftp::editor::RemoteEditTemp;
 use crate::sftp::sync::{RsyncJob, SyncDirection};
@@ -19,7 +29,9 @@ use crate::sftp::{
     FileEntry, SftpSort, TransferDirection, TransferProgress, join_remote_path, local,
     parent_remote_path, parse_octal_mode, sort_entries,
 };
+use crate::ssh::control_master::{self, ControlMasterManager};
 use crate::ssh::keys::{self, SshPublicKey};
+use crate::ssh::known_hosts::{self, HostKeyDiagnostic};
 use crate::ssh::options::HostKeyPolicy;
 use crate::ssh::ping::{self, PingStatus};
 use crate::ssh::route::{self, RouteKind, RoutePolicy};
@@ -28,6 +40,7 @@ use crate::ssh::tailscale::{self, TailscaleDiscovery};
 use crate::ssh::telemetry::{self, HostTelemetry, TelemetryState};
 use crate::ssh::tmux::{self, RemoteTmuxSession};
 use crate::ssh::tunnel::{TunnelEntry, TunnelKey, TunnelManager};
+use crate::ui::editor_view::EditorLayoutRect;
 use crate::ui::theme::ThemeName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +136,8 @@ pub enum PendingSuspend {
     Ssh {
         alias: String,
         target: String,
+        landing_dir: Option<String>,
+        has_remote_command: bool,
     },
     CopyKey {
         alias: String,
@@ -148,6 +163,8 @@ pub enum PendingSuspend {
         alias: String,
         target: String,
         session: String,
+        landing_dir: Option<String>,
+        has_remote_command: bool,
     },
     TmuxCluster {
         window_name: String,
@@ -155,6 +172,19 @@ pub enum PendingSuspend {
         remote_session: Option<String>,
         sync: bool,
     },
+    InteractiveSftpAuth {
+        alias: String,
+        target: String,
+        initial_path: Option<String>,
+    },
+}
+
+pub struct SftpConnectPayload {
+    pub client: RemoteSftpClient,
+    pub start_dir: String,
+    pub entries: Vec<FileEntry>,
+    pub preselect_name: Option<String>,
+    pub warning: Option<String>,
 }
 
 pub enum AppEvent {
@@ -187,11 +217,20 @@ pub enum AppEvent {
     },
     SftpConnected {
         alias: String,
-        result: Result<(RemoteSftpClient, String, Vec<FileEntry>), String>,
+        target: String,
+        port: u16,
+        user: Option<String>,
+        initial_path: Option<String>,
+        allow_interactive_retry: bool,
+        result: Result<Box<SftpConnectPayload>, String>,
     },
     RemoteDirLoaded {
         path: String,
         result: Result<Vec<FileEntry>, String>,
+    },
+    RemoteBookmarkJumpFailed {
+        bookmark_index: usize,
+        error: String,
     },
     TransferProgress(TransferProgress),
     TransferFinished {
@@ -205,6 +244,12 @@ pub enum AppEvent {
         result: Result<RemoteEditTemp, String>,
     },
     RemoteEditUploaded {
+        result: Result<String, String>,
+    },
+    RemoteMiniEditorReady {
+        result: Result<Box<MiniEditor>, String>,
+    },
+    RemoteMiniEditorSaved {
         result: Result<String, String>,
     },
     PreviewLoaded {
@@ -223,7 +268,7 @@ pub struct HostFormState {
 }
 
 impl HostFormState {
-    pub const FIELD_COUNT: usize = 7;
+    pub const FIELD_COUNT: usize = 8;
 
     fn discover_key_choices(preferred: Option<&str>) -> (Vec<String>, Option<usize>) {
         let found = keys::discover_public_keys(&keys::default_ssh_dir(), preferred);
@@ -303,7 +348,8 @@ impl HostFormState {
             3 => &mut self.draft.port,
             4 => &mut self.draft.identity_file,
             5 => &mut self.draft.proxy_jump,
-            _ => &mut self.draft.tags,
+            6 => &mut self.draft.tags,
+            _ => &mut self.draft.landing_dir,
         }
     }
 }
@@ -502,12 +548,19 @@ pub enum DeleteAction {
         target: String,
         session_name: String,
     },
+    Bookmark {
+        index: usize,
+        name: String,
+    },
+    QuitApp,
 }
 
 #[derive(Debug, Clone)]
 pub enum InputAction {
     MkdirLocal,
     MkdirRemote,
+    NewFileLocal,
+    NewFileRemote,
     RenameLocal {
         old_path: PathBuf,
     },
@@ -550,9 +603,91 @@ pub struct OverwriteGuardState {
     pub is_prod_host: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSnapshot {
+    pub tab: ActiveTab,
+    pub host_alias: Option<String>,
+    pub remote_alias: Option<String>,
+    pub entry_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteItem {
+    pub spec: &'static ActionSpec,
+    pub availability: ActionAvailability,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteState {
+    pub query: String,
+    pub selected: usize,
+    pub target_header: Option<String>,
+    pub snapshot: TargetSnapshot,
+    pub warning: Option<String>,
+    pub restore_search_active: bool,
+    pub restore_sftp_filter_active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BookmarksModalState {
+    pub query: String,
+    pub selected: usize,
+    pub remote_alias: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BookmarkFormState {
+    pub edit_index: Option<usize>,
+    pub name: String,
+    pub path: String,
+    pub scope: BookmarkScope,
+    pub remote_alias: Option<String>,
+    pub field_idx: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryModalState {
+    pub query: String,
+    pub selected: usize,
+    pub confirm_clear: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InteractiveAuthModalState {
+    pub alias: String,
+    pub target: String,
+    pub initial_path: Option<String>,
+    pub error_summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostKeyDiagModalState {
+    pub diagnostic: HostKeyDiagnostic,
+    pub verified_out_of_band: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsModalState {
+    pub descriptors: Vec<SettingDescriptor>,
+    pub filter: String,
+    pub filter_active: bool,
+    pub selected: usize,
+    pub editing_buffer: Option<String>,
+    pub feedback: Option<String>,
+    pub error: Option<String>,
+}
+
 pub enum Modal {
     None,
     Help(usize),
+    Palette(PaletteState),
+    Settings(SettingsModalState),
+    Bookmarks(BookmarksModalState),
+    BookmarkForm(BookmarkFormState),
+    History(HistoryModalState),
+    InteractiveAuthRetry(InteractiveAuthModalState),
+    HostKeyDiag(HostKeyDiagModalState),
     HostForm(HostFormState),
     TunnelForm(TunnelFormState),
     CopyKey(CopyKeyModalState),
@@ -560,6 +695,7 @@ pub enum Modal {
     SnippetForm(SnippetFormState),
     SyncConfirm(RsyncJob),
     OverwriteGuard(OverwriteGuardState),
+    MiniEditor(Box<MiniEditor>),
     RemoteTmux(RemoteTmuxModalState),
     Confirm {
         title: String,
@@ -758,6 +894,7 @@ pub struct UiRects {
     pub snippets_list: Rect,
     pub snippets_list_offset: usize,
     pub snippets_output: Rect,
+    pub editor: EditorLayoutRect,
 }
 
 impl UiRects {
@@ -787,6 +924,8 @@ impl UiRects {
 
 pub struct App {
     pub should_quit: bool,
+    pub standalone_editor: bool,
+    pub standalone_files: bool,
     pub active_tab: ActiveTab,
     pub config_path: PathBuf,
     pub custom_config_arg: Option<PathBuf>,
@@ -796,6 +935,12 @@ pub struct App {
     pub show_all_tailscale: bool,
     pub hosts: Vec<SshHost>,
     pub local_state: LocalState,
+    pub state_presence: StatePresence,
+    pub settings: EffectiveSettings,
+    pub bookmarks: BookmarkStore,
+    pub history: HistoryStore,
+    pub control_masters: ControlMasterManager,
+    pub recent_palette_actions: Vec<ActionId>,
     pub pings: HashMap<String, PingStatus>,
     pub telemetry: HashMap<String, TelemetryState>,
     pub marked_hosts: HashSet<String>,
@@ -804,6 +949,10 @@ pub struct App {
     pub cli_route_override: Option<RoutePolicy>,
     pub cli_host_key_override: Option<HostKeyPolicy>,
     pub cli_theme_override: Option<ThemeName>,
+    pub session_route_override: Option<RoutePolicy>,
+    pub session_host_key_override: Option<HostKeyPolicy>,
+    pub session_theme_override: Option<ThemeName>,
+    pub session_hide_git: Option<bool>,
 
     // Hosts tab state
     pub search_query: String,
@@ -811,6 +960,7 @@ pub struct App {
     pub tag_filter: Option<String>,
     pub sort_order: SortOrder,
     pub group_by_host: bool,
+    pub show_inspector: bool,
     pub host_selected: usize,
 
     // SFTP tab state
@@ -850,7 +1000,19 @@ impl App {
             .clone()
             .unwrap_or_else(config::default_ssh_config_path);
         let hosts = config::load_hosts(&config_path)?;
-        let local_state = LocalState::load();
+        let (local_state, state_presence) = LocalState::load_with_presence();
+        let settings = resolve_effective(
+            &ValidatedConfig::default(),
+            &local_state,
+            &state_presence,
+            &CliOverrides {
+                theme: None,
+                route: None,
+                host_key: None,
+            },
+        );
+        let bookmarks = BookmarkStore::load();
+        let history = HistoryStore::load();
         let snippets = SnippetStore::load();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
@@ -869,6 +1031,8 @@ impl App {
 
         let mut app = Self {
             should_quit: false,
+            standalone_editor: false,
+            standalone_files: false,
             active_tab: ActiveTab::Hosts,
             config_path,
             custom_config_arg: custom_config.clone(),
@@ -878,6 +1042,12 @@ impl App {
             show_all_tailscale: false,
             hosts,
             local_state,
+            state_presence,
+            settings,
+            bookmarks,
+            history,
+            control_masters: ControlMasterManager::default(),
+            recent_palette_actions: Vec::new(),
             pings: HashMap::new(),
             telemetry: HashMap::new(),
             marked_hosts: HashSet::new(),
@@ -886,11 +1056,16 @@ impl App {
             cli_route_override: None,
             cli_host_key_override: None,
             cli_theme_override: None,
+            session_route_override: None,
+            session_host_key_override: None,
+            session_theme_override: None,
+            session_hide_git: None,
             search_query: String::new(),
             search_active: false,
             tag_filter: None,
             sort_order: SortOrder::Alias,
             group_by_host: true,
+            show_inspector: true,
             host_selected: 0,
             sftp: SftpState::new(),
             tunnels: TunnelManager::new(custom_config),
@@ -916,6 +1091,57 @@ impl App {
         };
         app.rebuild_merged_hosts();
         Ok(app)
+    }
+
+    /// Apply validated `config.toml` + CLI overrides onto this `App` instance.
+    pub fn apply_validated_config(&mut self, cfg: &ValidatedConfig) {
+        let cli = CliOverrides {
+            theme: self.cli_theme_override,
+            route: self.cli_route_override,
+            host_key: self.cli_host_key_override,
+        };
+        let eff = resolve_effective(cfg, &self.local_state, &self.state_presence, &cli);
+        self.sort_order = match eff.sort.value {
+            SortOrderConfig::Alias => SortOrder::Alias,
+            SortOrderConfig::Recent => SortOrder::Recent,
+            SortOrderConfig::Latency => SortOrder::Latency,
+        };
+        self.group_by_host = eff.group_by_host.value;
+        self.show_inspector = eff.show_inspector.value;
+        self.sftp.show_hidden = eff.sftp_show_hidden.value;
+        if let Some(dir) = &eff.sftp_default_local_dir.value
+            && dir.is_dir()
+        {
+            self.sftp.local_dir = dir.clone();
+        }
+        let _ = self.sftp.refresh_local();
+        self.settings = eff;
+        self.rebuild_merged_hosts();
+    }
+
+    pub fn is_protected_host(&self, host: &SshHost) -> bool {
+        self.settings.is_protected_host(host)
+    }
+
+    pub fn record_history(
+        &mut self,
+        alias: &str,
+        user: Option<&str>,
+        kind: ConnectionKind,
+        tmux_session: Option<&str>,
+    ) {
+        self.history.record(
+            self.settings.history_enabled.value,
+            self.settings.history_max_entries.value,
+            alias,
+            user,
+            kind,
+            tmux_session,
+        );
+    }
+
+    pub fn host_by_alias(&self, alias: &str) -> Option<&SshHost> {
+        self.hosts.iter().find(|h| h.alias == alias)
     }
 
     pub fn set_info(&mut self, msg: impl Into<String>) {
@@ -963,7 +1189,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, h)| {
-                if self.local_state.hide_git_hosts && !explicitly_searching_git && h.is_git_host() {
+                if self.hide_git_hosts() && !explicitly_searching_git && h.is_git_host() {
                     return false;
                 }
                 match &self.tag_filter {
@@ -1118,28 +1344,40 @@ impl App {
     }
 
     pub fn global_route_policy(&self) -> RoutePolicy {
-        self.cli_route_override
-            .unwrap_or(self.local_state.route_policy)
+        self.session_route_override
+            .or(self.cli_route_override)
+            .unwrap_or(self.settings.route.value)
     }
 
     pub fn route_policy_for(&self, alias: &str) -> RoutePolicy {
         if let Some(cli) = self.cli_route_override {
             return cli;
         }
-        self.local_state.effective_route_policy(alias)
+        if let Some(host_override) = self.local_state.host_route_policies.get(alias).copied() {
+            return host_override;
+        }
+        self.global_route_policy()
     }
 
     pub fn host_key_policy(&self) -> HostKeyPolicy {
-        self.cli_host_key_override
-            .unwrap_or(self.local_state.host_key_checking)
+        self.session_host_key_override
+            .or(self.cli_host_key_override)
+            .unwrap_or(self.settings.host_key_policy.value)
     }
 
     pub fn active_theme(&self) -> ThemeName {
-        self.cli_theme_override.unwrap_or(self.local_state.theme)
+        self.session_theme_override
+            .or(self.cli_theme_override)
+            .unwrap_or(self.settings.theme.value)
+    }
+
+    pub fn hide_git_hosts(&self) -> bool {
+        self.session_hide_git
+            .unwrap_or(self.settings.hide_git.value)
     }
 
     pub fn hidden_git_host_count(&self) -> usize {
-        if !self.local_state.hide_git_hosts {
+        if !self.hide_git_hosts() {
             return 0;
         }
         self.hosts.iter().filter(|h| h.is_git_host()).count()
@@ -1205,6 +1443,9 @@ impl App {
     }
 
     pub fn trigger_tailscale_refresh(&self) {
+        if !self.settings.tailscale_enabled.value {
+            return;
+        }
         let tx = self.event_tx.clone();
         tokio::spawn(async move {
             let discovery = tailscale::discover_peers().await;
@@ -1212,10 +1453,35 @@ impl App {
         });
     }
 
+    pub fn trigger_auto_ping_if_configured(&mut self) {
+        if !self.settings.auto_ping.value {
+            return;
+        }
+        let targets: Vec<SshHost> = self
+            .filtered_host_indices()
+            .into_iter()
+            .filter_map(|i| self.hosts.get(i).cloned())
+            .collect();
+        for host in targets {
+            self.trigger_ping(host);
+        }
+    }
+
     pub fn rebuild_merged_hosts(&mut self) {
+        let filtered_peers: Vec<SshHost> = if !self.settings.tailscale_enabled.value {
+            Vec::new()
+        } else if self.settings.tailscale_show_offline.value {
+            self.tailscale_peers.clone()
+        } else {
+            self.tailscale_peers
+                .iter()
+                .filter(|p| p.tailscale.as_ref().is_none_or(|t| t.online))
+                .cloned()
+                .collect()
+        };
         let mut merged = tailscale::merge_tailscale_peers(
             self.config_hosts.clone(),
-            self.tailscale_peers.clone(),
+            filtered_peers,
             self.show_all_tailscale,
         );
         for host in &mut merged {
@@ -1346,24 +1612,107 @@ impl App {
                 }
                 Err(err) => self.set_error(err),
             },
-            AppEvent::SftpConnected { alias, result } => {
+            AppEvent::SftpConnected {
+                alias,
+                target,
+                port,
+                user,
+                initial_path,
+                allow_interactive_retry,
+                result,
+            } => {
                 self.sftp.connecting = false;
                 match result {
-                    Ok((client, home_dir, entries)) => {
+                    Ok(payload) => {
+                        let SftpConnectPayload {
+                            client,
+                            start_dir,
+                            entries,
+                            preselect_name,
+                            warning,
+                        } = *payload;
                         self.sftp.remote_alias = Some(alias.clone());
+                        self.sftp.remote_target = Some(target);
                         self.sftp.remote_client = Some(client);
-                        self.sftp.remote_dir = home_dir.clone();
+                        self.sftp.remote_dir = start_dir.clone();
                         self.sftp.remote_entries = entries;
                         self.sftp.remote_filter.clear();
                         self.sftp.remote_marked.clear();
-                        self.sftp.remote_selected = 0;
+                        if let Some(ref name) = preselect_name
+                            && name.starts_with('.')
+                        {
+                            self.sftp.show_hidden = true;
+                        }
+                        self.sftp.remote_selected = preselect_name
+                            .as_deref()
+                            .and_then(|name| {
+                                self.sftp
+                                    .visible_remote_entries()
+                                    .iter()
+                                    .position(|e| e.name == name)
+                            })
+                            .unwrap_or(0);
                         self.sftp.active_pane = SftpPane::Remote;
                         self.local_state.record_connection(&alias);
-                        self.set_success(format!("SFTP connected to {alias} ({home_dir})"));
+                        self.record_history(&alias, user.as_deref(), ConnectionKind::Sftp, None);
+                        if let Some(warn) = warning {
+                            self.set_info(format!(
+                                "SFTP connected to {alias} ({start_dir}) — ⚠ {warn}"
+                            ));
+                        } else {
+                            self.set_success(format!("SFTP connected to {alias} ({start_dir})"));
+                        }
                     }
                     Err(err) => {
-                        self.set_error(err);
+                        if let Some(diag) =
+                            known_hosts::parse_changed_host_key(&err, &alias, &target, port)
+                        {
+                            self.modal = Modal::HostKeyDiag(HostKeyDiagModalState {
+                                diagnostic: diag,
+                                verified_out_of_band: false,
+                            });
+                            self.set_error(format!(
+                                "Host key changed for '{alias}' — connection aborted"
+                            ));
+                        } else if allow_interactive_retry
+                            && self.settings.sftp_interactive_auth.value
+                            && std::io::stdin().is_terminal()
+                            && control_master::is_interactive_auth_error(&err)
+                        {
+                            let summary = err.lines().next().unwrap_or(&err).trim().to_string();
+                            self.modal = Modal::InteractiveAuthRetry(InteractiveAuthModalState {
+                                alias: alias.clone(),
+                                target,
+                                initial_path,
+                                error_summary: summary,
+                            });
+                            self.set_info(format!(
+                                "SFTP auth refused for '{alias}' — interactive OpenSSH retry available"
+                            ));
+                        } else {
+                            self.set_error(err);
+                        }
                     }
+                }
+            }
+            AppEvent::RemoteBookmarkJumpFailed {
+                bookmark_index,
+                error,
+            } => {
+                self.sftp.busy_label = None;
+                self.set_error(format!(
+                    "Bookmark path inaccessible ({error}) — edit bookmark below"
+                ));
+                if let Some(bm) = self.bookmarks.bookmarks.get(bookmark_index).cloned() {
+                    self.modal = Modal::BookmarkForm(BookmarkFormState {
+                        edit_index: Some(bookmark_index),
+                        name: bm.name,
+                        path: bm.path,
+                        scope: bm.scope,
+                        remote_alias: self.sftp.remote_alias.clone(),
+                        field_idx: 1,
+                        error: Some(error),
+                    });
                 }
             }
             AppEvent::RemoteDirLoaded { path, result } => {
@@ -1455,6 +1804,36 @@ impl App {
                     Err(err) => self.set_error(err),
                 }
             }
+            AppEvent::RemoteMiniEditorReady { result } => {
+                self.sftp.busy_label = None;
+                match result {
+                    Ok(ed) => {
+                        self.modal = Modal::MiniEditor(ed);
+                    }
+                    Err(err) => self.set_error(err),
+                }
+            }
+            AppEvent::RemoteMiniEditorSaved { result } => {
+                self.sftp.busy_label = None;
+                match result {
+                    Ok(msg) => {
+                        if let Modal::MiniEditor(ed) = &mut self.modal {
+                            ed.saving = false;
+                            ed.dirty = false;
+                            ed.status_hint = Some("Saved ✓".to_string());
+                        }
+                        self.set_success(msg);
+                        self.trigger_remote_refresh();
+                    }
+                    Err(err) => {
+                        if let Modal::MiniEditor(ed) = &mut self.modal {
+                            ed.saving = false;
+                            ed.status_hint = Some(format!("Save failed: {err}"));
+                        }
+                        self.set_error(err);
+                    }
+                }
+            }
             AppEvent::PreviewLoaded { result } => {
                 self.sftp.busy_label = None;
                 match result {
@@ -1499,13 +1878,23 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.code == KeyCode::Char('c')
+            && !matches!(self.modal, Modal::MiniEditor(_))
+        {
             self.should_quit = true;
             return;
         }
 
         if !matches!(self.modal, Modal::None) {
             self.handle_modal_key(key);
+            return;
+        }
+
+        // Allow opening Command Palette (`Ctrl+P`) even while search/filter input is focused,
+        // preserving search/filter state on Esc (Spec §2).
+        if self.settings.keybindings.lookup_global(key) == Some(ActionId::CommandPalette) {
+            self.open_command_palette();
             return;
         }
 
@@ -1519,44 +1908,15 @@ impl App {
             return;
         }
 
-        match key.code {
-            KeyCode::Char('q') => {
-                self.should_quit = true;
-                return;
-            }
-            KeyCode::Char('?') => {
-                self.modal = Modal::Help(0);
-                return;
-            }
-            KeyCode::Char('T') => {
-                let next = self.active_theme().next();
-                self.cli_theme_override = None;
-                self.local_state.set_theme(next);
-                self.set_info(format!("Theme: {} (saved)", next.label()));
-                return;
-            }
-            KeyCode::Char('1') => {
-                self.active_tab = ActiveTab::Hosts;
-                return;
-            }
-            KeyCode::Char('2') => {
-                self.active_tab = ActiveTab::Sftp;
-                return;
-            }
-            KeyCode::Char('3') => {
-                self.active_tab = ActiveTab::Tunnels;
-                self.clamp_selections();
-                return;
-            }
-            KeyCode::Char('4') => {
-                self.active_tab = ActiveTab::Snippets;
-                if !self.marked_hosts.is_empty() {
-                    self.snippet_scope = SnippetScope::MarkedHosts;
-                }
-                self.clamp_selections();
-                return;
-            }
-            _ => {}
+        if let Some(action) = self.settings.keybindings.lookup_global(key) {
+            self.execute_action(action);
+            return;
+        }
+
+        let scope = ActionScope::from_tab(self.active_tab);
+        if let Some(action) = self.settings.keybindings.lookup(scope, key) {
+            self.execute_action(action);
+            return;
         }
 
         match self.active_tab {
@@ -1634,6 +1994,47 @@ impl App {
                     _ => {}
                 }
                 self.modal = Modal::Help(scroll);
+            }
+            Modal::Settings(mut state) => {
+                let len = self.filtered_settings(&state).len();
+                if len > 0 && state.editing_buffer.is_none() {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            state.selected = state.selected.saturating_sub(1);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            state.selected = (state.selected + 1).min(len - 1);
+                        }
+                        _ => {}
+                    }
+                }
+                self.modal = Modal::Settings(state);
+            }
+            Modal::MiniEditor(mut editor) => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => editor.scroll_lines(-3),
+                    MouseEventKind::ScrollDown => editor.scroll_lines(3),
+                    MouseEventKind::Down(MouseButton::Left)
+                    | MouseEventKind::Drag(MouseButton::Left) => {
+                        let rect = self.ui_rects.editor.text_area;
+                        if UiRects::contains(rect, mouse.column, mouse.row) {
+                            let rel_col = mouse.column.saturating_sub(rect.x) as usize;
+                            let rel_row = mouse.row.saturating_sub(rect.y) as usize;
+                            let extend = matches!(mouse.kind, MouseEventKind::Drag(_));
+                            if let Some(&(logical_row, start_col)) =
+                                self.ui_rects.editor.visual_row_map.get(rel_row)
+                            {
+                                editor.set_cursor_from_mouse(
+                                    logical_row,
+                                    start_col + rel_col,
+                                    extend,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.modal = Modal::MiniEditor(editor);
             }
             Modal::RemoteTmux(mut state) => {
                 let len = state.sessions.len();
@@ -1729,11 +2130,11 @@ impl App {
         // 1. Header tab bar clicks
         if UiRects::contains(self.ui_rects.header, col, row) {
             let rel_x = col.saturating_sub(self.ui_rects.header.x + 1);
-            let sftp_label_len = match &self.sftp.remote_alias {
+            let files_label_len = match &self.sftp.remote_alias {
                 Some(alias) if self.sftp.remote_client.is_some() => {
-                    format!(" [2] SFTP ({alias}) ").len() as u16
+                    format!(" [2] Files ({alias}) ").len() as u16
                 }
-                _ => " [2] SFTP ".len() as u16,
+                _ => " [2] Files ".len() as u16,
             };
             let tunnel_count = self.tunnels.active_count();
             let tunnels_label_len = if tunnel_count > 0 {
@@ -1742,7 +2143,7 @@ impl App {
                 " [3] Tunnels ".len() as u16
             };
             let t0_end = " [1] Hosts ".len() as u16;
-            let t1_end = t0_end + 3 + sftp_label_len;
+            let t1_end = t0_end + 3 + files_label_len;
             let t2_end = t1_end + 3 + tunnels_label_len;
             let t3_end = t2_end + 3 + " [4] Snippets ".len() as u16;
 
@@ -1776,12 +2177,7 @@ impl App {
                         self.host_selected = *host_pos;
                         self.search_active = false;
                         if is_double && let Some(host) = self.selected_host().cloned() {
-                            self.local_state.record_connection(&host.alias);
-                            let target = self.effective_ssh_target(&host);
-                            self.pending_suspend = Some(PendingSuspend::Ssh {
-                                alias: host.alias,
-                                target,
-                            });
+                            self.launch_ssh_for_host(&host);
                         }
                     }
                 }
@@ -2041,12 +2437,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(host) = self.selected_host().cloned() {
-                    self.local_state.record_connection(&host.alias);
-                    let target = self.effective_ssh_target(&host);
-                    self.pending_suspend = Some(PendingSuspend::Ssh {
-                        alias: host.alias,
-                        target,
-                    });
+                    self.launch_ssh_for_host(&host);
                 }
             }
             KeyCode::Char('f') | KeyCode::Char('s') => {
@@ -2071,6 +2462,9 @@ impl App {
                 if let Some(host) = self.selected_host().cloned() {
                     self.open_copy_key_modal(&host, None);
                 }
+            }
+            KeyCode::Char('C') => {
+                self.open_raw_ssh_config_in_mini_editor();
             }
             KeyCode::Char('t') => {
                 self.active_tab = ActiveTab::Tunnels;
@@ -2305,18 +2699,27 @@ impl App {
             return;
         }
 
+        let dual_pane = self.sftp.remote_client.is_some() || self.sftp.connecting;
+        if !dual_pane {
+            self.sftp.active_pane = SftpPane::Local;
+        }
+
         match key.code {
             KeyCode::Tab => {
-                self.sftp.active_pane = match self.sftp.active_pane {
-                    SftpPane::Local => SftpPane::Remote,
-                    SftpPane::Remote => SftpPane::Local,
-                };
+                if dual_pane {
+                    self.sftp.active_pane = match self.sftp.active_pane {
+                        SftpPane::Local => SftpPane::Remote,
+                        SftpPane::Remote => SftpPane::Local,
+                    };
+                }
             }
             KeyCode::Left | KeyCode::Char('h') => {
                 self.sftp.active_pane = SftpPane::Local;
             }
             KeyCode::Right | KeyCode::Char('l') => {
-                self.sftp.active_pane = SftpPane::Remote;
+                if dual_pane {
+                    self.sftp.active_pane = SftpPane::Remote;
+                }
             }
             KeyCode::Down | KeyCode::Char('j') => match self.sftp.active_pane {
                 SftpPane::Local => {
@@ -2536,6 +2939,9 @@ impl App {
                 self.trigger_preview_selected();
             }
             KeyCode::Char('e') => {
+                self.trigger_mini_edit_selected();
+            }
+            KeyCode::Char('E') => {
                 self.trigger_edit_selected();
             }
             KeyCode::Char('M') => match self.sftp.active_pane {
@@ -2571,6 +2977,28 @@ impl App {
                 }
             },
             KeyCode::Char('n') => match self.sftp.active_pane {
+                SftpPane::Local => {
+                    self.modal = Modal::Input {
+                        title: "New Local File".to_string(),
+                        prompt: "File name:".to_string(),
+                        value: String::new(),
+                        action: InputAction::NewFileLocal,
+                    };
+                }
+                SftpPane::Remote => {
+                    if self.sftp.remote_client.is_none() {
+                        self.set_error("Not connected to a remote host");
+                        return;
+                    }
+                    self.modal = Modal::Input {
+                        title: "New Remote File".to_string(),
+                        prompt: "File name:".to_string(),
+                        value: String::new(),
+                        action: InputAction::NewFileRemote,
+                    };
+                }
+            },
+            KeyCode::Char('N') => match self.sftp.active_pane {
                 SftpPane::Local => {
                     self.modal = Modal::Input {
                         title: "New Local Directory".to_string(),
@@ -2715,29 +3143,48 @@ impl App {
             }
             KeyCode::Char('s') => {
                 if let Some(alias) = self.sftp.remote_alias.clone() {
-                    let target = self
-                        .sftp
-                        .remote_target
-                        .clone()
-                        .unwrap_or_else(|| self.resolve_ssh_target(&alias));
-                    self.pending_suspend = Some(PendingSuspend::Ssh { alias, target });
+                    if let Some(host) = self.host_by_alias(&alias).cloned() {
+                        self.launch_ssh_for_host(&host);
+                    } else {
+                        let target = self
+                            .sftp
+                            .remote_target
+                            .clone()
+                            .unwrap_or_else(|| self.resolve_ssh_target(&alias));
+                        self.local_state.record_connection(&alias);
+                        self.record_history(&alias, None, ConnectionKind::Ssh, None);
+                        self.pending_suspend = Some(PendingSuspend::Ssh {
+                            alias,
+                            target,
+                            landing_dir: None,
+                            has_remote_command: false,
+                        });
+                    }
                 } else {
                     self.set_info("Select a host in [1] Hosts and press 'f' to connect SFTP");
                 }
             }
             KeyCode::Char('A') => {
                 if let Some(alias) = self.sftp.remote_alias.clone() {
-                    let target = self
-                        .sftp
-                        .remote_target
-                        .clone()
-                        .unwrap_or_else(|| self.resolve_ssh_target(&alias));
-                    self.local_state.record_connection(&alias);
-                    self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
-                        alias,
-                        target,
-                        session: "main".to_string(),
-                    });
+                    let sess = self.settings.default_session.value.clone();
+                    if let Some(host) = self.host_by_alias(&alias).cloned() {
+                        self.launch_remote_attach_for_host(&host, sess);
+                    } else {
+                        let target = self
+                            .sftp
+                            .remote_target
+                            .clone()
+                            .unwrap_or_else(|| self.resolve_ssh_target(&alias));
+                        self.local_state.record_connection(&alias);
+                        self.record_history(&alias, None, ConnectionKind::Tmux, Some(&sess));
+                        self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
+                            alias,
+                            target,
+                            session: sess,
+                            landing_dir: None,
+                            has_remote_command: false,
+                        });
+                    }
                 } else {
                     self.set_info("Select a host in [1] Hosts and press 'f' to connect SFTP");
                 }
@@ -2796,6 +3243,8 @@ impl App {
                             SftpPane::Remote => self.sftp.remote_marked.clear(),
                         }
                         self.set_info("Cleared selection");
+                    } else if self.standalone_files {
+                        self.should_quit = true;
                     } else {
                         self.active_tab = ActiveTab::Hosts;
                     }
@@ -2952,6 +3401,59 @@ impl App {
         let modal = std::mem::replace(&mut self.modal, Modal::None);
         match modal {
             Modal::None => {}
+            Modal::Palette(mut state) => self.handle_palette_key(&mut state, key),
+            Modal::Settings(mut state) => self.handle_settings_key(&mut state, key),
+            Modal::Bookmarks(mut state) => self.handle_bookmarks_key(&mut state, key),
+            Modal::BookmarkForm(mut form) => self.handle_bookmark_form_key(&mut form, key),
+            Modal::History(mut state) => self.handle_history_key(&mut state, key),
+            Modal::InteractiveAuthRetry(state) => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.pending_suspend = Some(PendingSuspend::InteractiveSftpAuth {
+                        alias: state.alias,
+                        target: state.target,
+                        initial_path: state.initial_path,
+                    });
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.set_info("Interactive SFTP authentication cancelled");
+                }
+                _ => {
+                    self.modal = Modal::InteractiveAuthRetry(state);
+                }
+            },
+            Modal::HostKeyDiag(mut state) => match key.code {
+                KeyCode::Esc => {
+                    self.set_info("Connection aborted — known_hosts left unchanged");
+                }
+                KeyCode::Char(' ') if state.diagnostic.can_safely_remove() => {
+                    state.verified_out_of_band = !state.verified_out_of_band;
+                    self.modal = Modal::HostKeyDiag(state);
+                }
+                KeyCode::Enter | KeyCode::Char('r') | KeyCode::Char('R') => {
+                    if !state.diagnostic.can_safely_remove() {
+                        self.set_info("Connection aborted — known_hosts left unchanged");
+                    } else if state.verified_out_of_band {
+                        match known_hosts::remove_known_hosts_entry_safely(&state.diagnostic) {
+                            Ok(backup) => {
+                                self.set_success(format!(
+                                    "Backed up known_hosts ({}) & removed offending entry — retry connection to verify via OpenSSH",
+                                    backup.display()
+                                ));
+                            }
+                            Err(err) => {
+                                self.set_error(format!(
+                                    "Could not update known_hosts (file left intact): {err}"
+                                ));
+                            }
+                        }
+                    } else {
+                        self.modal = Modal::HostKeyDiag(state);
+                    }
+                }
+                _ => {
+                    self.modal = Modal::HostKeyDiag(state);
+                }
+            },
             Modal::Help(mut scroll) => match key.code {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter | KeyCode::Char('q') => {}
                 KeyCode::Down | KeyCode::Char('j') => {
@@ -2980,6 +3482,23 @@ impl App {
                     self.modal = Modal::Help(scroll);
                 }
             },
+            Modal::MiniEditor(mut editor) => {
+                let page_h = (self.ui_rects.editor.text_area.height as usize).max(12);
+                match editor.handle_key(key, page_h) {
+                    EditorCommand::Close => {
+                        if self.standalone_editor {
+                            self.should_quit = true;
+                        }
+                    }
+                    EditorCommand::Save => {
+                        self.save_mini_editor(&mut editor);
+                        self.modal = Modal::MiniEditor(editor);
+                    }
+                    EditorCommand::None => {
+                        self.modal = Modal::MiniEditor(editor);
+                    }
+                }
+            }
             Modal::OverwriteGuard(state) => match key.code {
                 KeyCode::Esc | KeyCode::Char('c') => {
                     self.set_info("Transfer cancelled");
@@ -3042,7 +3561,20 @@ impl App {
                         self.modal = Modal::FilePreview(preview);
                     }
                     KeyCode::Char('e') => {
-                        // Jump straight from preview into $EDITOR
+                        // Jump straight from preview into built-in mini editor
+                        if preview.is_remote {
+                            self.trigger_mini_edit_remote(preview.path, preview.name);
+                        } else if std::path::Path::new(&preview.path) == self.settings.config_path {
+                            self.open_ethyr_config_in_mini_editor();
+                        } else {
+                            self.open_local_file_in_mini_editor(
+                                PathBuf::from(preview.path),
+                                preview.name,
+                            );
+                        }
+                    }
+                    KeyCode::Char('E') => {
+                        // Jump straight from preview into external $EDITOR
                         if preview.is_remote {
                             self.trigger_edit_remote(preview.path, preview.name);
                         } else {
@@ -3388,30 +3920,68 @@ impl App {
                 }
                 KeyCode::Enter => {
                     if let Some(sess) = state.sessions.get(state.selected).cloned() {
-                        self.local_state.record_connection(&state.host_alias);
-                        self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
-                            alias: state.host_alias,
-                            target: state.ssh_target,
-                            session: sess.name,
-                        });
+                        if let Some(host) = self.host_by_alias(&state.host_alias).cloned() {
+                            self.launch_remote_attach_for_host(&host, sess.name);
+                        } else {
+                            self.local_state.record_connection(&state.host_alias);
+                            self.record_history(
+                                &state.host_alias,
+                                None,
+                                ConnectionKind::Tmux,
+                                Some(&sess.name),
+                            );
+                            self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
+                                alias: state.host_alias,
+                                target: state.ssh_target,
+                                session: sess.name,
+                                landing_dir: None,
+                                has_remote_command: false,
+                            });
+                        }
                     } else if !state.loading {
-                        self.local_state.record_connection(&state.host_alias);
-                        self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
-                            alias: state.host_alias,
-                            target: state.ssh_target,
-                            session: "main".to_string(),
-                        });
+                        let def = self.settings.default_session.value.clone();
+                        if let Some(host) = self.host_by_alias(&state.host_alias).cloned() {
+                            self.launch_remote_attach_for_host(&host, def);
+                        } else {
+                            self.local_state.record_connection(&state.host_alias);
+                            self.record_history(
+                                &state.host_alias,
+                                None,
+                                ConnectionKind::Tmux,
+                                Some(&def),
+                            );
+                            self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
+                                alias: state.host_alias,
+                                target: state.ssh_target,
+                                session: def,
+                                landing_dir: None,
+                                has_remote_command: false,
+                            });
+                        }
                     } else {
                         self.modal = Modal::RemoteTmux(state);
                     }
                 }
                 KeyCode::Char('a') => {
-                    self.local_state.record_connection(&state.host_alias);
-                    self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
-                        alias: state.host_alias,
-                        target: state.ssh_target,
-                        session: "main".to_string(),
-                    });
+                    let def = self.settings.default_session.value.clone();
+                    if let Some(host) = self.host_by_alias(&state.host_alias).cloned() {
+                        self.launch_remote_attach_for_host(&host, def);
+                    } else {
+                        self.local_state.record_connection(&state.host_alias);
+                        self.record_history(
+                            &state.host_alias,
+                            None,
+                            ConnectionKind::Tmux,
+                            Some(&def),
+                        );
+                        self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
+                            alias: state.host_alias,
+                            target: state.ssh_target,
+                            session: def,
+                            landing_dir: None,
+                            has_remote_command: false,
+                        });
+                    }
                 }
                 KeyCode::Char('n') => {
                     self.modal = Modal::Input {
@@ -3650,6 +4220,14 @@ impl App {
                     });
                 });
             }
+            DeleteAction::Bookmark { index, name } => {
+                if self.bookmarks.remove(index).is_some() {
+                    self.set_success(format!("Deleted bookmark '{name}'"));
+                }
+            }
+            DeleteAction::QuitApp => {
+                self.should_quit = true;
+            }
         }
     }
 
@@ -3675,6 +4253,53 @@ impl App {
                         .mkdir(&target)
                         .await
                         .map(|()| format!("Created remote directory '{value}'"))
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(AppEvent::RemoteOpFinished { result });
+                });
+            }
+            InputAction::NewFileLocal => match local::create_file(&self.sftp.local_dir, &value) {
+                Ok(_) => {
+                    if value.starts_with('.') {
+                        self.sftp.show_hidden = true;
+                    }
+                    let _ = self.sftp.refresh_local();
+                    if let Some(idx) = self
+                        .sftp
+                        .visible_local_entries()
+                        .iter()
+                        .position(|e| e.name == value)
+                    {
+                        self.sftp.local_selected = idx;
+                    }
+                    self.set_success(format!("Created local file '{value}' (press 'e' to edit)"));
+                }
+                Err(err) => self.set_error(err.to_string()),
+            },
+            InputAction::NewFileRemote => {
+                if value.is_empty()
+                    || value == "."
+                    || value == ".."
+                    || value.contains('/')
+                    || value.contains('\\')
+                {
+                    self.set_error(format!("Invalid file name '{value}'"));
+                    return;
+                }
+                let Some(client) = self.sftp.remote_client.clone() else {
+                    self.set_error("Not connected");
+                    return;
+                };
+                if value.starts_with('.') {
+                    self.sftp.show_hidden = true;
+                }
+                let remote_path = join_remote_path(&self.sftp.remote_dir, &value);
+                let tx = self.event_tx.clone();
+                self.sftp.busy_label = Some(format!("Creating {value}..."));
+                tokio::spawn(async move {
+                    let result = client
+                        .create_empty_file(&remote_path)
+                        .await
+                        .map(|()| format!("Created remote file '{value}' (press 'e' to edit)"))
                         .map_err(|e| e.to_string());
                     let _ = tx.send(AppEvent::RemoteOpFinished { result });
                 });
@@ -3799,12 +4424,19 @@ impl App {
                 });
             }
             InputAction::NewRemoteTmuxSession { alias, target } => {
-                self.local_state.record_connection(&alias);
-                self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
-                    alias,
-                    target,
-                    session: value,
-                });
+                if let Some(host) = self.host_by_alias(&alias).cloned() {
+                    self.launch_remote_attach_for_host(&host, value);
+                } else {
+                    self.local_state.record_connection(&alias);
+                    self.record_history(&alias, None, ConnectionKind::Tmux, Some(&value));
+                    self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
+                        alias,
+                        target,
+                        session: value,
+                        landing_dir: None,
+                        has_remote_command: false,
+                    });
+                }
             }
             InputAction::RenameRemoteTmuxSession {
                 alias,
@@ -3872,7 +4504,7 @@ impl App {
         });
     }
 
-    /// Unified `A` (Attach) behavior matching `ethyr attach`:
+    /// Unified `A` (Attach) behavior matching `ethyr session attach` / `ethyr session cluster`:
     /// - >= 2 marked hosts -> synchronized local tmux cluster on the marked selection
     /// - 1 marked host -> remote tmux attach (`main`) on that marked host
     /// - active tag filter (`g`) with >= 2 visible hosts -> synchronized tmux cluster on that tag
@@ -3897,13 +4529,8 @@ impl App {
                 .find(|h| self.marked_hosts.contains(&h.alias))
                 .cloned()
         {
-            self.local_state.record_connection(&host.alias);
-            let target = self.effective_ssh_target(&host);
-            self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
-                alias: host.alias,
-                target,
-                session: "main".to_string(),
-            });
+            let def = self.settings.default_session.value.clone();
+            self.launch_remote_attach_for_host(&host, def);
             return;
         }
 
@@ -3920,13 +4547,8 @@ impl App {
         }
 
         if let Some(host) = self.selected_host().cloned() {
-            self.local_state.record_connection(&host.alias);
-            let target = self.effective_ssh_target(&host);
-            self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
-                alias: host.alias,
-                target,
-                session: "main".to_string(),
-            });
+            let def = self.settings.default_session.value.clone();
+            self.launch_remote_attach_for_host(&host, def);
         }
     }
 
@@ -3955,10 +4577,9 @@ impl App {
                 true,
                 hk,
             ) {
-                Ok(()) => self.set_success(format!(
-                    "Opened synchronized tmux panes ({} hosts) in '{window_name}'",
-                    targets.len()
-                )),
+                Ok(()) => {
+                    self.should_quit = true;
+                }
                 Err(err) => self.set_error(err.to_string()),
             }
         } else {
@@ -4104,14 +4725,91 @@ impl App {
         self.trigger_remote_refresh();
     }
 
+    pub fn open_local_files(&mut self, dir: PathBuf, preselect_name: Option<&str>) {
+        self.active_tab = ActiveTab::Sftp;
+        self.sftp.active_pane = SftpPane::Local;
+        self.sftp.local_dir = dir;
+        self.sftp.local_filter.clear();
+        self.sftp.local_marked.clear();
+        self.sftp.local_selected = 0;
+        if let Some(name) = preselect_name
+            && name.starts_with('.')
+        {
+            self.sftp.show_hidden = true;
+        }
+        match self.sftp.refresh_local() {
+            Ok(()) => {
+                if let Some(name) = preselect_name
+                    && let Some(idx) = self
+                        .sftp
+                        .visible_local_entries()
+                        .iter()
+                        .position(|e| e.name == name)
+                {
+                    self.sftp.local_selected = idx;
+                }
+                self.set_info(format!("Local files: {}", self.sftp.local_dir.display()));
+            }
+            Err(err) => self.set_error(err.to_string()),
+        }
+    }
+
     pub fn connect_sftp(&mut self, host: &SshHost) {
+        self.connect_sftp_at(host, None);
+    }
+
+    pub fn connect_sftp_at(&mut self, host: &SshHost, initial_path: Option<String>) {
+        self.connect_sftp_internal(host, initial_path, None, true);
+    }
+
+    pub fn retry_sftp_with_control_path(
+        &mut self,
+        alias: &str,
+        target: &str,
+        initial_path: Option<String>,
+        sock: PathBuf,
+    ) {
+        self.control_masters
+            .register_owned(target.to_string(), sock.clone());
+        if let Some(host) = self.host_by_alias(alias).cloned() {
+            self.connect_sftp_internal(&host, initial_path, Some(sock), false);
+        } else {
+            self.set_error(format!(
+                "Host '{alias}' is no longer in inventory; cannot reconnect SFTP"
+            ));
+        }
+    }
+
+    fn connect_sftp_internal(
+        &mut self,
+        host: &SshHost,
+        explicit_path: Option<String>,
+        control_path_override: Option<PathBuf>,
+        allow_interactive_retry: bool,
+    ) {
         let alias = host.alias.as_str();
         let policy = self.route_policy_for(alias);
         let cached = self.route_cache.get(alias).copied();
         let initial_target = self.effective_ssh_target(host);
+        let effective_user = host.effective_user().map(ToString::to_string);
+        let port = host.effective_port();
+        let landing_dir = host.landing_dir.clone();
+        let control_path = control_path_override.or_else(|| {
+            self.control_masters
+                .socket_for(&initial_target)
+                .map(PathBuf::from)
+        });
+
         self.active_tab = ActiveTab::Sftp;
-        if self.sftp.remote_alias.as_deref() == Some(alias) && self.sftp.remote_client.is_some() {
-            self.set_info(format!("Already connected to {alias}"));
+        if self.sftp.remote_alias.as_deref() == Some(alias)
+            && self.sftp.remote_client.is_some()
+            && control_path.is_none()
+        {
+            if let Some(path) = explicit_path.or(landing_dir) {
+                self.load_remote_dir(path);
+            } else {
+                self.set_info(format!("Already connected to {alias}"));
+            }
             return;
         }
         if let Some(old_client) = self.sftp.remote_client.take() {
@@ -4135,6 +4833,7 @@ impl App {
         let show_hidden = self.sftp.show_hidden;
         let sort = self.sftp.sort;
         let tx = self.event_tx.clone();
+        let retry_path = explicit_path.clone();
 
         tokio::spawn(async move {
             let target = if policy == RoutePolicy::AutoLanFirst
@@ -4156,19 +4855,64 @@ impl App {
             };
 
             let result = async {
-                let (client, home) = RemoteSftpClient::connect(cfg.as_deref(), &target, hk)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let (client, home) = RemoteSftpClient::connect_with_control_path(
+                    cfg.as_deref(),
+                    &target,
+                    hk,
+                    control_path.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                let (start_dir, preselect_name, warning) = if let Some(req_path) = explicit_path {
+                    match client.resolve_path_or_parent(&home, &req_path).await {
+                        Ok((dir, preselect)) => (dir, preselect, None),
+                        Err(err) => (
+                            home,
+                            None,
+                            Some(format!(
+                                "remote path '{req_path}' inaccessible ({err}) — opened home"
+                            )),
+                        ),
+                    }
+                } else if let Some(dir) = landing_dir {
+                    match client.resolve_dir(&home, &dir).await {
+                        Ok(d) => (d, None, None),
+                        Err(_) => (
+                            home,
+                            None,
+                            Some(format!(
+                                "landing directory '{dir}' not accessible — fell back to home"
+                            )),
+                        ),
+                    }
+                } else {
+                    (home, None, None)
+                };
+                let effective_show_hidden = show_hidden
+                    || preselect_name
+                        .as_deref()
+                        .is_some_and(|name| name.starts_with('.'));
                 let entries = client
-                    .list_dir(&home, show_hidden, sort)
+                    .list_dir(&start_dir, effective_show_hidden, sort)
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok((client, home, entries))
+                Ok(Box::new(SftpConnectPayload {
+                    client,
+                    start_dir,
+                    entries,
+                    preselect_name,
+                    warning,
+                }))
             }
             .await;
 
             let _ = tx.send(AppEvent::SftpConnected {
                 alias: alias_owned,
+                target,
+                port,
+                user: effective_user,
+                initial_path: retry_path,
+                allow_interactive_retry,
                 result,
             });
         });
@@ -4198,14 +4942,14 @@ impl App {
         }
     }
 
-    fn is_sftp_remote_prod(&self) -> bool {
+    pub fn is_sftp_remote_prod(&self) -> bool {
         let Some(alias) = self.sftp.remote_alias.as_deref() else {
             return false;
         };
         self.hosts
             .iter()
             .find(|h| h.alias == alias)
-            .is_some_and(|h| h.tags.iter().any(|t| t.eq_ignore_ascii_case("prod")))
+            .is_some_and(|h| self.is_protected_host(h))
     }
 
     fn trigger_transfer(&mut self) {
@@ -4236,7 +4980,8 @@ impl App {
                     .filter(|e| existing_remote.contains(e.name.as_str()))
                     .map(|e| e.name.clone())
                     .collect();
-                if !conflicts.is_empty() {
+                let is_prod = self.is_sftp_remote_prod();
+                if !conflicts.is_empty() && self.settings.must_confirm_overwrite(is_prod) {
                     self.modal = Modal::OverwriteGuard(OverwriteGuardState {
                         direction: TransferDirection::Upload,
                         items,
@@ -4246,7 +4991,7 @@ impl App {
                             self.sftp.remote_alias.as_deref().unwrap_or("remote"),
                             self.sftp.remote_dir
                         ),
-                        is_prod_host: self.is_sftp_remote_prod(),
+                        is_prod_host: is_prod,
                     });
                     return;
                 }
@@ -4262,7 +5007,7 @@ impl App {
                     .filter(|e| self.sftp.local_dir.join(&e.name).exists())
                     .map(|e| e.name.clone())
                     .collect();
-                if !conflicts.is_empty() {
+                if !conflicts.is_empty() && self.settings.must_confirm_overwrite(false) {
                     self.modal = Modal::OverwriteGuard(OverwriteGuardState {
                         direction: TransferDirection::Download,
                         items,
@@ -4428,6 +5173,251 @@ impl App {
         }
     }
 
+    fn open_raw_ssh_config_in_mini_editor(&mut self) {
+        let path = self.config_path.clone();
+        let bytes = if path.exists() {
+            match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.set_error(format!("Failed to read {}: {err}", path.display()));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let title = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config")
+            .to_string();
+        match MiniEditor::from_bytes(title, EditorTarget::SshConfig(path), &bytes) {
+            Ok(ed) => {
+                self.modal = Modal::MiniEditor(Box::new(ed));
+            }
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    fn open_local_file_in_mini_editor(&mut self, path: PathBuf, file_name: String) {
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() as usize > MAX_EDITOR_BYTES => {
+                self.set_error(format!(
+                    "'{file_name}' is larger than 2 MiB — press 'E' to open in external $EDITOR"
+                ));
+                return;
+            }
+            Err(err) => {
+                self.set_error(format!("Failed to stat '{file_name}': {err}"));
+                return;
+            }
+            Ok(_) => {}
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                self.set_error(format!("Failed to read '{file_name}': {err}"));
+                return;
+            }
+        };
+        match MiniEditor::from_bytes(file_name, EditorTarget::LocalFile(path), &bytes) {
+            Ok(ed) => self.modal = Modal::MiniEditor(Box::new(ed)),
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    fn trigger_mini_edit_selected(&mut self) {
+        match self.sftp.active_pane {
+            SftpPane::Local => {
+                let Some(entry) = self.sftp.selected_local().cloned() else {
+                    return;
+                };
+                if entry.is_dir {
+                    self.set_info("Cannot open a directory in editor");
+                    return;
+                }
+                self.open_local_file_in_mini_editor(PathBuf::from(entry.path), entry.name);
+            }
+            SftpPane::Remote => {
+                let Some(entry) = self.sftp.selected_remote().cloned() else {
+                    return;
+                };
+                if entry.is_dir {
+                    self.set_info("Cannot open a directory in editor");
+                    return;
+                }
+                if entry.size as usize > MAX_EDITOR_BYTES {
+                    self.set_error(format!(
+                        "'{}' is larger than 2 MiB — press 'E' to open in external $EDITOR",
+                        entry.name
+                    ));
+                    return;
+                }
+                self.trigger_mini_edit_remote(entry.path, entry.name);
+            }
+        }
+    }
+
+    fn trigger_mini_edit_remote(&mut self, remote_path: String, file_name: String) {
+        let Some(client) = self.sftp.remote_client.clone() else {
+            self.set_error("No active SFTP session");
+            return;
+        };
+        let host_alias = self
+            .sftp
+            .remote_alias
+            .clone()
+            .unwrap_or_else(|| "remote".to_string());
+        let is_prod = self.is_sftp_remote_prod();
+        let tx = self.event_tx.clone();
+        self.sftp.busy_label = Some(format!("Opening {file_name} in editor..."));
+        self.set_info(format!("Loading '{file_name}'..."));
+
+        tokio::spawn(async move {
+            let result = async {
+                let bytes = client
+                    .read_bytes(&remote_path)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let ed = MiniEditor::from_bytes(
+                    file_name,
+                    EditorTarget::RemoteSftp {
+                        remote_path,
+                        host_alias,
+                        is_prod,
+                    },
+                    &bytes,
+                )?;
+                Ok::<Box<MiniEditor>, String>(Box::new(ed))
+            }
+            .await;
+            let _ = tx.send(AppEvent::RemoteMiniEditorReady { result });
+        });
+    }
+
+    fn save_mini_editor(&mut self, editor: &mut MiniEditor) {
+        let content = editor.content();
+        match editor.target.clone() {
+            EditorTarget::LocalFile(path) => {
+                let write_res: anyhow::Result<()> = (|| {
+                    use std::io::Write;
+                    let parent = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    let mut tmp = tempfile::Builder::new()
+                        .prefix(".ethyr-ed-")
+                        .suffix(".tmp")
+                        .tempfile_in(parent)?;
+                    tmp.write_all(content.as_bytes())?;
+                    tmp.as_file().sync_all()?;
+                    tmp.persist(&path).map_err(|e| e.error)?;
+                    Ok(())
+                })();
+                match write_res {
+                    Ok(()) => {
+                        editor.dirty = false;
+                        editor.status_hint = Some("Saved ✓".to_string());
+                        let _ = self.sftp.refresh_local();
+                        self.set_success(format!("Saved '{}'", editor.title));
+                    }
+                    Err(err) => {
+                        editor.status_hint = Some(format!("Save failed: {err}"));
+                        self.set_error(format!("Failed to save '{}': {err}", editor.title));
+                    }
+                }
+            }
+            EditorTarget::SshConfig(path) => {
+                match writer::write_raw_config_with_backup(&path, &content) {
+                    Ok(backup) => {
+                        editor.dirty = false;
+                        let note = if backup.is_some() {
+                            "Saved ✓ (backup created)"
+                        } else {
+                            "Saved ✓"
+                        };
+                        editor.status_hint = Some(note.to_string());
+                        self.reload_config();
+                        self.set_success(format!("Saved {} & reloaded hosts", path.display()));
+                    }
+                    Err(err) => {
+                        editor.status_hint = Some(format!("Save failed: {err}"));
+                        self.set_error(format!("Failed to save {}: {err}", path.display()));
+                    }
+                }
+            }
+            EditorTarget::EthyrConfig(path) => {
+                match crate::config::settings::parse_and_validate_str(&path, &content) {
+                    Ok(validated) => {
+                        let write_res: anyhow::Result<()> = (|| {
+                            use std::io::Write;
+                            let parent = path
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| std::path::Path::new("."));
+                            std::fs::create_dir_all(parent)?;
+                            let mut tmp = tempfile::Builder::new()
+                                .prefix(".ethyr-cfg-")
+                                .suffix(".tmp")
+                                .tempfile_in(parent)?;
+                            tmp.write_all(content.as_bytes())?;
+                            tmp.as_file().sync_all()?;
+                            tmp.persist(&path).map_err(|e| e.error)?;
+                            Ok(())
+                        })();
+                        match write_res {
+                            Ok(()) => {
+                                editor.dirty = false;
+                                editor.status_hint = Some("Saved ✓ & reloaded".to_string());
+                                self.apply_validated_config(&validated);
+                                self.set_success(format!(
+                                    "Saved {} & reloaded preferences",
+                                    path.display()
+                                ));
+                            }
+                            Err(err) => {
+                                editor.status_hint = Some(format!("Save failed: {err}"));
+                                self.set_error(format!("Failed to save {}: {err}", path.display()));
+                            }
+                        }
+                    }
+                    Err(errors) => {
+                        let first = errors
+                            .first()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "invalid config.toml".to_string());
+                        editor.status_hint = Some(format!("Invalid TOML (not saved): {first}"));
+                        self.set_error(format!("config.toml validation failed: {first}"));
+                    }
+                }
+            }
+            EditorTarget::RemoteSftp {
+                remote_path,
+                host_alias,
+                ..
+            } => {
+                let Some(client) = self.sftp.remote_client.clone() else {
+                    editor.status_hint = Some("Disconnected from SFTP".to_string());
+                    self.set_error("No active SFTP session");
+                    return;
+                };
+                editor.saving = true;
+                editor.status_hint = Some(format!("Uploading to {host_alias}…"));
+                let tx = self.event_tx.clone();
+                let title = editor.title.clone();
+                self.sftp.busy_label = Some(format!("Saving {title} to {host_alias}..."));
+                tokio::spawn(async move {
+                    let result = client
+                        .write_bytes(&remote_path, content.as_bytes())
+                        .await
+                        .map(|()| format!("Saved '{title}' to {host_alias}:{remote_path}"))
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(AppEvent::RemoteMiniEditorSaved { result });
+                });
+            }
+        }
+    }
+
     fn trigger_edit_selected(&mut self) {
         match self.sftp.active_pane {
             SftpPane::Local => {
@@ -4475,6 +5465,1412 @@ impl App {
             .await;
             let _ = tx.send(AppEvent::RemoteEditReady { result });
         });
+    }
+
+    pub fn launch_ssh_for_host(&mut self, host: &SshHost) {
+        self.local_state.record_connection(&host.alias);
+        self.record_history(
+            &host.alias,
+            host.effective_user(),
+            ConnectionKind::Ssh,
+            None,
+        );
+        let target = self.effective_ssh_target(host);
+        self.pending_suspend = Some(PendingSuspend::Ssh {
+            alias: host.alias.clone(),
+            target,
+            landing_dir: host.landing_dir.clone(),
+            has_remote_command: host.has_remote_command(),
+        });
+    }
+
+    pub fn launch_remote_attach_for_host(&mut self, host: &SshHost, session: String) {
+        self.local_state.record_connection(&host.alias);
+        self.record_history(
+            &host.alias,
+            host.effective_user(),
+            ConnectionKind::Tmux,
+            Some(&session),
+        );
+        let target = self.effective_ssh_target(host);
+        self.pending_suspend = Some(PendingSuspend::RemoteTmuxAttach {
+            alias: host.alias.clone(),
+            target,
+            session,
+            landing_dir: host.landing_dir.clone(),
+            has_remote_command: host.has_remote_command(),
+        });
+    }
+
+    /// Unified action dispatcher shared by keyboard shortcuts, custom keybindings, and Command Palette.
+    pub fn execute_action(&mut self, action: ActionId) {
+        match action {
+            // Global
+            ActionId::CommandPalette => self.open_command_palette(),
+            ActionId::History => self.open_history_modal(),
+            ActionId::EditEthyrConfig => self.open_settings_modal(),
+            ActionId::Help => self.modal = Modal::Help(0),
+            ActionId::Quit => {
+                if self.settings.confirm_quit.value {
+                    self.modal = Modal::Confirm {
+                        title: "Quit ethyr".to_string(),
+                        message: "Exit ethyr?".to_string(),
+                        action: DeleteAction::QuitApp,
+                    };
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            ActionId::CycleTheme => {
+                let next = self.active_theme().next();
+                self.cli_theme_override = None;
+                if self.settings.theme.is_pinned_by_toml() {
+                    self.session_theme_override = Some(next);
+                    self.set_info(format!(
+                        "Theme: {} (session only — set in config.toml)",
+                        next.label()
+                    ));
+                } else {
+                    self.session_theme_override = None;
+                    self.local_state.set_theme(next);
+                    self.settings.theme.value = next;
+                    self.set_info(format!("Theme: {} (saved)", next.label()));
+                }
+            }
+            ActionId::TabHosts => self.active_tab = ActiveTab::Hosts,
+            ActionId::TabFiles => self.active_tab = ActiveTab::Sftp,
+            ActionId::TabTunnels => {
+                self.active_tab = ActiveTab::Tunnels;
+                self.clamp_selections();
+            }
+            ActionId::TabSnippets => {
+                self.active_tab = ActiveTab::Snippets;
+                if !self.marked_hosts.is_empty() {
+                    self.snippet_scope = SnippetScope::MarkedHosts;
+                }
+                self.clamp_selections();
+            }
+
+            // Hosts
+            ActionId::HostConnect => {
+                if let Some(host) = self.selected_host().cloned() {
+                    self.launch_ssh_for_host(&host);
+                }
+            }
+            ActionId::HostSftp => {
+                if let Some(host) = self.selected_host().cloned() {
+                    self.connect_sftp(&host);
+                }
+            }
+            ActionId::HostAttach => self.trigger_smart_attach(),
+            ActionId::HostSessions => {
+                if let Some(host) = self.selected_host().cloned() {
+                    self.open_remote_tmux_modal(&host);
+                }
+            }
+            ActionId::ToggleInspector => {
+                self.show_inspector = !self.show_inspector;
+                let suffix = if self.settings.show_inspector.is_pinned_by_toml() {
+                    " (session only — set in config.toml)"
+                } else {
+                    ""
+                };
+                self.set_info(if self.show_inspector {
+                    format!("Inspector panel shown{suffix}")
+                } else {
+                    format!("Inspector panel hidden{suffix}")
+                });
+            }
+            ActionId::HostSearch => {
+                self.active_tab = ActiveTab::Hosts;
+                self.search_active = true;
+            }
+            ActionId::HostAdd => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+            }
+            ActionId::HostEdit => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE))
+            }
+            ActionId::HostEditRawConfig => self.open_raw_ssh_config_in_mini_editor(),
+            ActionId::HostDelete => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
+            }
+            ActionId::HostTelemetry => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE))
+            }
+            ActionId::HostUserOverride => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE))
+            }
+            ActionId::HostCopyKey => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+            }
+            ActionId::HostMark => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE))
+            }
+            ActionId::HostOpenSnippets => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+            }
+            ActionId::HostPing => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE))
+            }
+            ActionId::HostPingAll => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::NONE))
+            }
+            ActionId::HostPin => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE))
+            }
+            ActionId::HostTagFilter => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE))
+            }
+            ActionId::HostGroupToggle => {
+                self.group_by_host = !self.group_by_host;
+                self.clamp_selections();
+                let suffix = if self.settings.group_by_host.is_pinned_by_toml() {
+                    " (session only — set in config.toml)"
+                } else {
+                    ""
+                };
+                self.set_info(if self.group_by_host {
+                    format!("Hosts view: grouped by HostName{suffix}")
+                } else {
+                    format!("Hosts view: flat list{suffix}")
+                });
+            }
+            ActionId::HostSort => {
+                self.sort_order = self.sort_order.next();
+                let suffix = if self.settings.sort.is_pinned_by_toml() {
+                    " (session only — set in config.toml)"
+                } else {
+                    ""
+                };
+                self.set_info(format!("Sort order: {}{suffix}", self.sort_order.label()));
+            }
+            ActionId::HostToggleGit => {
+                let next = !self.hide_git_hosts();
+                if self.settings.hide_git.is_pinned_by_toml() {
+                    self.session_hide_git = Some(next);
+                    self.clamp_selections();
+                    self.set_info(format!(
+                        "{} Git hosts (session only — set in config.toml)",
+                        if next { "Hidden" } else { "Showing" }
+                    ));
+                } else {
+                    self.session_hide_git = None;
+                    let hidden = self.local_state.toggle_hide_git_hosts();
+                    self.settings.hide_git.value = hidden;
+                    self.clamp_selections();
+                    let git_count = self.hosts.iter().filter(|h| h.is_git_host()).count();
+                    if hidden {
+                        self.set_info(format!("Hidden {git_count} Git host(s)"));
+                    } else {
+                        self.set_info(format!("Showing Git hosts ({git_count})"));
+                    }
+                }
+            }
+            ActionId::HostToggleTailscaleAll => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE))
+            }
+            ActionId::HostGlobalRoute => {
+                let next = self.global_route_policy().next();
+                self.cli_route_override = None;
+                if self.settings.route.is_pinned_by_toml() {
+                    self.session_route_override = Some(next);
+                    self.route_cache.clear();
+                    self.probe_dual_routes();
+                    self.set_info(format!(
+                        "Global route policy: {} (session only — set in config.toml)",
+                        next.long_label()
+                    ));
+                } else {
+                    self.session_route_override = None;
+                    self.local_state.set_global_route_policy(next);
+                    self.settings.route.value = next;
+                    self.route_cache.clear();
+                    self.probe_dual_routes();
+                    self.set_info(format!("Global route policy: {}", next.long_label()));
+                }
+            }
+            ActionId::HostPerHostRoute => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE))
+            }
+            ActionId::HostKeyPolicy => {
+                let next = self.host_key_policy().toggle();
+                self.cli_host_key_override = None;
+                if self.settings.host_key_policy.is_pinned_by_toml() {
+                    self.session_host_key_override = Some(next);
+                    self.set_info(format!(
+                        "Host key checking: {} (session only — set in config.toml)",
+                        next.long_label()
+                    ));
+                } else {
+                    self.session_host_key_override = None;
+                    self.local_state.set_host_key_checking(next);
+                    self.settings.host_key_policy.value = next;
+                    self.set_info(format!("Host key checking: {} (saved)", next.long_label()));
+                }
+            }
+            ActionId::HostTmuxWindow => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE))
+            }
+            ActionId::HostTmuxSplit => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('|'), KeyModifiers::NONE))
+            }
+            ActionId::HostReload => {
+                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+            }
+
+            // Files / SFTP
+            ActionId::OpenBookmarks => self.open_bookmarks_modal(),
+            ActionId::AddBookmark => self.open_add_bookmark_modal(),
+            ActionId::FilesPreview => self.trigger_preview_selected(),
+            ActionId::FilesMiniEdit => self.trigger_mini_edit_selected(),
+            ActionId::FilesExternalEdit => self.trigger_edit_selected(),
+            ActionId::FilesTransfer => self.trigger_transfer(),
+            ActionId::FilesNewFile => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+            }
+            ActionId::FilesMkdir => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE))
+            }
+            ActionId::FilesRename => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE))
+            }
+            ActionId::FilesDelete => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
+            }
+            ActionId::FilesChmod => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::NONE))
+            }
+            ActionId::FilesFilter => {
+                self.active_tab = ActiveTab::Sftp;
+                self.sftp.filter_active = true;
+            }
+            ActionId::FilesGotoPath => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE))
+            }
+            ActionId::FilesSort => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE))
+            }
+            ActionId::FilesToggleHidden => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE))
+            }
+            ActionId::FilesToggleDiff => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE))
+            }
+            ActionId::FilesRsyncSync => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE))
+            }
+            ActionId::FilesDisconnect => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+            }
+            ActionId::FilesSsh => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+            }
+            ActionId::FilesAttach => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            }
+            ActionId::FilesSplit => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('|'), KeyModifiers::NONE))
+            }
+            ActionId::FilesRefresh => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+            }
+
+            // Tunnels
+            ActionId::TunnelToggle => {
+                self.handle_tunnels_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            }
+            ActionId::TunnelNew => {
+                self.handle_tunnels_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+            }
+            ActionId::TunnelDelete => {
+                self.handle_tunnels_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
+            }
+            ActionId::TunnelStopAll => {
+                self.handle_tunnels_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
+            }
+
+            // Snippets
+            ActionId::SnippetRun => self.trigger_run_snippet(),
+            ActionId::SnippetCycleScope => {
+                self.handle_snippets_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
+            }
+            ActionId::SnippetAdd => {
+                self.handle_snippets_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+            }
+            ActionId::SnippetEdit => {
+                self.handle_snippets_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE))
+            }
+            ActionId::SnippetDelete => {
+                self.handle_snippets_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
+            }
+        }
+    }
+
+    pub fn current_target_snapshot(&self) -> TargetSnapshot {
+        let host_alias = self.selected_host().map(|h| h.alias.clone());
+        let remote_alias = self
+            .sftp
+            .remote_alias
+            .clone()
+            .filter(|_| self.sftp.remote_client.is_some());
+        let entry_path = match self.sftp.active_pane {
+            SftpPane::Local => self.sftp.selected_local().map(|e| e.path.clone()),
+            SftpPane::Remote => self.sftp.selected_remote().map(|e| e.path.clone()),
+        };
+        TargetSnapshot {
+            tab: self.active_tab,
+            host_alias,
+            remote_alias,
+            entry_path,
+        }
+    }
+
+    pub fn open_settings_modal(&mut self) {
+        self.modal = Modal::Settings(SettingsModalState {
+            descriptors: all_setting_descriptors(),
+            filter: String::new(),
+            filter_active: false,
+            selected: 0,
+            editing_buffer: None,
+            feedback: None,
+            error: None,
+        });
+    }
+
+    pub fn filtered_settings<'a>(
+        &self,
+        state: &'a SettingsModalState,
+    ) -> Vec<&'a SettingDescriptor> {
+        let q = state.filter.trim();
+        if q.is_empty() {
+            return state.descriptors.iter().collect();
+        }
+        let matcher = SkimMatcherV2::default();
+        let mut scored: Vec<(i64, usize, &'a SettingDescriptor)> = state
+            .descriptors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| {
+                let hay = format!("{} {} {} {}", d.category, d.label, d.key, d.description);
+                matcher.fuzzy_match(&hay, q).map(|s| (s, i, d))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, d)| d).collect()
+    }
+
+    fn handle_settings_key(&mut self, state: &mut SettingsModalState, key: KeyEvent) {
+        if let Some(mut buf) = state.editing_buffer.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    state.error = None;
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    state.editing_buffer = Some(buf);
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    buf.clear();
+                    state.editing_buffer = Some(buf);
+                }
+                KeyCode::Enter => {
+                    let visible = self.filtered_settings(state);
+                    let sel = state.selected.min(visible.len().saturating_sub(1));
+                    if let Some(desc) = visible.get(sel).cloned() {
+                        match self.apply_setting_text_value(desc, &buf) {
+                            Ok(msg) => {
+                                state.feedback = Some(msg);
+                                state.error = None;
+                            }
+                            Err(err) => {
+                                state.error = Some(err);
+                                state.editing_buffer = Some(buf);
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    buf.push(c);
+                    state.editing_buffer = Some(buf);
+                }
+                _ => {
+                    state.editing_buffer = Some(buf);
+                }
+            }
+            self.modal = Modal::Settings(state.clone());
+            return;
+        }
+
+        if state.filter_active {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    state.filter_active = false;
+                }
+                KeyCode::Backspace => {
+                    state.filter.pop();
+                    state.selected = 0;
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.filter.clear();
+                    state.selected = 0;
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.filter.push(c);
+                    state.selected = 0;
+                }
+                _ => {}
+            }
+            self.modal = Modal::Settings(state.clone());
+            return;
+        }
+
+        let visible_len = self.filtered_settings(state).len();
+        match key.code {
+            KeyCode::Esc => {
+                if !state.filter.is_empty() {
+                    state.filter.clear();
+                    state.selected = 0;
+                    self.modal = Modal::Settings(state.clone());
+                }
+            }
+            KeyCode::Char('/') => {
+                state.filter_active = true;
+                state.error = None;
+                self.modal = Modal::Settings(state.clone());
+            }
+            KeyCode::Char('E') => {
+                self.open_ethyr_config_in_mini_editor();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if visible_len > 0 {
+                    state.selected = (state.selected + 1) % visible_len;
+                }
+                state.error = None;
+                self.modal = Modal::Settings(state.clone());
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if visible_len > 0 {
+                    state.selected = (state.selected + visible_len - 1) % visible_len;
+                }
+                state.error = None;
+                self.modal = Modal::Settings(state.clone());
+            }
+            KeyCode::PageDown => {
+                if visible_len > 0 {
+                    state.selected = (state.selected + 10).min(visible_len - 1);
+                }
+                self.modal = Modal::Settings(state.clone());
+            }
+            KeyCode::PageUp => {
+                state.selected = state.selected.saturating_sub(10);
+                self.modal = Modal::Settings(state.clone());
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                state.selected = 0;
+                self.modal = Modal::Settings(state.clone());
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                state.selected = visible_len.saturating_sub(1);
+                self.modal = Modal::Settings(state.clone());
+            }
+            KeyCode::Right | KeyCode::Left | KeyCode::Char('l') | KeyCode::Char('h') => {
+                let forward = matches!(key.code, KeyCode::Right | KeyCode::Char('l'));
+                let maybe_desc = self
+                    .filtered_settings(state)
+                    .get(state.selected.min(visible_len.saturating_sub(1)))
+                    .cloned()
+                    .cloned();
+                if let Some(desc) = maybe_desc {
+                    match desc.kind {
+                        SettingKind::Bool | SettingKind::Choice(_) => {
+                            match self.cycle_or_toggle_setting(&desc, forward) {
+                                Ok(msg) => {
+                                    state.feedback = Some(msg);
+                                    state.error = None;
+                                }
+                                Err(err) => state.error = Some(err),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.modal = Modal::Settings(state.clone());
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                let maybe_desc = self
+                    .filtered_settings(state)
+                    .get(state.selected.min(visible_len.saturating_sub(1)))
+                    .cloned()
+                    .cloned();
+                if let Some(desc) = maybe_desc {
+                    match desc.kind {
+                        SettingKind::Bool | SettingKind::Choice(_) => {
+                            match self.cycle_or_toggle_setting(&desc, true) {
+                                Ok(msg) => {
+                                    state.feedback = Some(msg);
+                                    state.error = None;
+                                }
+                                Err(err) => state.error = Some(err),
+                            }
+                        }
+                        _ => {
+                            state.editing_buffer = Some(self.settings.raw_edit_seed(&desc.id));
+                            state.error = None;
+                        }
+                    }
+                }
+                self.modal = Modal::Settings(state.clone());
+            }
+            KeyCode::Backspace | KeyCode::Char('r') => {
+                let maybe_desc = self
+                    .filtered_settings(state)
+                    .get(state.selected.min(visible_len.saturating_sub(1)))
+                    .cloned()
+                    .cloned();
+                if let Some(desc) = maybe_desc {
+                    match self.reset_setting_to_default(&desc) {
+                        Ok(msg) => {
+                            state.feedback = Some(msg);
+                            state.error = None;
+                        }
+                        Err(err) => state.error = Some(err),
+                    }
+                }
+                self.modal = Modal::Settings(state.clone());
+            }
+            _ => {
+                self.modal = Modal::Settings(state.clone());
+            }
+        }
+    }
+
+    fn commit_raw_config(
+        &mut self,
+        raw: crate::config::settings::ConfigFile,
+    ) -> Result<(), String> {
+        let path = self.settings.config_path.clone();
+        let validated = save_config_atomic(&path, &raw)?;
+        self.session_theme_override = None;
+        self.session_route_override = None;
+        self.session_host_key_override = None;
+        self.session_hide_git = None;
+        self.apply_validated_config(&validated);
+        Ok(())
+    }
+
+    fn cycle_or_toggle_setting(
+        &mut self,
+        desc: &SettingDescriptor,
+        forward: bool,
+    ) -> Result<String, String> {
+        let mut raw = self.settings.raw_config.clone();
+        let (cur_val, _) = self.settings.display_value_and_source(&desc.id);
+
+        match desc.kind {
+            SettingKind::Bool => {
+                let next = cur_val != "true";
+                match desc.id {
+                    SettingId::ConfirmQuit => raw.general.confirm_quit = Some(next),
+                    SettingId::GroupByHost => raw.hosts.group_by_host = Some(next),
+                    SettingId::HideGit => raw.hosts.hide_git = Some(next),
+                    SettingId::ShowInspector => raw.hosts.show_inspector = Some(next),
+                    SettingId::AutoPing => raw.hosts.auto_ping = Some(next),
+                    SettingId::TailscaleEnabled => raw.tailscale.enabled = Some(next),
+                    SettingId::TailscaleShowOffline => raw.tailscale.show_offline = Some(next),
+                    SettingId::SftpShowHidden => raw.sftp.show_hidden = Some(next),
+                    SettingId::SftpConfirmOverwrite => raw.sftp.confirm_overwrite = Some(next),
+                    SettingId::SftpInteractiveAuth => raw.sftp.interactive_auth = Some(next),
+                    SettingId::ProdGuard => raw.security.prod_guard = Some(next),
+                    SettingId::HistoryEnabled => raw.history.enabled = Some(next),
+                    _ => return Err("Not a boolean setting".to_string()),
+                }
+                self.commit_raw_config(raw)?;
+                Ok(format!("{} = {next} (saved)", desc.key))
+            }
+            SettingKind::Choice(opts) => {
+                let idx = opts.iter().position(|&o| o == cur_val).unwrap_or(0);
+                let next_idx = if forward {
+                    (idx + 1) % opts.len()
+                } else {
+                    (idx + opts.len() - 1) % opts.len()
+                };
+                let next = opts[next_idx].to_string();
+                match desc.id {
+                    SettingId::Theme => raw.general.theme = Some(next.clone()),
+                    SettingId::HostSort => raw.hosts.sort = Some(next.clone()),
+                    SettingId::HostKeyPolicy => raw.ssh.host_key_policy = Some(next.clone()),
+                    SettingId::RoutePolicy => raw.ssh.route = Some(next.clone()),
+                    _ => return Err("Not a choice setting".to_string()),
+                }
+                self.commit_raw_config(raw)?;
+                Ok(format!("{} = \"{next}\" (saved)", desc.key))
+            }
+            _ => Err("Press Enter to edit this setting".to_string()),
+        }
+    }
+
+    fn apply_setting_text_value(
+        &mut self,
+        desc: &SettingDescriptor,
+        input: &str,
+    ) -> Result<String, String> {
+        let trimmed = input.trim();
+        let mut raw = self.settings.raw_config.clone();
+
+        match &desc.id {
+            SettingId::Editor => {
+                raw.general.editor = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            SettingId::DefaultSession => {
+                if trimmed.is_empty() {
+                    return Err("default_session cannot be empty (use Bksp/r to reset)".to_string());
+                }
+                raw.ssh.default_session = Some(trimmed.to_string());
+            }
+            SettingId::SftpDefaultLocalDir => {
+                raw.sftp.default_local_dir = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            SettingId::SftpControlPersist => {
+                let n: u64 = trimmed
+                    .parse()
+                    .map_err(|_| format!("Expected integer 0..=86400 (got '{trimmed}')"))?;
+                if n > 86_400 {
+                    return Err("Must be <= 86400 seconds".to_string());
+                }
+                raw.sftp.control_persist_seconds = Some(n);
+            }
+            SettingId::ProtectedTags => {
+                let tags: Vec<String> = trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                raw.security.protected_tags = if tags.is_empty() { None } else { Some(tags) };
+            }
+            SettingId::HistoryMaxEntries => {
+                let n: usize = trimmed
+                    .parse()
+                    .map_err(|_| format!("Expected integer >= 1 (got '{trimmed}')"))?;
+                if n == 0 || n > 10_000 {
+                    return Err("Must be between 1 and 10000".to_string());
+                }
+                raw.history.max_entries = Some(n);
+            }
+            SettingId::Keybinding(scope, action_id) => {
+                if trimmed.is_empty() {
+                    raw.kb_map_mut(*scope).remove(action_id.config_key());
+                } else {
+                    raw.kb_map_mut(*scope)
+                        .insert(action_id.config_key().to_string(), trimmed.to_string());
+                }
+            }
+            _ => return Err("Use ←/→ or Space for this option".to_string()),
+        }
+
+        self.commit_raw_config(raw)?;
+        Ok(format!("Saved {}", desc.key))
+    }
+
+    fn reset_setting_to_default(&mut self, desc: &SettingDescriptor) -> Result<String, String> {
+        let mut raw = self.settings.raw_config.clone();
+        match &desc.id {
+            SettingId::Theme => raw.general.theme = None,
+            SettingId::Editor => raw.general.editor = None,
+            SettingId::ConfirmQuit => raw.general.confirm_quit = None,
+            SettingId::HostSort => raw.hosts.sort = None,
+            SettingId::GroupByHost => raw.hosts.group_by_host = None,
+            SettingId::HideGit => raw.hosts.hide_git = None,
+            SettingId::ShowInspector => raw.hosts.show_inspector = None,
+            SettingId::AutoPing => raw.hosts.auto_ping = None,
+            SettingId::HostKeyPolicy => raw.ssh.host_key_policy = None,
+            SettingId::RoutePolicy => raw.ssh.route = None,
+            SettingId::DefaultSession => raw.ssh.default_session = None,
+            SettingId::TailscaleEnabled => raw.tailscale.enabled = None,
+            SettingId::TailscaleShowOffline => raw.tailscale.show_offline = None,
+            SettingId::SftpShowHidden => raw.sftp.show_hidden = None,
+            SettingId::SftpConfirmOverwrite => raw.sftp.confirm_overwrite = None,
+            SettingId::SftpDefaultLocalDir => raw.sftp.default_local_dir = None,
+            SettingId::SftpInteractiveAuth => raw.sftp.interactive_auth = None,
+            SettingId::SftpControlPersist => raw.sftp.control_persist_seconds = None,
+            SettingId::ProdGuard => raw.security.prod_guard = None,
+            SettingId::ProtectedTags => raw.security.protected_tags = None,
+            SettingId::HistoryEnabled => raw.history.enabled = None,
+            SettingId::HistoryMaxEntries => raw.history.max_entries = None,
+            SettingId::Keybinding(scope, action_id) => {
+                raw.kb_map_mut(*scope).remove(action_id.config_key());
+            }
+        }
+        self.commit_raw_config(raw)?;
+        Ok(format!("Reset {} to default", desc.key))
+    }
+
+    pub fn open_ethyr_config_in_mini_editor(&mut self) {
+        let path = self.settings.config_path.clone();
+        let bytes = std::fs::read(&path).unwrap_or_else(|_| {
+            crate::config::settings::MINIMAL_CONFIG_HEADER
+                .as_bytes()
+                .to_vec()
+        });
+        let title = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.toml")
+            .to_string();
+        match MiniEditor::from_bytes(title, EditorTarget::EthyrConfig(path), &bytes) {
+            Ok(ed) => {
+                self.modal = Modal::MiniEditor(Box::new(ed));
+            }
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    pub fn open_command_palette(&mut self) {
+        let snapshot = self.current_target_snapshot();
+        let target_header = match self.active_tab {
+            ActiveTab::Hosts => self.selected_host().map(|h| match h.effective_user() {
+                Some(u) => format!("{u}@{}", h.alias),
+                None => h.alias.clone(),
+            }),
+            ActiveTab::Sftp => match self.sftp.active_pane {
+                SftpPane::Remote => self
+                    .sftp
+                    .remote_alias
+                    .as_ref()
+                    .filter(|_| self.sftp.remote_client.is_some())
+                    .map(|a| format!("{a}:{}", self.sftp.remote_dir)),
+                SftpPane::Local => Some(self.sftp.local_dir.display().to_string()),
+            },
+            ActiveTab::Tunnels => Some("Tunnels".to_string()),
+            ActiveTab::Snippets => self
+                .selected_snippet()
+                .map(|s| format!("Snippet: {}", s.name)),
+        };
+
+        let restore_search_active = self.search_active;
+        let restore_sftp_filter_active = self.sftp.filter_active;
+        self.search_active = false;
+        self.sftp.filter_active = false;
+
+        self.modal = Modal::Palette(PaletteState {
+            query: String::new(),
+            selected: 0,
+            target_header,
+            snapshot,
+            warning: None,
+            restore_search_active,
+            restore_sftp_filter_active,
+        });
+    }
+
+    pub fn palette_filtered_items(&self, state: &PaletteState) -> Vec<PaletteItem> {
+        let q = state.query.trim();
+        let matcher = SkimMatcherV2::default();
+        let current_scope = ActionScope::from_tab(self.active_tab);
+
+        let mut scored: Vec<(i64, usize, PaletteItem)> = all_actions()
+            .iter()
+            .enumerate()
+            .filter(|(_, spec)| spec.id != ActionId::CommandPalette)
+            .filter_map(|(orig_idx, spec)| {
+                let availability = evaluate_availability(spec, self);
+                let label_for_search = match &availability {
+                    ActionAvailability::Available {
+                        dynamic_label: Some(lbl),
+                    } => lbl.as_str(),
+                    _ => spec.label,
+                };
+                if q.is_empty() {
+                    let recent_bonus = self
+                        .recent_palette_actions
+                        .iter()
+                        .position(|&id| id == spec.id)
+                        .map(|pos| 100_000 - (pos as i64 * 1000))
+                        .unwrap_or(0);
+                    let scope_bonus = if spec.scope == current_scope {
+                        500
+                    } else if spec.scope == ActionScope::Global {
+                        250
+                    } else {
+                        0
+                    };
+                    let avail_bonus = if availability.is_available() { 100 } else { 0 };
+                    Some((
+                        recent_bonus + scope_bonus + avail_bonus,
+                        orig_idx,
+                        PaletteItem { spec, availability },
+                    ))
+                } else {
+                    let haystack = format!(
+                        "{} {} {} {}",
+                        label_for_search, spec.label, spec.keywords, spec.category
+                    );
+                    matcher.fuzzy_match(&haystack, q).map(|score| {
+                        let scope_bonus = if spec.scope == current_scope { 40 } else { 0 };
+                        let avail_bonus = if availability.is_available() { 20 } else { -20 };
+                        (
+                            score + scope_bonus + avail_bonus,
+                            orig_idx,
+                            PaletteItem { spec, availability },
+                        )
+                    })
+                }
+            })
+            .collect();
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, item)| item).collect()
+    }
+
+    fn handle_palette_key(&mut self, state: &mut PaletteState, key: KeyEvent) {
+        let items = self.palette_filtered_items(state);
+        match key.code {
+            KeyCode::Esc => {
+                // Restore previous search/filter focus cleanly (Spec §2)
+                self.search_active = state.restore_search_active;
+                self.sftp.filter_active = state.restore_sftp_filter_active;
+            }
+            KeyCode::Down => {
+                if !items.is_empty() {
+                    state.selected = (state.selected + 1) % items.len();
+                }
+                state.warning = None;
+                self.modal = Modal::Palette(state.clone());
+            }
+            KeyCode::Up => {
+                if !items.is_empty() {
+                    state.selected = (state.selected + items.len() - 1) % items.len();
+                }
+                state.warning = None;
+                self.modal = Modal::Palette(state.clone());
+            }
+            KeyCode::Backspace => {
+                state.query.pop();
+                state.selected = 0;
+                state.warning = None;
+                self.modal = Modal::Palette(state.clone());
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.query.clear();
+                state.selected = 0;
+                state.warning = None;
+                self.modal = Modal::Palette(state.clone());
+            }
+            KeyCode::Enter => {
+                let idx = state.selected.min(items.len().saturating_sub(1));
+                let Some(chosen) = items.get(idx) else {
+                    self.modal = Modal::Palette(state.clone());
+                    return;
+                };
+                if !chosen.availability.is_available() {
+                    state.warning = Some(match &chosen.availability {
+                        ActionAvailability::Unavailable { reason } => reason.clone(),
+                        _ => "Action unavailable".to_string(),
+                    });
+                    self.modal = Modal::Palette(state.clone());
+                    return;
+                }
+                // Guard against target drift during background refresh (Spec §2)
+                let now_snap = self.current_target_snapshot();
+                let target_sensitive =
+                    matches!(chosen.spec.scope, ActionScope::Hosts | ActionScope::Files);
+                let host_drifted = state.snapshot.host_alias != now_snap.host_alias;
+                let remote_drifted = state.snapshot.remote_alias != now_snap.remote_alias;
+                if target_sensitive && (host_drifted || remote_drifted) {
+                    state.snapshot = now_snap;
+                    state.target_header = self.selected_host().map(|h| match h.effective_user() {
+                        Some(u) => format!("{u}@{}", h.alias),
+                        None => h.alias.clone(),
+                    });
+                    state.warning = Some(
+                        "Target changed during refresh — verify target and press Enter again"
+                            .to_string(),
+                    );
+                    self.modal = Modal::Palette(state.clone());
+                    return;
+                }
+
+                let action_id = chosen.spec.id;
+                self.recent_palette_actions.retain(|&id| id != action_id);
+                self.recent_palette_actions.insert(0, action_id);
+                self.recent_palette_actions.truncate(12);
+                self.execute_action(action_id);
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.query.push(c);
+                state.selected = 0;
+                state.warning = None;
+                self.modal = Modal::Palette(state.clone());
+            }
+            _ => {
+                self.modal = Modal::Palette(state.clone());
+            }
+        }
+    }
+
+    pub fn open_bookmarks_modal(&mut self) {
+        let remote_alias = match self.sftp.active_pane {
+            SftpPane::Remote => {
+                if self.sftp.remote_client.is_none() {
+                    self.set_error("Connect SFTP to a remote host first");
+                    return;
+                }
+                self.sftp.remote_alias.clone()
+            }
+            SftpPane::Local => None,
+        };
+        self.modal = Modal::Bookmarks(BookmarksModalState {
+            query: String::new(),
+            selected: 0,
+            remote_alias,
+        });
+    }
+
+    pub fn open_add_bookmark_modal(&mut self) {
+        let (path, scope, remote_alias) = match self.sftp.active_pane {
+            SftpPane::Local => (
+                self.sftp.local_dir.display().to_string(),
+                BookmarkScope::Local,
+                None,
+            ),
+            SftpPane::Remote => {
+                let Some(alias) = self
+                    .sftp
+                    .remote_alias
+                    .clone()
+                    .filter(|_| self.sftp.remote_client.is_some())
+                else {
+                    self.set_error("Connect SFTP to a remote host first");
+                    return;
+                };
+                let path = self.sftp.remote_dir.clone();
+                (
+                    path,
+                    BookmarkScope::RemoteHost {
+                        alias: alias.clone(),
+                    },
+                    Some(alias),
+                )
+            }
+        };
+        let suggested_name = path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("root")
+            .to_string();
+
+        self.modal = Modal::BookmarkForm(BookmarkFormState {
+            edit_index: None,
+            name: suggested_name,
+            path,
+            scope,
+            remote_alias,
+            field_idx: 0,
+            error: None,
+        });
+    }
+
+    pub fn filtered_bookmark_indices(&self, state: &BookmarksModalState) -> Vec<usize> {
+        let base = match &state.remote_alias {
+            Some(alias) => self.bookmarks.indices_for_remote(alias),
+            None => self.bookmarks.indices_for_local(),
+        };
+        let q = state.query.trim();
+        if q.is_empty() {
+            return base;
+        }
+        let matcher = SkimMatcherV2::default();
+        let mut scored: Vec<(i64, usize)> = base
+            .into_iter()
+            .filter_map(|idx| {
+                let bm = &self.bookmarks.bookmarks[idx];
+                let hay = format!("{} {} {}", bm.name, bm.path, bm.scope.label());
+                matcher.fuzzy_match(&hay, q).map(|s| (s, idx))
+            })
+            .collect();
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        scored.into_iter().map(|(_, i)| i).collect()
+    }
+
+    fn handle_bookmarks_key(&mut self, state: &mut BookmarksModalState, key: KeyEvent) {
+        let matched = self.filtered_bookmark_indices(state);
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Down => {
+                if !matched.is_empty() {
+                    state.selected = (state.selected + 1) % matched.len();
+                }
+                self.modal = Modal::Bookmarks(state.clone());
+            }
+            KeyCode::Up => {
+                if !matched.is_empty() {
+                    state.selected = (state.selected + matched.len() - 1) % matched.len();
+                }
+                self.modal = Modal::Bookmarks(state.clone());
+            }
+            KeyCode::Backspace => {
+                state.query.pop();
+                state.selected = 0;
+                self.modal = Modal::Bookmarks(state.clone());
+            }
+            KeyCode::Enter => {
+                let idx = state.selected.min(matched.len().saturating_sub(1));
+                if let Some(&bm_idx) = matched.get(idx) {
+                    self.jump_to_bookmark(bm_idx);
+                } else {
+                    self.modal = Modal::Bookmarks(state.clone());
+                }
+            }
+            KeyCode::Char('a') if state.query.is_empty() => {
+                self.open_add_bookmark_modal();
+            }
+            KeyCode::Char('e') if state.query.is_empty() => {
+                let idx = state.selected.min(matched.len().saturating_sub(1));
+                if let Some(&bm_idx) = matched.get(idx)
+                    && let Some(bm) = self.bookmarks.bookmarks.get(bm_idx).cloned()
+                {
+                    self.modal = Modal::BookmarkForm(BookmarkFormState {
+                        edit_index: Some(bm_idx),
+                        name: bm.name,
+                        path: bm.path,
+                        scope: bm.scope,
+                        remote_alias: state.remote_alias.clone(),
+                        field_idx: 0,
+                        error: None,
+                    });
+                } else {
+                    self.modal = Modal::Bookmarks(state.clone());
+                }
+            }
+            KeyCode::Char('d') if state.query.is_empty() => {
+                let idx = state.selected.min(matched.len().saturating_sub(1));
+                if let Some(&bm_idx) = matched.get(idx)
+                    && let Some(bm) = self.bookmarks.bookmarks.get(bm_idx).cloned()
+                {
+                    self.modal = Modal::Confirm {
+                        title: "Delete Bookmark".to_string(),
+                        message: format!("Delete bookmark '{}' ({})?", bm.name, bm.path),
+                        action: DeleteAction::Bookmark {
+                            index: bm_idx,
+                            name: bm.name,
+                        },
+                    };
+                } else {
+                    self.modal = Modal::Bookmarks(state.clone());
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.query.push(c);
+                state.selected = 0;
+                self.modal = Modal::Bookmarks(state.clone());
+            }
+            _ => {
+                self.modal = Modal::Bookmarks(state.clone());
+            }
+        }
+    }
+
+    fn jump_to_bookmark(&mut self, bm_idx: usize) {
+        let Some(bm) = self.bookmarks.bookmarks.get(bm_idx).cloned() else {
+            return;
+        };
+        if !bm.scope.is_remote() {
+            match local::resolve_dir(&self.sftp.local_dir, &bm.path) {
+                Ok(dir) => {
+                    self.sftp.local_dir = dir.clone();
+                    self.sftp.local_filter.clear();
+                    self.sftp.local_marked.clear();
+                    self.sftp.local_selected = 0;
+                    if let Err(err) = self.sftp.refresh_local() {
+                        self.set_error(err.to_string());
+                    } else {
+                        self.set_success(format!(
+                            "Opened bookmark '{}': {}",
+                            bm.name,
+                            dir.display()
+                        ));
+                    }
+                }
+                Err(err) => {
+                    // Spec §4: keep current directory and offer to edit the bookmark
+                    self.set_error(format!(
+                        "Bookmark '{}' inaccessible ({err}) — edit bookmark below",
+                        bm.name
+                    ));
+                    self.modal = Modal::BookmarkForm(BookmarkFormState {
+                        edit_index: Some(bm_idx),
+                        name: bm.name,
+                        path: bm.path,
+                        scope: bm.scope,
+                        remote_alias: None,
+                        field_idx: 1,
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        } else {
+            let Some(client) = self.sftp.remote_client.clone() else {
+                self.set_error("No active SFTP connection");
+                return;
+            };
+            let current_dir = self.sftp.remote_dir.clone();
+            let show_hidden = self.sftp.show_hidden;
+            let sort = self.sftp.sort;
+            let tx = self.event_tx.clone();
+            let bm_path = bm.path.clone();
+            self.sftp.busy_label = Some(format!("Opening bookmark '{}'...", bm.name));
+            tokio::spawn(async move {
+                match client.resolve_dir(&current_dir, &bm_path).await {
+                    Ok(resolved) => {
+                        let result = client
+                            .list_dir(&resolved, show_hidden, sort)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(AppEvent::RemoteDirLoaded {
+                            path: resolved,
+                            result,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(AppEvent::RemoteBookmarkJumpFailed {
+                            bookmark_index: bm_idx,
+                            error: err.to_string(),
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn handle_bookmark_form_key(&mut self, form: &mut BookmarkFormState, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Tab | KeyCode::Down => {
+                form.field_idx = (form.field_idx + 1) % 3;
+                self.modal = Modal::BookmarkForm(form.clone());
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                form.field_idx = (form.field_idx + 2) % 3;
+                self.modal = Modal::BookmarkForm(form.clone());
+            }
+            KeyCode::Left | KeyCode::Right if form.field_idx == 2 => {
+                if let Some(alias) = &form.remote_alias {
+                    form.scope = match &form.scope {
+                        BookmarkScope::RemoteHost { .. } => BookmarkScope::RemoteGlobal,
+                        BookmarkScope::RemoteGlobal => BookmarkScope::RemoteHost {
+                            alias: alias.clone(),
+                        },
+                        BookmarkScope::Local => BookmarkScope::Local,
+                    };
+                }
+                form.error = None;
+                self.modal = Modal::BookmarkForm(form.clone());
+            }
+            KeyCode::Backspace => {
+                match form.field_idx {
+                    0 => {
+                        form.name.pop();
+                    }
+                    1 => {
+                        form.path.pop();
+                    }
+                    _ => {}
+                }
+                form.error = None;
+                self.modal = Modal::BookmarkForm(form.clone());
+            }
+            KeyCode::Enter => {
+                let bm = Bookmark {
+                    name: form.name.clone(),
+                    path: form.path.clone(),
+                    scope: form.scope.clone(),
+                };
+                let res = if let Some(idx) = form.edit_index {
+                    self.bookmarks.update(idx, bm).map(|()| "Updated")
+                } else {
+                    self.bookmarks.add(bm).map(|_| "Saved")
+                };
+                match res {
+                    Ok(verb) => {
+                        self.set_success(format!("{verb} bookmark '{}'", form.name.trim()));
+                    }
+                    Err(err) => {
+                        form.error = Some(err);
+                        self.modal = Modal::BookmarkForm(form.clone());
+                    }
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                match form.field_idx {
+                    0 => form.name.push(c),
+                    1 => form.path.push(c),
+                    _ => {}
+                }
+                form.error = None;
+                self.modal = Modal::BookmarkForm(form.clone());
+            }
+            _ => {
+                self.modal = Modal::BookmarkForm(form.clone());
+            }
+        }
+    }
+
+    pub fn open_history_modal(&mut self) {
+        self.modal = Modal::History(HistoryModalState {
+            query: String::new(),
+            selected: 0,
+            confirm_clear: false,
+        });
+    }
+
+    pub fn filtered_history_indices(&self, state: &HistoryModalState) -> Vec<usize> {
+        let q = state.query.trim();
+        if q.is_empty() {
+            return (0..self.history.entries.len()).collect();
+        }
+        let matcher = SkimMatcherV2::default();
+        let mut scored: Vec<(i64, usize)> = self
+            .history
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let hay = format!(
+                    "{} {} {} {}",
+                    e.alias,
+                    e.user.as_deref().unwrap_or(""),
+                    e.kind.label(),
+                    e.tmux_session.as_deref().unwrap_or("")
+                );
+                matcher.fuzzy_match(&hay, q).map(|s| (s, i))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, i)| i).collect()
+    }
+
+    fn handle_history_key(&mut self, state: &mut HistoryModalState, key: KeyEvent) {
+        if state.confirm_clear {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.history.clear();
+                    state.confirm_clear = false;
+                    state.selected = 0;
+                    self.set_success("Cleared connection history");
+                    self.modal = Modal::History(state.clone());
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    state.confirm_clear = false;
+                    self.modal = Modal::History(state.clone());
+                }
+                _ => {
+                    self.modal = Modal::History(state.clone());
+                }
+            }
+            return;
+        }
+
+        let matched = self.filtered_history_indices(state);
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Down => {
+                if !matched.is_empty() {
+                    state.selected = (state.selected + 1) % matched.len();
+                }
+                self.modal = Modal::History(state.clone());
+            }
+            KeyCode::Up => {
+                if !matched.is_empty() {
+                    state.selected = (state.selected + matched.len() - 1) % matched.len();
+                }
+                self.modal = Modal::History(state.clone());
+            }
+            KeyCode::Backspace => {
+                state.query.pop();
+                state.selected = 0;
+                self.modal = Modal::History(state.clone());
+            }
+            KeyCode::Enter => {
+                let idx = state.selected.min(matched.len().saturating_sub(1));
+                if let Some(&entry_idx) = matched.get(idx) {
+                    self.reconnect_history_entry(entry_idx, false);
+                } else {
+                    self.modal = Modal::History(state.clone());
+                }
+            }
+            KeyCode::Char('f') if state.query.is_empty() => {
+                let idx = state.selected.min(matched.len().saturating_sub(1));
+                if let Some(&entry_idx) = matched.get(idx) {
+                    self.reconnect_history_entry(entry_idx, true);
+                } else {
+                    self.modal = Modal::History(state.clone());
+                }
+            }
+            KeyCode::Char('d') if state.query.is_empty() => {
+                let idx = state.selected.min(matched.len().saturating_sub(1));
+                if let Some(&entry_idx) = matched.get(idx) {
+                    self.history.remove(entry_idx);
+                    let new_len = self.filtered_history_indices(state).len();
+                    if state.selected >= new_len {
+                        state.selected = new_len.saturating_sub(1);
+                    }
+                    self.set_info("Removed history entry");
+                }
+                self.modal = Modal::History(state.clone());
+            }
+            KeyCode::Char('X') if state.query.is_empty() => {
+                if !self.history.entries.is_empty() {
+                    state.confirm_clear = true;
+                }
+                self.modal = Modal::History(state.clone());
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.query.push(c);
+                state.selected = 0;
+                self.modal = Modal::History(state.clone());
+            }
+            _ => {
+                self.modal = Modal::History(state.clone());
+            }
+        }
+    }
+
+    fn reconnect_history_entry(&mut self, entry_idx: usize, force_sftp: bool) {
+        let Some(entry) = self.history.entries.get(entry_idx).cloned() else {
+            return;
+        };
+        // Spec §7: resolve EXACT alias in current inventory; never fall back to fuzzy match.
+        let Some(mut host) = self.hosts.iter().find(|h| h.alias == entry.alias).cloned() else {
+            self.set_error(format!(
+                "Host '{}' is no longer in your SSH/Tailscale inventory",
+                entry.alias
+            ));
+            return;
+        };
+        if let Some(u) = entry.user {
+            host.session_user = Some(u);
+        }
+        if force_sftp || entry.kind == ConnectionKind::Sftp {
+            self.connect_sftp(&host);
+        } else if entry.kind == ConnectionKind::Tmux {
+            let sess = entry
+                .tmux_session
+                .unwrap_or_else(|| self.settings.default_session.value.clone());
+            self.launch_remote_attach_for_host(&host, sess);
+        } else {
+            self.launch_ssh_for_host(&host);
+        }
     }
 }
 
@@ -4630,6 +7026,7 @@ mod tests {
             proxy_jump: None,
             forwards: Vec::new(),
             tags: Vec::new(),
+            landing_dir: None,
             note: None,
             pinned: false,
             extra_options: Vec::new(),
@@ -4679,5 +7076,131 @@ mod tests {
         let q_no_ts = ParsedHostQuery::parse("ts:no user:git");
         assert!(!q_no_ts.matches_prefixes(&prod));
         assert!(q_no_ts.matches_prefixes(&git));
+    }
+
+    #[test]
+    fn standalone_files_exits_on_esc_instead_of_returning_to_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(&cfg, "").unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.open_local_files(dir.path().to_path_buf(), None);
+        app.standalone_files = true;
+        assert!(!app.should_quit);
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn palette_guardrails_restore_focus_block_drift_and_keep_confirm_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(
+            &cfg,
+            "# tags: prod\nHost api-prod\n    HostName 10.0.0.1\n    User deploy\n\nHost staging\n    HostName 10.0.0.2\n    User dev\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.search_active = true;
+        app.search_query = "api".into();
+
+        // Ctrl+P opens palette even while search is active; Esc restores search focus & query
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Modal::Palette(_)));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.search_active);
+        assert_eq!(app.search_query, "api");
+
+        // Open palette cleanly on `api-prod` and run destructive action `Delete selected SSH host`
+        app.search_active = false;
+        app.search_query.clear();
+        app.host_selected = 0; // api-prod
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        for ch in "delete selected ssh host".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        // Must open Confirm modal (never bypass deletion confirmation)
+        assert!(matches!(app.modal, Modal::Confirm { .. }));
+
+        // While Confirm modal is open, Ctrl+P must NOT override or bypass it
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Modal::Confirm { .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+
+        // Target drift guard: if selected host changes while palette is open, Enter must warn & NOT execute
+        app.host_selected = 0; // api-prod
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        for ch in "delete selected ssh host".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        // Simulate background inventory change moving index 0 to `staging`
+        app.host_selected = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.modal {
+            Modal::Palette(st) => {
+                assert!(
+                    st.warning.as_deref().is_some_and(|w| w.contains("changed")),
+                    "expected drift warning, got: {:?}",
+                    st.warning
+                );
+            }
+            _ => panic!(
+                "Palette must stay open with drift warning instead of executing on wrong host"
+            ),
+        }
+    }
+
+    #[test]
+    fn history_reconnect_rejects_missing_alias_without_fuzzy_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(&cfg, "Host api-prod\n    HostName 10.0.0.1\n").unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.history = HistoryStore::load_from(dir.path().join("history.json"));
+        app.record_history("api-old", Some("deploy"), ConnectionKind::Ssh, None);
+
+        app.reconnect_history_entry(0, false);
+        assert!(app.pending_suspend.is_none());
+        assert_eq!(app.status.level, StatusLevel::Error);
+        assert!(app.status.text.contains("api-old"));
+    }
+
+    #[test]
+    fn interactive_settings_updates_minimal_toml_validates_and_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh_cfg = dir.path().join("ssh_config");
+        std::fs::write(&ssh_cfg, "").unwrap();
+        let toml_path = dir.path().join("config.toml");
+
+        let mut app = App::new(Some(ssh_cfg)).unwrap();
+        app.settings.config_path = toml_path.clone();
+
+        // Press `,` -> opens interactive Settings modal
+        app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::Settings(_)));
+
+        // First option is Color Theme (default catppuccin) -> Right cycles to tokyo-night & writes minimal TOML
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.active_theme(), ThemeName::TokyoNight);
+        let written = std::fs::read_to_string(&toml_path).unwrap();
+        assert!(written.contains("[general]\ntheme = \"tokyo-night\""));
+        // Minimal TOML must NOT dump unused sections
+        assert!(!written.contains("[sftp]"));
+
+        // Reset with Backspace removes the override from config.toml
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        let reset_text = std::fs::read_to_string(&toml_path).unwrap();
+        assert!(!reset_text.contains("theme ="));
+
+        // Press `E` inside Settings opens raw config.toml in MiniEditor
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));
+        assert!(matches!(app.modal, Modal::MiniEditor(_)));
     }
 }

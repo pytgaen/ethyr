@@ -130,6 +130,32 @@ pub fn mkdir(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
     Ok(target)
 }
 
+pub fn create_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        bail!("Invalid file name '{name}'");
+    }
+    let target = dir.join(trimmed);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow::anyhow!("'{trimmed}' already exists — press 'e' to edit it")
+            } else {
+                anyhow::Error::new(err)
+                    .context(format!("Failed to create file {}", target.display()))
+            }
+        })?;
+    Ok(target)
+}
+
 pub fn rename(old_path: &Path, new_name: &str) -> anyhow::Result<PathBuf> {
     let parent = old_path.parent().unwrap_or_else(|| Path::new("."));
     let new_path = parent.join(new_name);
@@ -178,6 +204,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("nested");
         fs::create_dir(&sub).unwrap();
+
+        let created = create_file(dir.path(), "compose.yml").unwrap();
+        assert!(created.is_file());
+        // Must never overwrite an existing file
+        assert!(create_file(dir.path(), "compose.yml").is_err());
+        assert!(create_file(dir.path(), "../escape").is_err());
+        assert!(create_file(dir.path(), "sub/file.txt").is_err());
 
         let resolved = resolve_dir(dir.path(), "nested").unwrap();
         assert_eq!(resolved, fs::canonicalize(&sub).unwrap());

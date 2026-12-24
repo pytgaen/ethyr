@@ -1,8 +1,8 @@
 [package]
 name = "ethyr"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Keyboard-driven SSH manager & dual-pane SFTP TUI built on ~/.ssh/config"
+description = "Keyboard- & mouse-driven SSH, Files/SFTP, mini-editor, tunnels, tmux & snippets TUI/CLI built on ~/.ssh/config & Tailscale"
 license = "Apache-2.0"
 
 [dependencies]
@@ -20,6 +20,7 @@ shlex = "1"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"

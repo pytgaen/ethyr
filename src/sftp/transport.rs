@@ -72,10 +72,19 @@ pub fn spawn_sftp_subsystem(
     config_path: Option<&Path>,
     alias: &str,
     host_key_policy: HostKeyPolicy,
+    control_path: Option<&Path>,
 ) -> anyhow::Result<(SshSftpStream, SshTransportHandle)> {
     let mut cmd = Command::new("ssh");
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
+    }
+    if let Some(cp) = control_path {
+        cmd.args([
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            &format!("ControlPath={}", cp.display()),
+        ]);
     }
     cmd.args([
         "-T",

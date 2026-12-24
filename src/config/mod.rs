@@ -1,4 +1,7 @@
+pub mod bookmarks;
+pub mod history;
 pub mod parser;
+pub mod settings;
 pub mod state;
 pub mod writer;
 
@@ -149,6 +152,7 @@ pub struct SshHost {
     pub proxy_jump: Option<String>,
     pub forwards: Vec<ForwardRule>,
     pub tags: Vec<String>,
+    pub landing_dir: Option<String>,
     pub note: Option<String>,
     pub pinned: bool,
     pub extra_options: Vec<(String, String)>,
@@ -169,6 +173,13 @@ impl SshHost {
     pub fn is_git_host(&self) -> bool {
         self.effective_user()
             .is_some_and(|u| u.eq_ignore_ascii_case("git"))
+    }
+
+    /// True if this host block defines an OpenSSH `RemoteCommand` directive.
+    pub fn has_remote_command(&self) -> bool {
+        self.extra_options
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("remotecommand"))
     }
 
     /// Destination argument passed to `ssh` / `ssh -s sftp` / `ssh-copy-id` / `rsync`.
@@ -278,6 +289,7 @@ impl SshHost {
             identity_file: self.identity_file.clone().unwrap_or_default(),
             proxy_jump: self.proxy_jump.clone().unwrap_or_default(),
             tags: self.tags.join(", "),
+            landing_dir: self.landing_dir.clone().unwrap_or_default(),
         }
     }
 }
@@ -291,9 +303,17 @@ pub struct HostDraft {
     pub identity_file: String,
     pub proxy_jump: String,
     pub tags: String,
+    pub landing_dir: String,
 }
 
 impl HostDraft {
+    pub fn parsed_landing_dir(&self) -> Result<Option<String>, String> {
+        let trimmed = self.landing_dir.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        validate_landing_dir(trimmed).map(|s| Some(s.to_string()))
+    }
     pub fn parsed_tags(&self) -> Vec<String> {
         self.tags
             .split(',')
@@ -328,7 +348,26 @@ impl HostDraft {
             );
         }
         self.parsed_port()?;
+        self.parsed_landing_dir()?;
         Ok(())
+    }
+}
+
+/// Validate a `# dir:` landing directory (absolute path, `~`, or `~/...`).
+pub fn validate_landing_dir(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Landing directory cannot be empty".to_string());
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with('/') {
+        if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('\0') {
+            return Err("Landing directory cannot contain control characters".to_string());
+        }
+        Ok(trimmed)
+    } else {
+        Err(format!(
+            "Invalid landing directory '{trimmed}' (expected absolute path `/...`, `~`, or `~/...`)"
+        ))
     }
 }
 
@@ -403,6 +442,7 @@ mod tests {
             proxy_jump: None,
             forwards: Vec::new(),
             tags: Vec::new(),
+            landing_dir: None,
             note: None,
             pinned: false,
             extra_options: Vec::new(),

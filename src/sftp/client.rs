@@ -128,7 +128,17 @@ impl RemoteSftpClient {
         alias: &str,
         host_key_policy: HostKeyPolicy,
     ) -> anyhow::Result<(Self, String)> {
-        let (stream, handle) = spawn_sftp_subsystem(config_path, alias, host_key_policy)?;
+        Self::connect_with_control_path(config_path, alias, host_key_policy, None).await
+    }
+
+    pub async fn connect_with_control_path(
+        config_path: Option<&Path>,
+        alias: &str,
+        host_key_policy: HostKeyPolicy,
+        control_path: Option<&Path>,
+    ) -> anyhow::Result<(Self, String)> {
+        let (stream, handle) =
+            spawn_sftp_subsystem(config_path, alias, host_key_policy, control_path)?;
 
         let session = match timeout(Duration::from_secs(12), SftpSession::new(stream)).await {
             Ok(Ok(s)) => s,
@@ -167,6 +177,23 @@ impl RemoteSftpClient {
     }
 
     pub async fn resolve_dir(&self, current_dir: &str, input: &str) -> anyhow::Result<String> {
+        let (dir, preselect) = self.resolve_path_or_parent(current_dir, input).await?;
+        if let Some(name) = preselect {
+            let full = join_remote_path(&dir, &name);
+            bail!("'{full}' is not a directory");
+        }
+        Ok(dir)
+    }
+
+    /// Resolve a remote directory OR file path.
+    /// - If `input` is a directory, returns `(canonical_dir, None)`.
+    /// - If `input` is a file, returns `(parent_dir, Some(file_name))` so callers can open
+    ///   the containing folder and pre-select that file (mirroring local `ethyr file open <file>`).
+    pub async fn resolve_path_or_parent(
+        &self,
+        current_dir: &str,
+        input: &str,
+    ) -> anyhow::Result<(String, Option<String>)> {
         let trimmed = input.trim();
         let candidate = if trimmed == "~" || trimmed.is_empty() {
             ".".to_string()
@@ -193,10 +220,17 @@ impl RemoteSftpClient {
             .metadata(&canonical)
             .await
             .with_context(|| format!("Cannot stat remote path '{canonical}'"))?;
-        if !meta.is_dir() {
-            bail!("'{canonical}' is not a directory");
+        if meta.is_dir() {
+            Ok((canonical, None))
+        } else {
+            let parent = parent_remote_path(&canonical);
+            let file_name = canonical
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            Ok((parent, file_name))
         }
-        Ok(canonical)
     }
 
     pub async fn list_dir(
@@ -612,6 +646,17 @@ impl RemoteSftpClient {
         Ok(())
     }
 
+    pub async fn create_empty_file(&self, path: &str) -> anyhow::Result<()> {
+        if self.session.try_exists(path).await.unwrap_or(false) {
+            bail!("Remote path '{path}' already exists — press 'e' to edit it");
+        }
+        self.session
+            .write(path, b"")
+            .await
+            .with_context(|| format!("Failed to create remote file '{path}'"))?;
+        Ok(())
+    }
+
     pub async fn rename(&self, old_path: &str, new_path: &str) -> anyhow::Result<()> {
         self.session
             .rename(old_path, new_path)
@@ -654,6 +699,61 @@ impl RemoteSftpClient {
                 .with_context(|| format!("Failed to remove remote directory '{path}'"))?;
             Ok(())
         })
+    }
+
+    pub async fn resolve_file_path(&self, home_dir: &str, input: &str) -> String {
+        let trimmed = input.trim();
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            join_remote_path(home_dir, rest)
+        } else if trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else {
+            join_remote_path(home_dir, trimmed)
+        }
+    }
+
+    /// Read a remote file for the built-in editor.
+    /// Returns `Ok(Some(bytes))` if the file exists, or `Ok(None)` if it does not exist yet
+    /// (after verifying that its parent directory exists). Rejects directories and files
+    /// larger than `max_bytes`.
+    pub async fn read_for_edit(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        match self.session.metadata(path).await {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    bail!("Remote path '{path}' is a directory");
+                }
+                if meta.len() as usize > max_bytes {
+                    bail!(
+                        "Remote file '{path}' is too large for built-in editor ({} bytes > {} bytes)",
+                        meta.len(),
+                        max_bytes
+                    );
+                }
+                let bytes = self.read_bytes(path).await?;
+                Ok(Some(bytes))
+            }
+            Err(_) => {
+                if !self.session.try_exists(path).await.unwrap_or(false) {
+                    let parent = parent_remote_path(path);
+                    let parent_meta = self.session.metadata(&parent).await.with_context(|| {
+                        format!(
+                            "Remote parent directory '{parent}' does not exist or is inaccessible"
+                        )
+                    })?;
+                    if !parent_meta.is_dir() {
+                        bail!("Remote parent '{parent}' is not a directory");
+                    }
+                    return Ok(None);
+                }
+                // Exists but metadata failed — surface the concrete read error.
+                let bytes = self.read_bytes(path).await?;
+                Ok(Some(bytes))
+            }
+        }
     }
 
     pub async fn read_bytes(&self, path: &str) -> anyhow::Result<Vec<u8>> {

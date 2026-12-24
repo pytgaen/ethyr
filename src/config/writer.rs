@@ -6,7 +6,8 @@ use anyhow::{Context, bail};
 use chrono::Local;
 
 use super::parser::{
-    is_wildcard_or_negation, parse_tags_comment, split_directive, split_inline_comment,
+    is_wildcard_or_negation, parse_dir_comment, parse_tags_comment, split_directive,
+    split_inline_comment,
 };
 use super::{ForwardRule, HostDraft};
 
@@ -170,6 +171,16 @@ pub fn set_identity_file_in_str(
     );
     lines.splice(start..content_end, block);
     Ok(join_lines(&lines))
+}
+
+/// Backup `config_path` and atomically write raw content edited by the user.
+pub fn write_raw_config_with_backup(
+    config_path: &Path,
+    content: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    let backup = backup_config(config_path)?;
+    write_config_atomic(config_path, content)?;
+    Ok(backup)
 }
 
 fn write_config_atomic(config_path: &Path, content: &str) -> anyhow::Result<()> {
@@ -398,21 +409,16 @@ pub fn update_host_in_str(
     }
 
     if let Some(idx) = above_tag_idx {
-        if tags.is_empty() || updated_inline_tags {
-            // Will remove or update below
-            if tags.is_empty() {
-                lines.splice(start..content_end, block);
-                lines.remove(idx);
-                return Ok(join_lines(&lines));
-            } else {
-                lines[idx] = format!("# tags: {}", tags.join(", "));
-                lines.splice(start..content_end, block);
-                return Ok(join_lines(&lines));
-            }
+        if tags.is_empty() {
+            lines.splice(start..content_end, block);
+            lines.remove(idx);
+            let updated_str = join_lines(&lines);
+            return update_landing_dir_in_str(&updated_str, draft.alias.trim(), draft);
         } else {
             lines[idx] = format!("# tags: {}", tags.join(", "));
             lines.splice(start..content_end, block);
-            return Ok(join_lines(&lines));
+            let updated_str = join_lines(&lines);
+            return update_landing_dir_in_str(&updated_str, draft.alias.trim(), draft);
         }
     }
 
@@ -421,6 +427,70 @@ pub fn update_host_in_str(
     }
 
     lines.splice(start..content_end, block);
+    let updated_str = join_lines(&lines);
+    update_landing_dir_in_str(&updated_str, draft.alias.trim(), draft)
+}
+
+fn update_landing_dir_in_str(
+    content: &str,
+    alias: &str,
+    draft: &HostDraft,
+) -> anyhow::Result<String> {
+    let landing_dir = draft.parsed_landing_dir().map_err(|e| anyhow::anyhow!(e))?;
+    let mut lines: Vec<String> = content.lines().map(ToString::to_string).collect();
+    let Some((start, end)) = find_host_block(&lines, alias) else {
+        return Ok(content.to_string());
+    };
+    let indent = detect_indent(&lines[start..end]);
+    let mut content_end = end;
+    while content_end > start + 1 && lines[content_end - 1].trim().is_empty() {
+        content_end -= 1;
+    }
+
+    // Check inline `# dir:` inside block
+    let mut inline_idx = None;
+    for (i, line) in lines.iter().enumerate().take(content_end).skip(start + 1) {
+        if let Some(c) = line.trim().strip_prefix('#')
+            && parse_dir_comment(c.trim()).is_some()
+        {
+            inline_idx = Some(i);
+            break;
+        }
+    }
+
+    // Check leading `# dir:` immediately above block (without crossing a blank line)
+    let mut above_idx = None;
+    let mut scan = start;
+    while scan > 0 {
+        let trimmed = lines[scan - 1].trim();
+        let Some(c) = trimmed.strip_prefix('#') else {
+            break;
+        };
+        if parse_dir_comment(c.trim()).is_some() {
+            above_idx = Some(scan - 1);
+            break;
+        }
+        scan -= 1;
+    }
+
+    match landing_dir {
+        Some(dir) => {
+            if let Some(idx) = inline_idx {
+                lines[idx] = format!("{indent}# dir: {dir}");
+            } else if let Some(idx) = above_idx {
+                lines[idx] = format!("# dir: {dir}");
+            } else {
+                lines.insert(start, format!("# dir: {dir}"));
+            }
+        }
+        None => {
+            if let Some(idx) = inline_idx {
+                lines.remove(idx);
+            } else if let Some(idx) = above_idx {
+                lines.remove(idx);
+            }
+        }
+    }
     Ok(join_lines(&lines))
 }
 
@@ -430,12 +500,15 @@ pub fn delete_host_in_str(content: &str, alias: &str) -> anyhow::Result<String> 
         bail!("Host '{alias}' not found");
     };
 
-    // Also remove an immediately preceding `# tags:` or `# pinned:` comment belonging to this host.
+    // Also remove an immediately preceding `# tags:`, `# dir:`, or `# pinned:` comment belonging to this host.
     while start > 0 {
         let trimmed = lines[start - 1].trim();
         if let Some(c) = trimmed.strip_prefix('#') {
             let c = c.trim();
-            if parse_tags_comment(c).is_some() || c.to_ascii_lowercase().starts_with("pinned:") {
+            if parse_tags_comment(c).is_some()
+                || parse_dir_comment(c).is_some()
+                || c.to_ascii_lowercase().starts_with("pinned:")
+            {
                 start -= 1;
                 continue;
             }
@@ -549,6 +622,9 @@ fn render_new_host_block(draft: &HostDraft) -> Vec<String> {
     if !tags.is_empty() {
         out.push(format!("# tags: {}", tags.join(", ")));
     }
+    if let Ok(Some(dir)) = draft.parsed_landing_dir() {
+        out.push(format!("# dir: {dir}"));
+    }
     out.push(format!("Host {}", draft.alias.trim()));
     if let Some(v) = non_empty(&draft.hostname) {
         out.push(format!("    HostName {v}"));
@@ -615,6 +691,7 @@ Host *
             identity_file: "~/.ssh/prod_key".into(),
             proxy_jump: "bastion".into(),
             tags: "prod, edge".into(),
+            landing_dir: String::new(),
         };
 
         let updated = update_host_in_str(original, "web-1", &draft).unwrap();
@@ -769,5 +846,46 @@ Host api-prod
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn updates_and_preserves_landing_dir_without_clobbering_adjacent_host() {
+        let original = "\
+# tags: dev
+# dir: /srv/dev app
+Host api-dev
+    HostName 10.0.0.1
+    User dev
+
+# tags: prod
+# dir: /srv/prod's app
+Host api-prod
+    HostName 10.0.0.2
+    User deploy
+";
+        let hosts =
+            crate::config::parser::parse_config_str(original, Path::new("/tmp/config"), false).0;
+        let mut draft = hosts[0].to_draft();
+        draft.landing_dir = "~/projects/dev app".into();
+
+        let updated = update_host_in_str(original, "api-dev", &draft).unwrap();
+        let reparsed =
+            crate::config::parser::parse_config_str(&updated, Path::new("/tmp/config"), false).0;
+        assert_eq!(reparsed.len(), 2);
+        assert_eq!(
+            reparsed[0].landing_dir.as_deref(),
+            Some("~/projects/dev app")
+        );
+        assert_eq!(reparsed[1].landing_dir.as_deref(), Some("/srv/prod's app"));
+        assert_eq!(reparsed[1].tags, vec!["prod"]);
+
+        // Deleting api-dev preserves api-prod's `# tags:` and `# dir:`
+        let after_del = delete_host_in_str(&updated, "api-dev").unwrap();
+        let rem =
+            crate::config::parser::parse_config_str(&after_del, Path::new("/tmp/config"), false).0;
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].alias, "api-prod");
+        assert_eq!(rem[0].landing_dir.as_deref(), Some("/srv/prod's app"));
+        assert_eq!(rem[0].tags, vec!["prod"]);
     }
 }
