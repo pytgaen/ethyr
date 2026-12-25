@@ -92,16 +92,28 @@ pub enum ActionId {
     FilesMiniEdit,
     FilesExternalEdit,
     FilesTransfer,
+    FilesTransferOptions,
+    FilesMove,
+    FilesEqualizePanes,
+    FilesSwapPanes,
+    FilesCopyPath,
+    FilesSelectPattern,
+    FilesUnselectPattern,
+    FilesInvertSelection,
     FilesNewFile,
     FilesMkdir,
     FilesRename,
     FilesDelete,
     FilesChmod,
     FilesFilter,
+    FilesFind,
     FilesGotoPath,
     FilesSort,
     FilesToggleHidden,
+    FilesToggleDualPane,
     FilesToggleDiff,
+    FilesContentDiff,
+    FilesDirSize,
     FilesRsyncSync,
     FilesDisconnect,
     FilesSsh,
@@ -173,16 +185,28 @@ impl ActionId {
             Self::FilesMiniEdit => "edit",
             Self::FilesExternalEdit => "external_edit",
             Self::FilesTransfer => "transfer",
+            Self::FilesTransferOptions => "transfer_options",
+            Self::FilesMove => "move",
+            Self::FilesEqualizePanes => "equalize_panes",
+            Self::FilesSwapPanes => "swap_panes",
+            Self::FilesCopyPath => "copy_path",
+            Self::FilesSelectPattern => "select_pattern",
+            Self::FilesUnselectPattern => "unselect_pattern",
+            Self::FilesInvertSelection => "invert_selection",
             Self::FilesNewFile => "new_file",
             Self::FilesMkdir => "mkdir",
             Self::FilesRename => "rename",
             Self::FilesDelete => "delete",
             Self::FilesChmod => "chmod",
             Self::FilesFilter => "filter",
+            Self::FilesFind => "find",
             Self::FilesGotoPath => "goto_path",
             Self::FilesSort => "sort",
             Self::FilesToggleHidden => "dotfiles",
+            Self::FilesToggleDualPane => "dual_pane",
             Self::FilesToggleDiff => "diff",
+            Self::FilesContentDiff => "file_diff",
+            Self::FilesDirSize => "dir_size",
             Self::FilesRsyncSync => "rsync",
             Self::FilesDisconnect => "disconnect",
             Self::FilesSsh => "ssh",
@@ -245,7 +269,7 @@ impl ActionAvailability {
 }
 
 pub fn all_actions() -> &'static [ActionSpec] {
-    &ACTIONS
+    ACTIONS
 }
 
 /// Evaluate whether an action can currently run and produce a contextual label (with target host/file).
@@ -389,18 +413,27 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
 
         // Files / SFTP
         ActionId::OpenBookmarks => {
-            if app.sftp.active_pane == SftpPane::Remote && remote_alias.is_none() {
+            if app.sftp.active_pane == SftpPane::Remote
+                && remote_alias.is_none()
+                && !app.sftp.is_local_dual_pane()
+            {
                 ActionAvailability::unavailable("Connect SFTP to a remote host first")
             } else {
                 ActionAvailability::available()
             }
         }
         ActionId::AddBookmark => {
-            if app.sftp.active_pane == SftpPane::Remote && remote_alias.is_none() {
+            if app.sftp.active_pane == SftpPane::Remote
+                && remote_alias.is_none()
+                && !app.sftp.is_local_dual_pane()
+            {
                 ActionAvailability::unavailable("Connect SFTP to a remote host first")
             } else {
                 let dir = match app.sftp.active_pane {
                     SftpPane::Local => app.sftp.local_dir.display().to_string(),
+                    SftpPane::Remote if app.sftp.is_local_dual_pane() => {
+                        app.sftp.right_local_dir.display().to_string()
+                    }
                     SftpPane::Remote => app.sftp.remote_dir.clone(),
                 };
                 ActionAvailability::available_with(format!("Bookmark current dir ({dir})"))
@@ -424,21 +457,61 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
             }
             _ => ActionAvailability::unavailable("Select a file in Files tab"),
         },
-        ActionId::FilesTransfer => {
-            if remote_alias.is_none() {
-                ActionAvailability::unavailable("Connect SFTP to a remote host first")
+        ActionId::FilesTransfer | ActionId::FilesTransferOptions | ActionId::FilesMove => {
+            if remote_alias.is_none() && !app.sftp.is_local_dual_pane() {
+                ActionAvailability::unavailable("Connect SFTP or open local dual-pane ('p') first")
             } else if active_entry.is_some_and(|e| !e.is_parent) {
-                let dir_label = match app.sftp.active_pane {
-                    SftpPane::Local => "Upload to remote",
-                    SftpPane::Remote => "Download to local",
+                let is_move = spec.id == ActionId::FilesMove;
+                let suffix = if spec.id == ActionId::FilesTransferOptions {
+                    " (options…)"
+                } else {
+                    ""
+                };
+                let dir_label = if app.sftp.is_local_dual_pane() {
+                    let verb = if is_move { "Move" } else { "Copy" };
+                    match app.sftp.active_pane {
+                        SftpPane::Local => format!("{verb} to right local pane{suffix}"),
+                        SftpPane::Remote => format!("{verb} to left local pane{suffix}"),
+                    }
+                } else if is_move {
+                    match app.sftp.active_pane {
+                        SftpPane::Local => "Move to remote (upload + delete local)".to_string(),
+                        SftpPane::Remote => "Move to local (download + delete remote)".to_string(),
+                    }
+                } else {
+                    match app.sftp.active_pane {
+                        SftpPane::Local => format!("Upload to remote{suffix}"),
+                        SftpPane::Remote => format!("Download to local{suffix}"),
+                    }
                 };
                 ActionAvailability::available_with(dir_label)
             } else {
                 ActionAvailability::unavailable("Select a file or directory to transfer")
             }
         }
+        ActionId::FilesEqualizePanes => {
+            if remote_alias.is_some() || app.sftp.is_local_dual_pane() {
+                ActionAvailability::available_with("Open active directory in opposite pane")
+            } else {
+                ActionAvailability::unavailable("Open local dual-pane ('p') or connect SFTP first")
+            }
+        }
+        ActionId::FilesSwapPanes => {
+            if app.sftp.is_local_dual_pane() {
+                ActionAvailability::available_with("Swap left and right local panes")
+            } else {
+                ActionAvailability::unavailable("Available in local dual-pane ('p')")
+            }
+        }
+        ActionId::FilesCopyPath => ActionAvailability::available(),
+        ActionId::FilesSelectPattern
+        | ActionId::FilesUnselectPattern
+        | ActionId::FilesInvertSelection => ActionAvailability::available(),
         ActionId::FilesNewFile | ActionId::FilesMkdir | ActionId::FilesGotoPath => {
-            if app.sftp.active_pane == SftpPane::Remote && remote_alias.is_none() {
+            if app.sftp.active_pane == SftpPane::Remote
+                && remote_alias.is_none()
+                && !app.sftp.is_local_dual_pane()
+            {
                 ActionAvailability::unavailable("Connect SFTP to a remote host first")
             } else {
                 ActionAvailability::available()
@@ -463,6 +536,7 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
             if has_targets {
                 let pane = match app.sftp.active_pane {
                     SftpPane::Local => "local",
+                    SftpPane::Remote if app.sftp.is_local_dual_pane() => "local",
                     SftpPane::Remote => "remote",
                 };
                 ActionAvailability::available_with(format!("Delete selected {pane} item(s)"))
@@ -471,16 +545,30 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
             }
         }
         ActionId::FilesFilter
+        | ActionId::FilesFind
         | ActionId::FilesSort
         | ActionId::FilesToggleHidden
         | ActionId::FilesRefresh => ActionAvailability::available(),
-        ActionId::FilesToggleDiff | ActionId::FilesRsyncSync => {
-            if remote_alias.is_some() {
-                ActionAvailability::available()
+        ActionId::FilesToggleDualPane => {
+            if app.sftp.has_remote() {
+                ActionAvailability::unavailable("Disconnect SFTP first to toggle local dual-pane")
+            } else if app.sftp.local_dual_pane {
+                ActionAvailability::available_with("Close second local pane")
             } else {
-                ActionAvailability::unavailable("Connect SFTP to a remote host first")
+                ActionAvailability::available_with("Open local dual-pane")
             }
         }
+        ActionId::FilesRsyncSync if app.sync.is_some() => {
+            ActionAvailability::available_with("Show the directory sync".to_string())
+        }
+        ActionId::FilesToggleDiff | ActionId::FilesContentDiff | ActionId::FilesRsyncSync => {
+            if remote_alias.is_some() || app.sftp.is_local_dual_pane() {
+                ActionAvailability::available()
+            } else {
+                ActionAvailability::unavailable("Connect SFTP or open local dual-pane ('p') first")
+            }
+        }
+        ActionId::FilesDirSize => ActionAvailability::available(),
         ActionId::FilesDisconnect => match remote_alias {
             Some(a) => ActionAvailability::available_with(format!("Disconnect SFTP ({a})")),
             None => ActionAvailability::unavailable("No active SFTP connection"),
@@ -553,7 +641,7 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
     }
 }
 
-static ACTIONS: [ActionSpec; 70] = [
+static ACTIONS: &[ActionSpec] = &[
     // Global
     ActionSpec {
         id: ActionId::CommandPalette,
@@ -754,7 +842,7 @@ static ACTIONS: [ActionSpec; 70] = [
         keywords: "snippets run execute multi-host",
         category: "Hosts",
         scope: ActionScope::Hosts,
-        default_key: "x",
+        default_key: "",
     },
     ActionSpec {
         id: ActionId::HostPing,
@@ -842,7 +930,7 @@ static ACTIONS: [ActionSpec; 70] = [
         keywords: "host key checking strict known_hosts security",
         category: "Hosts",
         scope: ActionScope::Hosts,
-        default_key: "K",
+        default_key: "",
     },
     ActionSpec {
         id: ActionId::HostTmuxWindow,
@@ -911,11 +999,75 @@ static ACTIONS: [ActionSpec; 70] = [
     },
     ActionSpec {
         id: ActionId::FilesTransfer,
-        label: "Upload / Download selected items",
-        keywords: "transfer upload download copy sftp",
+        label: "Copy / Transfer selected items",
+        keywords: "transfer upload download copy sftp local",
         category: "Files",
         scope: ActionScope::Files,
-        default_key: "u",
+        default_key: "c",
+    },
+    ActionSpec {
+        id: ActionId::FilesTransferOptions,
+        label: "Copy / Transfer with options…",
+        keywords: "transfer upload download copy options preserve permissions chmod timestamps",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "C",
+    },
+    ActionSpec {
+        id: ActionId::FilesMove,
+        label: "Move selected items to opposite pane",
+        keywords: "move mv transfer cut paste sftp local",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "m",
+    },
+    ActionSpec {
+        id: ActionId::FilesEqualizePanes,
+        label: "Equalize panes (open same directory in opposite pane)",
+        keywords: "equalize same dir mirror panel commander",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "=",
+    },
+    ActionSpec {
+        id: ActionId::FilesSwapPanes,
+        label: "Swap left and right local panes",
+        keywords: "swap invert flip panes commander",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "ctrl+u",
+    },
+    ActionSpec {
+        id: ActionId::FilesCopyPath,
+        label: "Copy full path to clipboard",
+        keywords: "copy yank path clipboard osc52",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "Y",
+    },
+    ActionSpec {
+        id: ActionId::FilesSelectPattern,
+        label: "Select files matching glob pattern",
+        keywords: "select mark glob pattern wildcard filter",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "+",
+    },
+    ActionSpec {
+        id: ActionId::FilesUnselectPattern,
+        label: "Unselect files matching glob pattern",
+        keywords: "unselect deselect unmark glob pattern wildcard",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "-",
+    },
+    ActionSpec {
+        id: ActionId::FilesInvertSelection,
+        label: "Invert selection in active pane",
+        keywords: "invert toggle selection mark reverse",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "*",
     },
     ActionSpec {
         id: ActionId::FilesNewFile,
@@ -966,6 +1118,14 @@ static ACTIONS: [ActionSpec; 70] = [
         default_key: "/",
     },
     ActionSpec {
+        id: ActionId::FilesFind,
+        label: "Recursive Find & Panelize",
+        keywords: "find search recursive grep panelize glob files",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "f",
+    },
+    ActionSpec {
         id: ActionId::FilesGotoPath,
         label: "Go to directory (cd)",
         keywords: "cd goto jump path directory",
@@ -990,12 +1150,36 @@ static ACTIONS: [ActionSpec; 70] = [
         default_key: ".",
     },
     ActionSpec {
+        id: ActionId::FilesToggleDualPane,
+        label: "Toggle local dual-pane",
+        keywords: "dual pane split local second panel side by side",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "p",
+    },
+    ActionSpec {
         id: ActionId::FilesToggleDiff,
         label: "Toggle Local vs Remote Diff",
-        keywords: "diff compare local remote sync",
+        keywords: "diff compare local remote sync directory",
         category: "Files",
         scope: ActionScope::Files,
         default_key: "D",
+    },
+    ActionSpec {
+        id: ActionId::FilesContentDiff,
+        label: "Compare file contents between panes (File Diff)",
+        keywords: "diff file content compare lines unified side by side",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "F",
+    },
+    ActionSpec {
+        id: ActionId::FilesDirSize,
+        label: "Calculate directory size (du)",
+        keywords: "size du disk usage directory folder space",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "S",
     },
     ActionSpec {
         id: ActionId::FilesRsyncSync,
@@ -1003,7 +1187,7 @@ static ACTIONS: [ActionSpec; 70] = [
         keywords: "rsync sync mirror push pull",
         category: "Files",
         scope: ActionScope::Files,
-        default_key: "S",
+        default_key: "y",
     },
     ActionSpec {
         id: ActionId::FilesDisconnect,

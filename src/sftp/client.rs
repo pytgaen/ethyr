@@ -1,22 +1,30 @@
+use std::convert::Infallible;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use chrono::DateTime;
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::FileAttributes;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::client::fs::File as RemoteFile;
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
 use tokio::fs;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::time::timeout;
 
+use crate::fsutil;
 use crate::ssh::options::{HostKeyPolicy, enrich_host_key_error};
 
-use super::transport::{SshTransportHandle, spawn_sftp_subsystem};
+use super::transport::{
+    SshMessages, SshTransportHandle, StreamEnd, WatchedStream, spawn_sftp_subsystem,
+};
 use super::{
-    FileEntry, SftpSort, TransferDirection, TransferProgress, format_unix_mode, join_remote_path,
+    FileEntry, FileTotal, FollowDelta, PreserveAttrs, SftpSort, TransferDirection,
+    TransferProgress, TransferSize, format_size, format_unix_mode, join_remote_path,
     parent_remote_path, sort_entries,
 };
 
@@ -27,6 +35,18 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 fn next_temp_suffix() -> String {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{}-{seq}", std::process::id())
+}
+
+/// Removes the local staging file unless it was moved into place, even when the download task
+/// is dropped before it ends.
+struct LocalStaging(Option<PathBuf>);
+
+impl Drop for LocalStaging {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn local_temp_path_for(dest: &Path) -> PathBuf {
@@ -65,8 +85,7 @@ async fn replace_remote_file_atomic(
         return Ok(());
     }
 
-    let exists = session.try_exists(remote_dest).await.unwrap_or(false);
-    if !exists {
+    if remote_lstat(session, remote_dest).await?.is_none() {
         // Retry once to surface the concrete rename error.
         session
             .rename(temp_remote, remote_dest)
@@ -88,36 +107,292 @@ async fn replace_remote_file_atomic(
         }
         Err(err) => {
             // Roll back original file so destination is never lost.
-            let _ = session.rename(&backup_remote, remote_dest).await;
-            let _ = session.remove_file(temp_remote).await;
+            let outcome = match session.rename(&backup_remote, remote_dest).await {
+                Ok(()) => "original restored".to_string(),
+                Err(_) => format!("original kept as '{backup_remote}'"),
+            };
             Err(err).with_context(|| {
-                format!("Failed to replace remote file '{remote_dest}' (original restored)")
+                format!("Failed to replace remote file '{remote_dest}' ({outcome})")
             })
         }
     }
 }
 
-pub struct RemoteSftpClient {
-    pub alias: String,
-    session: Arc<SftpSession>,
-    _transport: Arc<SshTransportHandle>,
-}
-
-impl Clone for RemoteSftpClient {
-    fn clone(&self) -> Self {
-        Self {
-            alias: self.alias.clone(),
-            session: Arc::clone(&self.session),
-            _transport: Arc::clone(&self._transport),
-        }
+/// `lstat` that tells "does not exist" (`None`) apart from a failure to look.
+async fn remote_lstat(session: &SftpSession, path: &str) -> anyhow::Result<Option<FileAttributes>> {
+    match session.symlink_metadata(path).await {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if is_no_such_file(&err) => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("Cannot stat remote path '{path}'")),
     }
 }
 
-pub struct BatchTransferContext<'a> {
-    pub progress_tx: &'a UnboundedSender<TransferProgress>,
-    pub cancel: &'a Arc<AtomicBool>,
-    pub item_index: usize,
-    pub item_count: usize,
+fn is_no_such_file(err: &SftpError) -> bool {
+    matches!(err, SftpError::Status(s) if s.status_code == StatusCode::NoSuchFile)
+}
+
+/// `FileAttributes::is_dir` also answers yes for sockets and block devices.
+fn is_real_dir(meta: &FileAttributes) -> bool {
+    meta.file_type() == FileType::Dir
+}
+
+/// Some servers have no permission bits at all: that is not a reason to refuse a transfer.
+fn ignore_unsupported(res: Result<(), SftpError>) -> Result<(), SftpError> {
+    match res {
+        Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => Ok(()),
+        other => other,
+    }
+}
+
+fn mode_attrs(mode: u32) -> FileAttributes {
+    FileAttributes {
+        permissions: Some(mode & 0o7777),
+        ..FileAttributes::empty()
+    }
+}
+
+fn owner_attrs(uid: u32, gid: u32) -> FileAttributes {
+    FileAttributes {
+        uid: Some(uid),
+        gid: Some(gid),
+        ..FileAttributes::empty()
+    }
+}
+
+/// Dates of a local file, for its remote copy. SFTP counts in whole seconds, from 1970 to 2106.
+fn dates_attrs(source: &std::fs::Metadata) -> Option<FileAttributes> {
+    let seconds = |date: std::io::Result<SystemTime>| {
+        let since_1970 = date.ok()?.duration_since(UNIX_EPOCH).ok()?;
+        u32::try_from(since_1970.as_secs()).ok()
+    };
+    let modified = seconds(source.modified())?;
+    Some(FileAttributes {
+        // The protocol has no way to leave this one alone.
+        atime: seconds(source.accessed()).or(Some(modified)),
+        mtime: Some(modified),
+        ..FileAttributes::empty()
+    })
+}
+
+/// Give a local copy the date of its remote source. Best effort: a copy with the wrong date is
+/// better than no copy.
+fn keep_local_date(copy: &std::fs::File, source: Option<&FileAttributes>) {
+    if let Some(seconds) = source.and_then(|meta| meta.mtime) {
+        let _ = copy.set_modified(UNIX_EPOCH + Duration::from_secs(seconds.into()));
+    }
+}
+
+/// Give the staging `file` the owner, group and mode of the remote file it is about to replace.
+/// Ownership is best effort (only root may give files away); the mode is not.
+async fn copy_remote_owner_and_mode(
+    file: &RemoteFile,
+    from: &FileAttributes,
+) -> Result<(), SftpError> {
+    let Some(mode) = from.permissions else {
+        return Ok(());
+    };
+    let mut mode = mode & 0o7777;
+    if let (Some(uid), Some(gid)) = (from.uid, from.gid)
+        && let Ok(now) = file.metadata().await
+        && (now.uid, now.gid) != (Some(uid), Some(gid))
+        && file.set_metadata(owner_attrs(uid, gid)).await.is_err()
+    {
+        if let Some(own_uid) = now.uid {
+            let _ = file.set_metadata(owner_attrs(own_uid, gid)).await;
+        }
+        // Never carry setuid/setgid over to a different owner.
+        mode &= 0o1777;
+    }
+    ignore_unsupported(file.set_metadata(mode_attrs(mode)).await)
+}
+
+/// Where a write to a remote path really lands, and what is there now.
+struct RemoteDest {
+    path: String,
+    existing: Option<FileAttributes>,
+}
+
+/// Outcome of saving an edited remote file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditSave {
+    Saved,
+    /// Somebody else changed the file meanwhile, nothing was written. Holds the content found
+    /// (`None` when the file is gone).
+    Conflict(Option<Vec<u8>>),
+}
+
+/// A connection to a host. It is closed, and its `ssh` stopped, when the last clone is dropped:
+/// a transfer keeps its own clone and goes on after the user has moved to another host.
+#[derive(Clone)]
+pub struct RemoteSftpClient {
+    pub alias: String,
+    /// Different for every connection, even to the same host.
+    pub id: u64,
+    session: Arc<SftpSession>,
+    link: LinkMonitor,
+    /// Keeps the `ssh` subprocess alive. `None` when a test talks to an in-process server.
+    _transport: Option<Arc<SshTransportHandle>>,
+    /// How to open the same connection again. `None` in tests.
+    origin: Option<Arc<Origin>>,
+}
+
+struct Origin {
+    config_path: Option<PathBuf>,
+    host_key_policy: HostKeyPolicy,
+    control_path: Option<PathBuf>,
+}
+
+/// Tells when a connection is lost, without keeping it open.
+#[derive(Clone)]
+pub struct LinkMonitor {
+    alias: String,
+    end: StreamEnd,
+    messages: SshMessages,
+}
+
+impl LinkMonitor {
+    /// Wait until the connection is lost, and say why.
+    pub async fn lost(&self) -> String {
+        self.end.wait().await;
+        // Both pipes close together: let the last words of `ssh` be read.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let reason = match self.messages.last_line() {
+            Some(line) => format!(" ({line})"),
+            None => String::new(),
+        };
+        format!(
+            "Connection to '{}' lost{reason} — press 'r' in Files to reconnect",
+            self.alias
+        )
+    }
+}
+
+/// Directories entered while copying a tree, to leave out links leading back to one of them.
+#[derive(Default)]
+struct TreeWalk {
+    /// Real paths of the directories being copied, outermost first.
+    entered: Vec<String>,
+    loops: Vec<String>,
+}
+
+impl TreeWalk {
+    /// Whether to go into the directory shown as `path`, which really is `real`. Call
+    /// [`Self::leave`] after it.
+    fn enter(&mut self, path: &str, real: String) -> bool {
+        if self.entered.contains(&real) {
+            self.loops.push(path.to_string());
+            return false;
+        }
+        self.entered.push(real);
+        true
+    }
+
+    fn leave(&mut self) {
+        self.entered.pop();
+    }
+}
+
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
+/// One transfer of files and directories, and how far it has got.
+pub struct TransferBatch {
+    direction: TransferDirection,
+    preserve: PreserveAttrs,
+    cancel: Arc<AtomicBool>,
+    on_progress: Box<dyn Fn(TransferProgress) + Send + Sync>,
+    started: Instant,
+    files_done: AtomicUsize,
+    /// Bytes of the finished files.
+    bytes_done: AtomicU64,
+    size: OnceLock<TransferSize>,
+}
+
+impl TransferBatch {
+    pub fn new(
+        direction: TransferDirection,
+        cancel: Arc<AtomicBool>,
+        on_progress: impl Fn(TransferProgress) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            direction,
+            preserve: PreserveAttrs::default(),
+            cancel,
+            on_progress: Box::new(on_progress),
+            started: Instant::now(),
+            files_done: AtomicUsize::new(0),
+            bytes_done: AtomicU64::new(0),
+            size: OnceLock::new(),
+        }
+    }
+
+    pub fn with_preserve(mut self, preserve: PreserveAttrs) -> Self {
+        self.preserve = preserve;
+        self
+    }
+
+    fn copied(&self) -> FileTotal {
+        FileTotal {
+            files: self.files_done.load(Ordering::Relaxed),
+            bytes: self.bytes_done.load(Ordering::Relaxed),
+        }
+    }
+
+    fn file_progress(&self, file_name: &str, transferred: u64, total: u64) {
+        let mut copied = self.copied();
+        copied.bytes += transferred;
+        let size = match self.size.get() {
+            None => TransferSize::Counting,
+            // Fresher than the listing it was counted from.
+            Some(TransferSize::Known(FileTotal { files: 1, .. })) => {
+                TransferSize::Known(FileTotal {
+                    files: 1,
+                    bytes: total,
+                })
+            }
+            Some(size) => *size,
+        };
+        let all = match size {
+            TransferSize::Known(size) => Some(size.bytes),
+            TransferSize::Counting | TransferSize::Unknown => None,
+        };
+        let (bytes_per_sec, eta_secs) = compute_speed_eta(self.started, copied.bytes, all);
+        (self.on_progress)(TransferProgress {
+            direction: self.direction,
+            file_name: file_name.to_string(),
+            transferred,
+            total,
+            copied,
+            size,
+            bytes_per_sec,
+            eta_secs,
+        });
+    }
+
+    fn file_done(&self, bytes: u64) {
+        self.files_done.fetch_add(1, Ordering::Relaxed);
+        self.bytes_done.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Run `copy` while `count` finds out its size, so that a big tree does not delay the start.
+    async fn run<T>(
+        &self,
+        copy: impl Future<Output = T>,
+        count: impl Future<Output = anyhow::Result<FileTotal>>,
+    ) -> T {
+        let counting = async {
+            let size = count
+                .await
+                .map_or(TransferSize::Unknown, TransferSize::Known);
+            let _ = self.size.set(size);
+            std::future::pending::<Infallible>().await
+        };
+        tokio::select! {
+            // Counting goes first: plain files need no request, their size is known at once.
+            biased;
+            never = counting => match never {},
+            res = copy => res,
+        }
+    }
 }
 
 impl RemoteSftpClient {
@@ -137,14 +412,25 @@ impl RemoteSftpClient {
         host_key_policy: HostKeyPolicy,
         control_path: Option<&Path>,
     ) -> anyhow::Result<(Self, String)> {
-        let (stream, handle) =
+        let (stream, mut handle) =
             spawn_sftp_subsystem(config_path, alias, host_key_policy, control_path)?;
+        let (stream, end) = WatchedStream::new(stream);
 
-        let session = match timeout(Duration::from_secs(12), SftpSession::new(stream)).await {
+        // russh-sftp keeps waiting for a reply after the stream is closed, so watch `ssh` itself:
+        // when it gives up (auth refused, unreachable host) there is nothing left to wait for.
+        let handshake = tokio::select! {
+            res = timeout(Duration::from_secs(12), SftpSession::new(stream)) => {
+                res.map(|r| r.map_err(|e| e.to_string()))
+            }
+            status = handle.child.wait() => Ok(Err(match status {
+                Ok(status) => format!("ssh stopped before SFTP started ({status})"),
+                Err(err) => err.to_string(),
+            })),
+        };
+        let session = match handshake {
             Ok(Ok(s)) => s,
             Ok(Err(err)) => {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                let stderr = handle.last_stderr();
+                let stderr = handle.final_stderr().await;
                 if !stderr.is_empty() {
                     let msg = enrich_host_key_error(&stderr, alias, host_key_policy);
                     bail!("SFTP handshake failed for '{alias}': {msg}");
@@ -170,10 +456,66 @@ impl RemoteSftpClient {
 
         let client = Self {
             alias: alias.to_string(),
+            id: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
             session: Arc::new(session),
-            _transport: Arc::new(handle),
+            link: LinkMonitor {
+                alias: alias.to_string(),
+                end,
+                messages: handle.messages().starting_now(),
+            },
+            _transport: Some(Arc::new(handle)),
+            origin: Some(Arc::new(Origin {
+                config_path: config_path.map(Path::to_path_buf),
+                host_key_policy,
+                control_path: control_path.map(Path::to_path_buf),
+            })),
         };
         Ok((client, home_dir))
+    }
+
+    pub fn is_connected(&self) -> bool {
+        !self.link.end.reached()
+    }
+
+    pub fn link(&self) -> LinkMonitor {
+        self.link.clone()
+    }
+
+    /// Run `op`, but stop as soon as the connection is lost.
+    async fn until_lost<T>(
+        &self,
+        op: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        tokio::select! {
+            biased;
+            result = op => match result {
+                // Whatever failed, this is the reason that helps.
+                Err(_) if !self.is_connected() => bail!(self.link.lost().await),
+                result => result,
+            },
+            reason = self.link.lost() => bail!(reason),
+        }
+    }
+
+    /// Client talking to an SFTP server over `stream`, without any `ssh` subprocess.
+    #[cfg(test)]
+    pub async fn from_stream<S>(alias: &str, stream: S) -> anyhow::Result<Self>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (stream, end) = WatchedStream::new(stream);
+        Ok(Self {
+            alias: alias.to_string(),
+            id: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
+            session: Arc::new(SftpSession::new(stream).await?),
+            link: LinkMonitor {
+                alias: alias.to_string(),
+                end,
+                messages: SshMessages::default(),
+            },
+            _transport: None,
+            origin: None,
+        })
     }
 
     pub async fn resolve_dir(&self, current_dir: &str, input: &str) -> anyhow::Result<String> {
@@ -190,6 +532,15 @@ impl RemoteSftpClient {
     /// - If `input` is a file, returns `(parent_dir, Some(file_name))` so callers can open
     ///   the containing folder and pre-select that file (mirroring local `ethyr file open <file>`).
     pub async fn resolve_path_or_parent(
+        &self,
+        current_dir: &str,
+        input: &str,
+    ) -> anyhow::Result<(String, Option<String>)> {
+        self.until_lost(self.resolve_path_or_parent_inner(current_dir, input))
+            .await
+    }
+
+    async fn resolve_path_or_parent_inner(
         &self,
         current_dir: &str,
         input: &str,
@@ -220,7 +571,7 @@ impl RemoteSftpClient {
             .metadata(&canonical)
             .await
             .with_context(|| format!("Cannot stat remote path '{canonical}'"))?;
-        if meta.is_dir() {
+        if is_real_dir(&meta) {
             Ok((canonical, None))
         } else {
             let parent = parent_remote_path(&canonical);
@@ -234,6 +585,16 @@ impl RemoteSftpClient {
     }
 
     pub async fn list_dir(
+        &self,
+        path: &str,
+        show_hidden: bool,
+        sort: SftpSort,
+    ) -> anyhow::Result<Vec<FileEntry>> {
+        self.until_lost(self.list_dir_inner(path, show_hidden, sort))
+            .await
+    }
+
+    async fn list_dir_inner(
         &self,
         path: &str,
         show_hidden: bool,
@@ -259,10 +620,10 @@ impl RemoteSftpClient {
                 self.session
                     .metadata(&full_path)
                     .await
-                    .map(|m| m.is_dir())
+                    .map(|m| is_real_dir(&m))
                     .unwrap_or(false)
             } else {
-                meta.is_dir()
+                is_real_dir(&meta)
             };
 
             let mode = meta.permissions.unwrap_or(0);
@@ -299,12 +660,32 @@ impl RemoteSftpClient {
         Ok(entries)
     }
 
-    pub async fn upload_path(
+    /// Returns the links left out because they lead back to a directory being copied.
+    pub async fn upload(
+        &self,
+        items: &[FileEntry],
+        remote_dir: &str,
+        ctx: &TransferBatch,
+    ) -> anyhow::Result<Vec<String>> {
+        let copy = async {
+            let mut loops = Vec::new();
+            for item in items {
+                loops.extend(
+                    self.upload_path(Path::new(&item.path), remote_dir, ctx)
+                        .await?,
+                );
+            }
+            Ok(loops)
+        };
+        self.until_lost(ctx.run(copy, count_local(items))).await
+    }
+
+    async fn upload_path(
         &self,
         local_path: &Path,
         remote_dir: &str,
-        ctx: &BatchTransferContext<'_>,
-    ) -> anyhow::Result<String> {
+        ctx: &TransferBatch,
+    ) -> anyhow::Result<Vec<String>> {
         if ctx.cancel.load(Ordering::Relaxed) {
             bail!("Transfer cancelled");
         }
@@ -314,21 +695,118 @@ impl RemoteSftpClient {
             .context("Invalid local filename")?;
         let remote_dest = join_remote_path(remote_dir, name);
 
+        let mut walk = TreeWalk::default();
         if local_path.is_dir() {
-            self.upload_dir_recursive(local_path, &remote_dest, ctx)
+            self.upload_dir_recursive(local_path, &remote_dest, ctx, &mut walk)
                 .await?;
         } else {
             self.upload_file(local_path, &remote_dest, ctx).await?;
         }
 
-        Ok(remote_dest)
+        Ok(walk.loops)
+    }
+
+    /// Resolve symlinks at the destination, so that writing goes to the file behind the link
+    /// instead of replacing the link.
+    async fn resolve_dest(&self, path: &str) -> anyhow::Result<RemoteDest> {
+        let mut dest = RemoteDest {
+            path: path.to_string(),
+            existing: remote_lstat(&self.session, path).await?,
+        };
+        if dest.existing.as_ref().is_some_and(|m| m.is_symlink()) {
+            dest.path = self
+                .session
+                .canonicalize(path)
+                .await
+                .with_context(|| format!("Cannot resolve the remote symbolic link '{path}'"))?;
+            dest.existing = remote_lstat(&self.session, &dest.path).await?;
+        }
+        if dest.existing.as_ref().is_some_and(is_real_dir) {
+            bail!("Remote path '{}' is a directory", dest.path);
+        }
+        Ok(dest)
+    }
+
+    /// Create the staging file for `dest` in the same remote directory. A new file is created with
+    /// `new_mode` (the server applies its umask); one that replaces an existing file stays private
+    /// until [`Self::commit_staging`] copies the original permissions (when `preserve_existing` is true).
+    async fn open_staging(
+        &self,
+        dest: &RemoteDest,
+        kind: &str,
+        new_mode: u32,
+        preserve_existing: bool,
+    ) -> anyhow::Result<(String, RemoteFile)> {
+        let temp = remote_temp_path_for(&dest.path, kind);
+        let mode = if preserve_existing && dest.existing.is_some() {
+            0o600
+        } else {
+            new_mode & 0o777
+        };
+        let file = self
+            .session
+            .open_with_flags_and_attributes(
+                &temp,
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                mode_attrs(mode),
+            )
+            .await
+            .with_context(|| format!("Failed to create remote staging file '{temp}'"))?;
+        Ok((temp, file))
+    }
+
+    /// Give a remote copy the dates of its local source, as far as the server allows it.
+    async fn keep_remote_dates(&self, copy: &str, source: &std::fs::Metadata) {
+        if let Some(dates) = dates_attrs(source) {
+            let _ = self.session.set_metadata(copy, dates).await;
+        }
+    }
+
+    /// Move a staging file into place, or remove it when `written` or any step fails. The
+    /// destination is only touched once the staging file is complete. It gets the dates of the
+    /// file it is a copy of, if any.
+    async fn commit_staging(
+        &self,
+        dest: &RemoteDest,
+        temp: &str,
+        file: RemoteFile,
+        written: anyhow::Result<()>,
+        preserve_existing: bool,
+        copy_of: Option<&std::fs::Metadata>,
+    ) -> anyhow::Result<()> {
+        let res = async {
+            written?;
+            if preserve_existing && let Some(existing) = &dest.existing {
+                copy_remote_owner_and_mode(&file, existing)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Failed to keep the permissions of '{}' (file left unchanged)",
+                            dest.path
+                        )
+                    })?;
+            }
+            // Pending writes are only confirmed here.
+            file.close()
+                .await
+                .with_context(|| format!("Failed to write remote staging file '{temp}'"))?;
+            if let Some(source) = copy_of {
+                self.keep_remote_dates(temp, source).await;
+            }
+            replace_remote_file_atomic(&self.session, temp, &dest.path).await
+        }
+        .await;
+        if res.is_err() {
+            let _ = self.session.remove_file(temp).await;
+        }
+        res
     }
 
     pub async fn upload_file(
         &self,
         local_path: &Path,
         remote_path: &str,
-        ctx: &BatchTransferContext<'_>,
+        ctx: &TransferBatch,
     ) -> anyhow::Result<()> {
         let meta = fs::metadata(local_path)
             .await
@@ -346,26 +824,19 @@ impl RemoteSftpClient {
 
         // Stage upload into a temp file in the same remote directory so an error or
         // cancellation can never truncate or corrupt an existing remote destination.
-        let temp_remote = remote_temp_path_for(remote_path, "ul");
-        let mut remote_file = self
-            .session
-            .create(&temp_remote)
-            .await
-            .with_context(|| format!("Failed to create remote staging file '{temp_remote}'"))?;
+        let dest = self.resolve_dest(remote_path).await?;
+        let new_mode = if ctx.preserve.permissions {
+            local_mode(&meta)
+        } else {
+            0o666
+        };
+        let (temp_remote, mut remote_file) = self
+            .open_staging(&dest, "ul", new_mode, ctx.preserve.permissions)
+            .await?;
 
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut transferred = 0u64;
-        let started = Instant::now();
-        let _ = ctx.progress_tx.send(TransferProgress {
-            direction: TransferDirection::Upload,
-            file_name: file_name.clone(),
-            transferred: 0,
-            total,
-            item_index: ctx.item_index,
-            item_count: ctx.item_count,
-            bytes_per_sec: 0.0,
-            eta_secs: None,
-        });
+        ctx.file_progress(&file_name, 0, total);
 
         let transfer_res: anyhow::Result<()> = async {
             loop {
@@ -378,38 +849,47 @@ impl RemoteSftpClient {
                 }
                 remote_file.write_all(&buf[..n]).await?;
                 transferred += n as u64;
-                let (speed, eta) = compute_speed_eta(started, transferred, total);
-                let _ = ctx.progress_tx.send(TransferProgress {
-                    direction: TransferDirection::Upload,
-                    file_name: file_name.clone(),
-                    transferred,
-                    total,
-                    item_index: ctx.item_index,
-                    item_count: ctx.item_count,
-                    bytes_per_sec: speed,
-                    eta_secs: eta,
-                });
+                ctx.file_progress(&file_name, transferred, total);
             }
             remote_file.flush().await?;
             Ok(())
         }
         .await;
 
-        let close_res = remote_file.close().await;
-        if let Err(err) = transfer_res {
-            let _ = self.session.remove_file(&temp_remote).await;
-            return Err(err);
-        }
-        if let Err(err) = close_res {
-            let _ = self.session.remove_file(&temp_remote).await;
-            return Err(err)
-                .with_context(|| format!("Failed to close remote staging file '{temp_remote}'"));
-        }
+        self.commit_staging(
+            &dest,
+            &temp_remote,
+            remote_file,
+            transfer_res,
+            ctx.preserve.permissions,
+            ctx.preserve.timestamps.then_some(&meta),
+        )
+        .await?;
+        ctx.file_done(transferred);
+        Ok(())
+    }
 
-        if let Err(err) = replace_remote_file_atomic(&self.session, &temp_remote, remote_path).await
+    /// Create `path` with the permissions of the directory it is copied from, minus the server's
+    /// umask (when `source_mode` is `Some`). A directory that is already there keeps its own.
+    async fn ensure_remote_dir(&self, path: &str, source_mode: Option<u32>) -> anyhow::Result<()> {
+        if let Err(err) = self.session.create_dir(path).await {
+            return match self.session.metadata(path).await {
+                Ok(meta) if is_real_dir(&meta) => Ok(()),
+                _ => {
+                    Err(err).with_context(|| format!("Failed to create remote directory '{path}'"))
+                }
+            };
+        }
+        // `mkdir` has just applied the umask to 0777, so the result is the widest mode allowed.
+        if let Some(source_mode) = source_mode
+            && let Ok(meta) = self.session.metadata(path).await
+            && let Some(created) = meta.permissions.map(|p| p & 0o7777)
         {
-            let _ = self.session.remove_file(&temp_remote).await;
-            return Err(err);
+            let wanted = created & (source_mode | 0o7700);
+            if wanted != created {
+                ignore_unsupported(self.session.set_metadata(path, mode_attrs(wanted)).await)
+                    .with_context(|| format!("Failed to set the permissions of '{path}'"))?;
+            }
         }
         Ok(())
     }
@@ -418,13 +898,27 @@ impl RemoteSftpClient {
         &'a self,
         local_dir: &'a Path,
         remote_dir: &'a str,
-        ctx: &'a BatchTransferContext<'a>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        ctx: &'a TransferBatch,
+        walk: &'a mut TreeWalk,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             if ctx.cancel.load(Ordering::Relaxed) {
                 bail!("Transfer cancelled");
             }
-            let _ = self.session.create_dir(remote_dir).await;
+            let real = fs::canonicalize(local_dir).await?;
+            if !walk.enter(&local_dir.to_string_lossy(), real.display().to_string()) {
+                return Ok(());
+            }
+            let source = if ctx.preserve.permissions || ctx.preserve.timestamps {
+                Some(fs::metadata(local_dir).await?)
+            } else {
+                None
+            };
+            let source_mode = source
+                .as_ref()
+                .filter(|_| ctx.preserve.permissions)
+                .map(local_mode);
+            self.ensure_remote_dir(remote_dir, source_mode).await?;
             let mut entries = fs::read_dir(local_dir).await?;
             while let Some(entry) = entries.next_entry().await? {
                 if ctx.cancel.load(Ordering::Relaxed) {
@@ -435,47 +929,135 @@ impl RemoteSftpClient {
                 let name_str = name.to_string_lossy();
                 let target = join_remote_path(remote_dir, &name_str);
                 if path.is_dir() {
-                    self.upload_dir_recursive(&path, &target, ctx).await?;
+                    self.upload_dir_recursive(&path, &target, ctx, walk).await?;
                 } else {
                     self.upload_file(&path, &target, ctx).await?;
                 }
             }
+            // Last: every file added to a directory changes its date.
+            if ctx.preserve.timestamps
+                && let Some(source) = source.as_ref()
+            {
+                self.keep_remote_dates(remote_dir, source).await;
+            }
+            walk.leave();
             Ok(())
         })
     }
 
-    pub async fn download_path(
+    /// Returns the links left out because they lead back to a directory being copied.
+    pub async fn download(
+        &self,
+        items: &[FileEntry],
+        local_dir: &Path,
+        ctx: &TransferBatch,
+    ) -> anyhow::Result<Vec<String>> {
+        let copy = async {
+            let mut loops = Vec::new();
+            for item in items {
+                loops.extend(self.download_path(item, local_dir, ctx).await?);
+            }
+            Ok(loops)
+        };
+        self.until_lost(ctx.run(copy, self.count_remote(items)))
+            .await
+    }
+
+    /// Size of `items`, following links the way [`Self::download`] does.
+    async fn count_remote(&self, items: &[FileEntry]) -> anyhow::Result<FileTotal> {
+        let mut total = FileTotal::default();
+        for item in items {
+            if item.is_dir {
+                let real = self.real_dir_path(item, None).await?;
+                self.count_remote_dir(item, real, &mut TreeWalk::default(), &mut total)
+                    .await?;
+            } else {
+                total.add(self.remote_file_size(item).await?);
+            }
+        }
+        Ok(total)
+    }
+
+    fn count_remote_dir<'a>(
+        &'a self,
+        dir: &'a FileEntry,
+        real: String,
+        walk: &'a mut TreeWalk,
+        total: &'a mut FileTotal,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if !walk.enter(&dir.path, real.clone()) {
+                return Ok(());
+            }
+            let entries = self.list_dir_inner(&dir.path, true, SftpSort::Name).await?;
+            for entry in entries.iter().filter(|e| !e.is_parent) {
+                if entry.is_dir {
+                    let real = self.real_dir_path(entry, Some(&real)).await?;
+                    self.count_remote_dir(entry, real, walk, total).await?;
+                } else {
+                    total.add(self.remote_file_size(entry).await?);
+                }
+            }
+            walk.leave();
+            Ok(())
+        })
+    }
+
+    /// The entry of a symlink carries the size of the link, not of the file behind it.
+    async fn remote_file_size(&self, entry: &FileEntry) -> anyhow::Result<u64> {
+        if !entry.is_symlink {
+            return Ok(entry.size);
+        }
+        Ok(self.session.metadata(&entry.path).await?.len())
+    }
+
+    async fn download_path(
         &self,
         remote_entry: &FileEntry,
         local_dir: &Path,
-        ctx: &BatchTransferContext<'_>,
-    ) -> anyhow::Result<std::path::PathBuf> {
+        ctx: &TransferBatch,
+    ) -> anyhow::Result<Vec<String>> {
         if ctx.cancel.load(Ordering::Relaxed) {
             bail!("Transfer cancelled");
         }
         let local_dest = local_dir.join(&remote_entry.name);
+        let mut walk = TreeWalk::default();
         if remote_entry.is_dir {
-            self.download_dir_recursive(&remote_entry.path, &local_dest, ctx)
+            let real = self.real_dir_path(remote_entry, None).await?;
+            self.download_dir_recursive(remote_entry, real, &local_dest, ctx, &mut walk)
                 .await?;
         } else {
             self.download_file(&remote_entry.path, &local_dest, ctx)
                 .await?;
         }
-        Ok(local_dest)
+        Ok(walk.loops)
+    }
+
+    /// Path of a directory once every link is resolved. `real_parent` spares the round trip for a
+    /// plain directory inside a directory already resolved.
+    async fn real_dir_path(
+        &self,
+        entry: &FileEntry,
+        real_parent: Option<&str>,
+    ) -> anyhow::Result<String> {
+        match real_parent {
+            Some(parent) if !entry.is_symlink => Ok(join_remote_path(parent, &entry.name)),
+            _ => self
+                .session
+                .canonicalize(&entry.path)
+                .await
+                .with_context(|| format!("Cannot resolve '{}'", entry.path)),
+        }
     }
 
     pub async fn download_file(
         &self,
         remote_path: &str,
         local_path: &Path,
-        ctx: &BatchTransferContext<'_>,
+        ctx: &TransferBatch,
     ) -> anyhow::Result<()> {
-        let total = self
-            .session
-            .metadata(remote_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let meta = self.session.metadata(remote_path).await.ok();
+        let total = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let file_name = Path::new(remote_path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -490,27 +1072,35 @@ impl RemoteSftpClient {
 
         // Stream into a temp file in the same directory so a mid-transfer error or
         // cancellation leaves any existing local destination completely intact.
-        let temp_local = local_temp_path_for(local_path);
-        let mut local_file = fs::File::create(&temp_local).await.with_context(|| {
+        let dest = fsutil::resolve_write_target(local_path)
+            .with_context(|| format!("Failed to resolve {}", local_path.display()))?;
+        let existing = fs::metadata(&dest).await.ok();
+        if existing.as_ref().is_some_and(|m| m.is_dir()) {
+            bail!("{} is a directory", dest.display());
+        }
+        let temp_local = local_temp_path_for(&dest);
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        open.mode(if !ctx.preserve.permissions {
+            0o666
+        } else {
+            match &existing {
+                Some(_) => 0o600,
+                None => meta.as_ref().and_then(|m| m.permissions).unwrap_or(0o666) & 0o777,
+            }
+        });
+        let mut local_file = open.open(&temp_local).await.with_context(|| {
             format!(
                 "Failed to create local staging file {}",
                 temp_local.display()
             )
         })?;
+        let mut staging = LocalStaging(Some(temp_local.clone()));
 
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut transferred = 0u64;
-        let started = Instant::now();
-        let _ = ctx.progress_tx.send(TransferProgress {
-            direction: TransferDirection::Download,
-            file_name: file_name.clone(),
-            transferred: 0,
-            total,
-            item_index: ctx.item_index,
-            item_count: ctx.item_count,
-            bytes_per_sec: 0.0,
-            eta_secs: None,
-        });
+        ctx.file_progress(&file_name, 0, total);
 
         let transfer_res: anyhow::Result<()> = async {
             loop {
@@ -523,17 +1113,7 @@ impl RemoteSftpClient {
                 }
                 local_file.write_all(&buf[..n]).await?;
                 transferred += n as u64;
-                let (speed, eta) = compute_speed_eta(started, transferred, total);
-                let _ = ctx.progress_tx.send(TransferProgress {
-                    direction: TransferDirection::Download,
-                    file_name: file_name.clone(),
-                    transferred,
-                    total,
-                    item_index: ctx.item_index,
-                    item_count: ctx.item_count,
-                    bytes_per_sec: speed,
-                    eta_secs: eta,
-                });
+                ctx.file_progress(&file_name, transferred, total);
             }
             local_file.flush().await?;
             local_file.sync_all().await?;
@@ -541,38 +1121,67 @@ impl RemoteSftpClient {
         }
         .await;
 
+        let local_file = local_file.into_std().await;
+        let transfer_res = transfer_res.and_then(|()| {
+            if ctx.preserve.permissions
+                && let Some(meta) = &existing
+            {
+                fsutil::copy_owner_and_mode(&local_file, meta).with_context(|| {
+                    format!("Failed to keep the permissions of {}", dest.display())
+                })
+            } else {
+                Ok(())
+            }
+        });
+        if ctx.preserve.timestamps {
+            keep_local_date(&local_file, meta.as_ref());
+        }
         drop(local_file);
         let _ = remote_file.close().await;
 
-        if let Err(err) = transfer_res {
-            let _ = fs::remove_file(&temp_local).await;
-            return Err(err);
-        }
-
-        if let Err(err) = fs::rename(&temp_local, local_path).await {
-            let _ = fs::remove_file(&temp_local).await;
-            return Err(err).with_context(|| {
-                format!(
-                    "Failed to finalize downloaded file {}",
-                    local_path.display()
-                )
-            });
-        }
+        transfer_res?;
+        fs::rename(&temp_local, &dest)
+            .await
+            .with_context(|| format!("Failed to finalize downloaded file {}", dest.display()))?;
+        staging.0 = None;
+        ctx.file_done(transferred);
         Ok(())
     }
 
     fn download_dir_recursive<'a>(
         &'a self,
-        remote_dir: &'a str,
+        remote_dir: &'a FileEntry,
+        real: String,
         local_dir: &'a Path,
-        ctx: &'a BatchTransferContext<'a>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        ctx: &'a TransferBatch,
+        walk: &'a mut TreeWalk,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             if ctx.cancel.load(Ordering::Relaxed) {
                 bail!("Transfer cancelled");
             }
-            fs::create_dir_all(local_dir).await?;
-            let entries = self.list_dir(remote_dir, true, SftpSort::Name).await?;
+            if !walk.enter(&remote_dir.path, real.clone()) {
+                return Ok(());
+            }
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            // The entry of a symlink carries the mode of the link, not of the directory behind it.
+            #[cfg(unix)]
+            if ctx.preserve.permissions && !remote_dir.is_symlink && remote_dir.mode & 0o777 != 0 {
+                builder.mode(remote_dir.mode & 0o777 | 0o700);
+            }
+            builder
+                .create(local_dir)
+                .await
+                .with_context(|| format!("Failed to create directory {}", local_dir.display()))?;
+            let source = if ctx.preserve.timestamps {
+                self.session.metadata(&remote_dir.path).await.ok()
+            } else {
+                None
+            };
+            let entries = self
+                .list_dir_inner(&remote_dir.path, true, SftpSort::Name)
+                .await?;
             for entry in entries {
                 if entry.is_parent {
                     continue;
@@ -582,18 +1191,35 @@ impl RemoteSftpClient {
                 }
                 let local_child = local_dir.join(&entry.name);
                 if entry.is_dir {
-                    self.download_dir_recursive(&entry.path, &local_child, ctx)
+                    let real = self.real_dir_path(&entry, Some(&real)).await?;
+                    self.download_dir_recursive(&entry, real, &local_child, ctx, walk)
                         .await?;
                 } else {
                     self.download_file(&entry.path, &local_child, ctx).await?;
                 }
             }
+            // Last: every file added to a directory changes its date.
+            if ctx.preserve.timestamps
+                && let Ok(copy) = std::fs::File::open(local_dir)
+            {
+                keep_local_date(&copy, source.as_ref());
+            }
+            walk.leave();
             Ok(())
         })
     }
 
     /// Read at most `max_bytes` from a remote file for instant preview (never downloads huge files).
     pub async fn read_preview(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<(Vec<u8>, bool)> {
+        self.until_lost(self.read_preview_inner(path, max_bytes))
+            .await
+    }
+
+    async fn read_preview_inner(
         &self,
         path: &str,
         max_bytes: usize,
@@ -628,17 +1254,167 @@ impl RemoteSftpClient {
         Ok((out, truncated))
     }
 
+    /// Read up to the last `max_bytes` of a remote file for Follow (`tail -f`) mode.
+    /// Returns `(bytes, current_offset, from_tail)`.
+    pub async fn read_tail_preview(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<(Vec<u8>, u64, bool)> {
+        self.until_lost(self.read_tail_preview_inner(path, max_bytes))
+            .await
+    }
+
+    async fn read_tail_preview_inner(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<(Vec<u8>, u64, bool)> {
+        let meta = self
+            .session
+            .metadata(path)
+            .await
+            .with_context(|| format!("Failed to stat remote file '{path}'"))?;
+        let len = meta.size.unwrap_or(0);
+        let max_u64 = max_bytes as u64;
+        let (start, from_tail) = if len > max_u64 {
+            (len - max_u64, true)
+        } else {
+            (0, false)
+        };
+        let mut file = self
+            .session
+            .open(path)
+            .await
+            .with_context(|| format!("Failed to open remote file '{path}'"))?;
+        if start > 0 {
+            file.seek(SeekFrom::Start(start)).await?;
+        }
+        let mut out = Vec::with_capacity((len - start).min(max_u64) as usize);
+        let mut buf = [0u8; 8192];
+        while out.len() < max_bytes {
+            let want = (max_bytes - out.len()).min(buf.len());
+            let n = file.read(&mut buf[..want]).await?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        let _ = file.close().await;
+        let new_offset = start + out.len() as u64;
+        if from_tail && let Some(nl) = out.iter().position(|&b| b == b'\n') {
+            out.drain(..=nl);
+        }
+        Ok((out, new_offset, from_tail))
+    }
+
+    /// Poll a remote file for appended bytes or truncation since `offset`.
+    pub async fn read_follow_delta(
+        &self,
+        path: &str,
+        offset: u64,
+        max_bytes: usize,
+    ) -> anyhow::Result<FollowDelta> {
+        self.until_lost(self.read_follow_delta_inner(path, offset, max_bytes))
+            .await
+    }
+
+    async fn read_follow_delta_inner(
+        &self,
+        path: &str,
+        offset: u64,
+        max_bytes: usize,
+    ) -> anyhow::Result<FollowDelta> {
+        let meta = self
+            .session
+            .metadata(path)
+            .await
+            .with_context(|| format!("Failed to stat remote file '{path}'"))?;
+        let len = meta.size.unwrap_or(0);
+        if len == offset {
+            return Ok(FollowDelta::Unchanged);
+        }
+        if len < offset {
+            let (bytes, new_offset, _) = self.read_tail_preview_inner(path, max_bytes).await?;
+            return Ok(FollowDelta::Truncated { bytes, new_offset });
+        }
+        let mut file = self
+            .session
+            .open(path)
+            .await
+            .with_context(|| format!("Failed to open remote file '{path}'"))?;
+        file.seek(SeekFrom::Start(offset)).await?;
+        let to_read = (len - offset).min(max_bytes as u64) as usize;
+        let mut out = Vec::with_capacity(to_read);
+        let mut buf = [0u8; 8192];
+        while out.len() < to_read {
+            let want = (to_read - out.len()).min(buf.len());
+            let n = file.read(&mut buf[..want]).await?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        let _ = file.close().await;
+        let new_offset = offset + out.len() as u64;
+        Ok(FollowDelta::Appended {
+            bytes: out,
+            new_offset,
+        })
+    }
+
+    /// Read a remote file up to `max_bytes`, failing cleanly if it exceeds the limit.
+    pub async fn read_file_limited(&self, path: &str, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+        self.until_lost(self.read_file_limited_inner(path, max_bytes))
+            .await
+    }
+
+    async fn read_file_limited_inner(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        let meta = self
+            .session
+            .metadata(path)
+            .await
+            .with_context(|| format!("Failed to stat remote file '{path}'"))?;
+        if let Some(sz) = meta.size
+            && sz > max_bytes as u64
+        {
+            bail!(
+                "'{path}' is too large ({} > {} limit)",
+                format_size(sz),
+                format_size(max_bytes as u64)
+            );
+        }
+        let (bytes, truncated) = self.read_preview_inner(path, max_bytes).await?;
+        if truncated {
+            bail!(
+                "'{path}' exceeds {} diff limit",
+                format_size(max_bytes as u64)
+            );
+        }
+        Ok(bytes)
+    }
+
     pub async fn chmod(&self, path: &str, mode: u32) -> anyhow::Result<()> {
-        let mut attrs = FileAttributes::empty();
-        attrs.permissions = Some(mode & 0o7777);
+        self.until_lost(self.chmod_inner(path, mode)).await
+    }
+
+    async fn chmod_inner(&self, path: &str, mode: u32) -> anyhow::Result<()> {
         self.session
-            .set_metadata(path, attrs)
+            .set_metadata(path, mode_attrs(mode))
             .await
             .with_context(|| format!("Failed to chmod '{path}' to {:04o}", mode & 0o7777))?;
         Ok(())
     }
 
     pub async fn mkdir(&self, path: &str) -> anyhow::Result<()> {
+        self.until_lost(self.mkdir_inner(path)).await
+    }
+
+    async fn mkdir_inner(&self, path: &str) -> anyhow::Result<()> {
         self.session
             .create_dir(path)
             .await
@@ -647,17 +1423,31 @@ impl RemoteSftpClient {
     }
 
     pub async fn create_empty_file(&self, path: &str) -> anyhow::Result<()> {
-        if self.session.try_exists(path).await.unwrap_or(false) {
+        self.until_lost(self.create_empty_file_inner(path)).await
+    }
+
+    async fn create_empty_file_inner(&self, path: &str) -> anyhow::Result<()> {
+        if remote_lstat(&self.session, path).await?.is_some() {
             bail!("Remote path '{path}' already exists — press 'e' to edit it");
         }
-        self.session
-            .write(path, b"")
+        let file = self
+            .session
+            .open_with_flags(
+                path,
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            )
             .await
             .with_context(|| format!("Failed to create remote file '{path}'"))?;
-        Ok(())
+        file.close()
+            .await
+            .with_context(|| format!("Failed to create remote file '{path}'"))
     }
 
     pub async fn rename(&self, old_path: &str, new_path: &str) -> anyhow::Result<()> {
+        self.until_lost(self.rename_inner(old_path, new_path)).await
+    }
+
+    async fn rename_inner(&self, old_path: &str, new_path: &str) -> anyhow::Result<()> {
         self.session
             .rename(old_path, new_path)
             .await
@@ -665,8 +1455,19 @@ impl RemoteSftpClient {
         Ok(())
     }
 
-    pub async fn remove(&self, path: &str, is_dir: bool) -> anyhow::Result<()> {
-        if is_dir {
+    /// Remove a file, a symbolic link (never what it points to) or a whole directory.
+    ///
+    /// The type is read here rather than taken from the caller: a listing reports a link to a
+    /// directory as a directory, and recursing into it would empty the target.
+    pub async fn remove(&self, path: &str) -> anyhow::Result<()> {
+        self.until_lost(self.remove_inner(path)).await
+    }
+
+    async fn remove_inner(&self, path: &str) -> anyhow::Result<()> {
+        let meta = remote_lstat(&self.session, path)
+            .await?
+            .with_context(|| format!("Remote path '{path}' no longer exists"))?;
+        if is_real_dir(&meta) {
             self.remove_dir_recursive(path).await
         } else {
             self.session
@@ -680,9 +1481,9 @@ impl RemoteSftpClient {
     fn remove_dir_recursive<'a>(
         &'a self,
         path: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let entries = self.list_dir(path, true, SftpSort::Name).await?;
+            let entries = self.list_dir_inner(path, true, SftpSort::Name).await?;
             for entry in entries {
                 if entry.is_parent {
                     continue;
@@ -690,7 +1491,12 @@ impl RemoteSftpClient {
                 if entry.is_dir && !entry.is_symlink {
                     self.remove_dir_recursive(&entry.path).await?;
                 } else {
-                    self.session.remove_file(&entry.path).await?;
+                    self.session
+                        .remove_file(&entry.path)
+                        .await
+                        .with_context(|| {
+                            format!("Failed to remove remote file '{}'", entry.path)
+                        })?;
                 }
             }
             self.session
@@ -721,42 +1527,50 @@ impl RemoteSftpClient {
         path: &str,
         max_bytes: usize,
     ) -> anyhow::Result<Option<Vec<u8>>> {
+        self.until_lost(self.read_for_edit_inner(path, max_bytes))
+            .await
+    }
+
+    async fn read_for_edit_inner(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
         match self.session.metadata(path).await {
             Ok(meta) => {
-                if meta.is_dir() {
+                if is_real_dir(&meta) {
                     bail!("Remote path '{path}' is a directory");
                 }
-                if meta.len() as usize > max_bytes {
+                if meta.len() > max_bytes as u64 {
                     bail!(
                         "Remote file '{path}' is too large for built-in editor ({} bytes > {} bytes)",
                         meta.len(),
                         max_bytes
                     );
                 }
-                let bytes = self.read_bytes(path).await?;
+                let bytes = self.read_bytes_inner(path).await?;
                 Ok(Some(bytes))
             }
-            Err(_) => {
-                if !self.session.try_exists(path).await.unwrap_or(false) {
-                    let parent = parent_remote_path(path);
-                    let parent_meta = self.session.metadata(&parent).await.with_context(|| {
-                        format!(
-                            "Remote parent directory '{parent}' does not exist or is inaccessible"
-                        )
-                    })?;
-                    if !parent_meta.is_dir() {
-                        bail!("Remote parent '{parent}' is not a directory");
-                    }
-                    return Ok(None);
+            Err(err) if is_no_such_file(&err) => {
+                let parent = parent_remote_path(path);
+                let parent_meta = self.session.metadata(&parent).await.with_context(|| {
+                    format!("Remote parent directory '{parent}' does not exist or is inaccessible")
+                })?;
+                if !is_real_dir(&parent_meta) {
+                    bail!("Remote parent '{parent}' is not a directory");
                 }
-                // Exists but metadata failed — surface the concrete read error.
-                let bytes = self.read_bytes(path).await?;
-                Ok(Some(bytes))
+                Ok(None)
             }
+            // Not the same as "missing": treating it as a new file would overwrite it later.
+            Err(err) => Err(err).with_context(|| format!("Cannot stat remote path '{path}'")),
         }
     }
 
     pub async fn read_bytes(&self, path: &str) -> anyhow::Result<Vec<u8>> {
+        self.until_lost(self.read_bytes_inner(path)).await
+    }
+
+    async fn read_bytes_inner(&self, path: &str) -> anyhow::Result<Vec<u8>> {
         self.session
             .read(path)
             .await
@@ -764,126 +1578,205 @@ impl RemoteSftpClient {
     }
 
     pub async fn write_bytes(&self, path: &str, data: &[u8]) -> anyhow::Result<()> {
-        let temp_remote = remote_temp_path_for(path, "ed");
-        if let Err(err) = self.session.write(&temp_remote, data).await {
-            let _ = self.session.remove_file(&temp_remote).await;
-            return Err(err)
-                .with_context(|| format!("Failed to stage remote file '{temp_remote}'"));
-        }
-        if let Err(err) = replace_remote_file_atomic(&self.session, &temp_remote, path).await {
-            let _ = self.session.remove_file(&temp_remote).await;
-            return Err(err);
-        }
-        Ok(())
+        let dest = self.resolve_dest(path).await?;
+        let (temp_remote, mut file) = self.open_staging(&dest, "ed", 0o666, true).await?;
+        let written = file.write_all(data).await.map_err(anyhow::Error::from);
+        self.commit_staging(&dest, &temp_remote, file, written, true, None)
+            .await
     }
 
-    pub async fn close(&self) {
-        let _ = self.session.close().await;
+    /// Save an edited file, unless it no longer holds `baseline` (what the editor had loaded,
+    /// `None` for a file that did not exist).
+    ///
+    /// Editing takes long enough for a laptop to sleep or change networks, and the text only
+    /// exists here: when the connection is lost, a new one is opened for the save.
+    pub async fn save_edit(
+        &self,
+        path: &str,
+        data: &[u8],
+        baseline: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> anyhow::Result<EditSave> {
+        let reopened;
+        let client = match &self.origin {
+            Some(origin) if !self.is_connected() => {
+                (reopened, _) = Self::connect_with_control_path(
+                    origin.config_path.as_deref(),
+                    &self.alias,
+                    origin.host_key_policy,
+                    origin.control_path.as_deref(),
+                )
+                .await?;
+                &reopened
+            }
+            _ => self,
+        };
+        client
+            .until_lost(client.save_edit_inner(path, data, baseline, max_bytes))
+            .await
+    }
+
+    async fn save_edit_inner(
+        &self,
+        path: &str,
+        data: &[u8],
+        baseline: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> anyhow::Result<EditSave> {
+        let current = self.read_for_edit_inner(path, max_bytes).await?;
+        if current.as_deref() == Some(data) {
+            return Ok(EditSave::Saved);
+        }
+        if current.as_deref() != baseline {
+            return Ok(EditSave::Conflict(current));
+        }
+        self.write_bytes(path, data).await?;
+        Ok(EditSave::Saved)
     }
 }
 
-fn compute_speed_eta(started: Instant, transferred: u64, total: u64) -> (f64, Option<u64>) {
+/// Permission bits of a local file (typical defaults where the platform has none).
+fn local_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    if meta.is_dir() { 0o755 } else { 0o644 }
+}
+
+/// Size of `items`, following links the way [`RemoteSftpClient::upload`] does.
+async fn count_local(items: &[FileEntry]) -> anyhow::Result<FileTotal> {
+    let mut total = FileTotal::default();
+    for item in items {
+        if item.is_dir {
+            count_local_dir(Path::new(&item.path), &mut TreeWalk::default(), &mut total).await?;
+        } else {
+            total.add(item.size);
+        }
+    }
+    Ok(total)
+}
+
+fn count_local_dir<'a>(
+    dir: &'a Path,
+    walk: &'a mut TreeWalk,
+    total: &'a mut FileTotal,
+) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        let real = fs::canonicalize(dir).await?;
+        if !walk.enter(&dir.to_string_lossy(), real.display().to_string()) {
+            return Ok(());
+        }
+        let mut entries = fs::read_dir(dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            let meta = fs::metadata(&path).await?;
+            if meta.is_dir() {
+                count_local_dir(&path, walk, total).await?;
+            } else {
+                total.add(meta.len());
+            }
+        }
+        walk.leave();
+        Ok(())
+    })
+}
+
+/// Average speed since `started`, and the time left when the `total` is known.
+pub(super) fn compute_speed_eta(
+    started: Instant,
+    transferred: u64,
+    total: Option<u64>,
+) -> (f64, Option<u64>) {
     let elapsed = started.elapsed().as_secs_f64();
     if elapsed < 0.05 || transferred == 0 {
         return (0.0, None);
     }
     let speed = transferred as f64 / elapsed;
-    let remaining = total.saturating_sub(transferred);
-    let eta = if speed > 1.0 {
-        Some((remaining as f64 / speed).ceil() as u64)
-    } else {
-        None
-    };
+    let eta = total
+        .filter(|_| speed > 1.0)
+        .map(|total| (total.saturating_sub(transferred) as f64 / speed).ceil() as u64);
     (speed, eta)
 }
 
-/// Write a stream into a staging file beside `dest` and atomically rename on success.
-/// If reading or writing fails, removes the staging file and leaves `dest` untouched.
-#[cfg(test)]
-async fn atomic_stream_to_local<R: tokio::io::AsyncRead + Unpin>(
-    mut reader: R,
-    dest: &Path,
-) -> anyhow::Result<()> {
-    let temp = local_temp_path_for(dest);
-    let mut file = fs::File::create(&temp).await?;
-    let mut buf = vec![0u8; 4096];
-    let res: anyhow::Result<()> = async {
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n]).await?;
-        }
-        file.flush().await?;
-        file.sync_all().await?;
-        Ok(())
+/// Compute remote directory sizes via a single lightweight SSH `du` call (`du -sb` with `-sk` fallback).
+pub async fn remote_dir_sizes(
+    config_path: Option<&Path>,
+    ssh_target: &str,
+    host_key_policy: HostKeyPolicy,
+    control_path: Option<&Path>,
+    paths: &[String],
+) -> Result<Vec<(String, u64)>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
     }
-    .await;
-    drop(file);
-    if let Err(err) = res {
-        let _ = fs::remove_file(&temp).await;
-        return Err(err);
+    let quoted: Vec<String> = paths
+        .iter()
+        .map(|p| format!("'{}'", p.replace('\'', "'\\''")))
+        .collect();
+    let args_str = quoted.join(" ");
+    let script = format!(
+        "if du -sb -- {args_str} 2>/dev/null; then :; else echo '__ETHYR_KB__'; du -sk -- {args_str} 2>/dev/null; fi"
+    );
+
+    let mut cmd = tokio::process::Command::new("ssh");
+    if let Some(cfg) = config_path {
+        cmd.arg("-F").arg(cfg);
     }
-    fs::rename(&temp, dest).await?;
-    Ok(())
+    cmd.args(crate::ssh::options::NO_FORWARDS);
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        host_key_policy.ssh_option_arg(),
+        "-o",
+        "ConnectTimeout=8",
+    ]);
+    if let Some(sock) = control_path {
+        cmd.arg("-o")
+            .arg("ControlMaster=auto")
+            .arg("-o")
+            .arg(format!("ControlPath={}", sock.display()));
+    }
+    cmd.arg(ssh_target).arg(script);
+
+    let output = match timeout(Duration::from_secs(30), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => return Err(format!("ssh error: {err}")),
+        Err(_) => return Err("Remote dir size timed out".to_string()),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed = parse_du_output(&stdout);
+    if parsed.is_empty() && !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr.lines().next().unwrap_or("du failed").trim();
+        return Err(first.to_string());
+    }
+    Ok(parsed)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::pin::Pin;
-    use std::task::{Context as TaskContext, Poll};
-
-    struct FailingReader;
-    impl tokio::io::AsyncRead for FailingReader {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _cx: &mut TaskContext<'_>,
-            _buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "simulated SFTP read failure",
-            )))
+pub fn parse_du_output(raw: &str) -> Vec<(String, u64)> {
+    let mut mult: u64 = 1;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "__ETHYR_KB__" {
+            mult = 1024;
+            continue;
+        }
+        let Some((size_str, path)) = line.split_once('\t') else {
+            continue;
+        };
+        if let Ok(val) = size_str.trim().parse::<u64>() {
+            out.push((path.to_string(), val.saturating_mul(mult)));
         }
     }
-
-    #[tokio::test]
-    async fn failed_download_leaves_existing_destination_intact_and_cleans_temp() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("example.txt");
-        fs::write(&dest, b"original 18 bytes!").await.unwrap();
-
-        let err = atomic_stream_to_local(FailingReader, &dest).await;
-        assert!(err.is_err());
-
-        // Original file MUST remain 18 bytes and untouched!
-        let content = fs::read(&dest).await.unwrap();
-        assert_eq!(content, b"original 18 bytes!");
-
-        // Staging temp file MUST be cleaned up!
-        let mut rd = fs::read_dir(dir.path()).await.unwrap();
-        let mut names = Vec::new();
-        while let Some(e) = rd.next_entry().await.unwrap() {
-            names.push(e.file_name().to_string_lossy().to_string());
-        }
-        assert_eq!(names, vec!["example.txt"]);
-    }
-
-    #[test]
-    fn remote_and_local_temp_paths_live_in_destination_parent_dir() {
-        let lp = local_temp_path_for(Path::new("/tmp/work/app.conf"));
-        assert_eq!(lp.parent().unwrap(), Path::new("/tmp/work"));
-        assert!(
-            lp.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(".ethyr-dl-app.conf-")
-        );
-
-        let rp = remote_temp_path_for("/srv/app/config.yaml", "ul");
-        assert!(rp.starts_with("/srv/app/.ethyr-ul-config.yaml-"));
-        assert!(rp.ends_with(".tmp"));
-    }
+    out
 }
+
+#[cfg(all(test, unix))]
+#[path = "client_tests.rs"]
+mod tests;

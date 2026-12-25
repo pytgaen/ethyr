@@ -86,7 +86,7 @@ if command -v tmux >/dev/null 2>&1; then
 fi
 "#;
 
-use crate::ssh::options::{HostKeyPolicy, enrich_host_key_error};
+use crate::ssh::options::{HostKeyPolicy, NO_FORWARDS, enrich_host_key_error};
 
 pub async fn fetch_telemetry(
     config_path: Option<&Path>,
@@ -97,6 +97,7 @@ pub async fn fetch_telemetry(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    cmd.args(NO_FORWARDS);
     cmd.args([
         "-T",
         "-o",

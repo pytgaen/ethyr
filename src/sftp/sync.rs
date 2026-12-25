@@ -1,9 +1,4 @@
 use std::collections::HashMap;
-use std::io::{self, Write};
-use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
-
-use anyhow::Context;
 
 use super::FileEntry;
 
@@ -114,10 +109,12 @@ pub enum SyncDirection {
 }
 
 impl SyncDirection {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LocalToRemote => "Local → Remote",
-            Self::RemoteToLocal => "Remote → Local",
+    pub fn label_for(self, is_local: bool) -> &'static str {
+        match (self, is_local) {
+            (Self::LocalToRemote, false) => "Local → Remote",
+            (Self::RemoteToLocal, false) => "Remote → Local",
+            (Self::LocalToRemote, true) => "Left → Right",
+            (Self::RemoteToLocal, true) => "Right → Left",
         }
     }
 }
@@ -131,55 +128,142 @@ pub struct RsyncJob {
     pub remote_dir: String,
     pub dry_run: bool,
     pub delete_extra: bool,
+    /// Leave alone the files that are more recent at the destination.
+    pub keep_newer: bool,
+    /// Preserve file/directory permissions (`chmod`).
+    pub preserve_permissions: bool,
+    /// Preserve modified timestamps (`mtime`).
+    pub preserve_timestamps: bool,
+    /// Keep going, after every change of the source.
+    pub watch: bool,
 }
 
-use crate::ssh::options::HostKeyPolicy;
+/// What the local rsync can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RsyncFeatures {
+    /// Since 3.1: global progress.
+    pub progress: bool,
+    /// Since 3.1, on both sides: names the files left alone by `--update`.
+    pub names_kept_files: bool,
+    /// Since 3.2.4: remote paths are no longer read again by the remote shell.
+    pub literal_paths: bool,
+}
 
-pub fn build_rsync_args(
-    config_path: Option<&Path>,
+impl RsyncFeatures {
+    /// `rsync  version 3.2.7  protocol version 31`. macOS has "openrsync" or rsync 2.6.9 instead.
+    pub fn from_version_output(output: &str) -> Self {
+        let version = output
+            .strip_prefix("rsync")
+            .and_then(|rest| rest.trim_start().strip_prefix("version "))
+            .unwrap_or_default();
+        let mut numbers = version.splitn(3, '.').map(|number| {
+            let digits = number.split(|c: char| !c.is_ascii_digit()).next();
+            digits.and_then(|d| d.parse::<u32>().ok()).unwrap_or(0)
+        });
+        let mut next = || numbers.next().unwrap_or(0);
+        let version = (next(), next(), next());
+        Self {
+            progress: version >= (3, 1, 0),
+            names_kept_files: version >= (3, 1, 0),
+            literal_paths: version >= (3, 2, 4),
+        }
+    }
+}
+
+impl RsyncJob {
+    /// Whether both sides of this sync are local directories (no SSH transport).
+    pub fn is_local(&self) -> bool {
+        self.ssh_target.is_empty()
+    }
+
+    /// Source and destination, as rsync wants them: the slash means "the content of".
+    fn ends(&self, literal_paths: bool) -> (String, String) {
+        let left = ensure_trailing_slash(&self.local_dir);
+        if self.is_local() {
+            let right = ensure_trailing_slash(&self.remote_dir);
+            return match self.direction {
+                SyncDirection::LocalToRemote => (left, right),
+                SyncDirection::RemoteToLocal => (right, left),
+            };
+        }
+        let remote_dir = ensure_trailing_slash(&self.remote_dir);
+        let remote_dir = match shlex::try_quote(&remote_dir) {
+            Ok(quoted) if !literal_paths => quoted.into_owned(),
+            _ => remote_dir,
+        };
+        let remote = format!("{}:{remote_dir}", self.ssh_target);
+        match self.direction {
+            SyncDirection::LocalToRemote => (left, remote),
+            SyncDirection::RemoteToLocal => (remote, left),
+        }
+    }
+
+    /// Primary mode flags: `-a` when preserving both permissions and timestamps,
+    /// otherwise `-rl` with optional `p` / `t` (plus `z` for remote transfers).
+    fn mode_flags(&self) -> &'static str {
+        match (
+            self.preserve_permissions,
+            self.preserve_timestamps,
+            self.is_local(),
+        ) {
+            (true, true, false) => "-az",
+            (true, true, true) => "-a",
+            (true, false, false) => "-rlpz",
+            (true, false, true) => "-rlp",
+            (false, true, false) => "-rltz",
+            (false, true, true) => "-rlt",
+            (false, false, false) => "-rlz",
+            (false, false, true) => "-rl",
+        }
+    }
+
+    /// The command without the options that only matter to ethyr.
+    pub fn short_command(&self) -> String {
+        let (source, destination) = self.ends(true);
+        let flags = self.mode_flags();
+        let dry_run = if self.dry_run { " --dry-run" } else { "" };
+        let update = if self.keep_newer { " --update" } else { "" };
+        let delete = if self.delete_extra { " --delete" } else { "" };
+        format!("rsync {flags}{dry_run}{update}{delete} {source} {destination}")
+    }
+}
+
+/// Arguments of one run. `ssh` is the command rsync connects with (unused for local-to-local sync).
+pub fn rsync_args(
     job: &RsyncJob,
-    host_key_policy: HostKeyPolicy,
+    ssh: &str,
+    dry_run: bool,
+    features: RsyncFeatures,
 ) -> Vec<String> {
     let mut args = vec![
-        "-avz".to_string(),
-        "--human-readable".to_string(),
-        "--progress".to_string(),
+        job.mode_flags().to_string(),
+        // What happens to it, its size, its name.
+        "--out-format=%i|%l|%n%L".to_string(),
     ];
-
-    if job.dry_run {
+    if dry_run {
         args.push("--dry-run".to_string());
-        args.push("--itemize-changes".to_string());
+    }
+    if features.progress {
+        args.push("--outbuf=L".to_string());
+        args.push("--no-human-readable".to_string());
+        if !dry_run {
+            args.push("--info=progress2".to_string());
+        }
+    }
+    if job.keep_newer {
+        args.push("--update".to_string());
+        if features.names_kept_files {
+            args.push("--info=skip1".to_string());
+        }
     }
     if job.delete_extra {
         args.push("--delete".to_string());
     }
-
-    let opt = host_key_policy.ssh_option_arg();
-    let ssh_cmd = match config_path {
-        Some(cfg) => format!("ssh -F {} -o {opt}", cfg.display()),
-        None => format!("ssh -o {opt}"),
-    };
-    args.push("-e".to_string());
-    args.push(ssh_cmd);
-
-    let local_slash = ensure_trailing_slash(&job.local_dir);
-    let remote_slash = format!(
-        "{}:{}",
-        job.ssh_target,
-        ensure_trailing_slash(&job.remote_dir)
-    );
-
-    match job.direction {
-        SyncDirection::LocalToRemote => {
-            args.push(local_slash);
-            args.push(remote_slash);
-        }
-        SyncDirection::RemoteToLocal => {
-            args.push(remote_slash);
-            args.push(local_slash);
-        }
+    if !job.is_local() {
+        args.extend(["-e".to_string(), ssh.to_string()]);
     }
-
+    let (source, destination) = job.ends(features.literal_paths);
+    args.extend([source, destination]);
     args
 }
 
@@ -189,41 +273,6 @@ fn ensure_trailing_slash(path: &str) -> String {
     } else {
         format!("{path}/")
     }
-}
-
-/// Run `rsync` interactively while the TUI is suspended so the user sees live progress / dry-run diff.
-pub fn run_interactive_rsync(
-    config_path: Option<&Path>,
-    job: &RsyncJob,
-    host_key_policy: HostKeyPolicy,
-) -> anyhow::Result<ExitStatus> {
-    let args = build_rsync_args(config_path, job, host_key_policy);
-    let mode_tag = if job.dry_run { " [DRY RUN]" } else { "" };
-    println!(
-        "=== ethyr rsync ({}){mode_tag} ===\n$ rsync {}\n",
-        job.direction.label(),
-        args.join(" ")
-    );
-
-    let status = Command::new("rsync")
-        .args(&args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .context("Failed to launch `rsync` (is rsync installed?)")?;
-
-    let msg = if status.success() {
-        "\nrsync finished. Press Enter to return to ethyr..."
-    } else {
-        "\nrsync failed. Press Enter to return to ethyr..."
-    };
-    let _ = write!(io::stdout(), "{msg}");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    let _ = io::stdin().read_line(&mut line);
-
-    Ok(status)
 }
 
 #[cfg(test)]
@@ -280,21 +329,126 @@ mod tests {
             host_alias: "prod".into(),
             ssh_target: "prod.ts.net".into(),
             local_dir: "/tmp/app".into(),
-            remote_dir: "/srv/app".into(),
-            dry_run: true,
+            remote_dir: "/srv/my app".into(),
+            dry_run: false,
             delete_extra: true,
+            keep_newer: true,
+            preserve_permissions: true,
+            preserve_timestamps: true,
+            watch: false,
         };
-        let args = build_rsync_args(
-            Some(Path::new("/tmp/ssh_cfg")),
-            &job,
-            HostKeyPolicy::AcceptNew,
+        let recent = RsyncFeatures::from_version_output("rsync  version 3.2.7  protocol");
+        let args = rsync_args(&job, "ssh -F /tmp/ssh_cfg", false, recent);
+        let has = |args: &[String], arg: &str| args.iter().any(|a| a == arg);
+        assert!(has(&args, "--delete") && has(&args, "--info=progress2"));
+        assert!(!has(&args, "--dry-run"));
+        assert_eq!(
+            args[args.len() - 4..],
+            [
+                "-e",
+                "ssh -F /tmp/ssh_cfg",
+                "/tmp/app/",
+                "prod.ts.net:/srv/my app/"
+            ]
         );
-        assert!(args.contains(&"--dry-run".to_string()));
-        assert!(args.contains(&"--delete".to_string()));
-        assert!(
-            args.contains(&"ssh -F /tmp/ssh_cfg -o StrictHostKeyChecking=accept-new".to_string())
+        assert!(has(&rsync_args(&job, "ssh", true, recent), "--dry-run"));
+        assert_eq!(
+            job.short_command(),
+            "rsync -az --update --delete /tmp/app/ prod.ts.net:/srv/my app/"
         );
-        assert_eq!(args[args.len() - 2], "/tmp/app/");
-        assert_eq!(args[args.len() - 1], "prod.ts.net:/srv/app/");
+
+        // The remote shell would cut the path in two; macOS knows nothing of --info.
+        let old = RsyncFeatures::from_version_output("rsync  version 2.6.9  protocol");
+        let args = rsync_args(&job, "ssh", false, old);
+        assert_eq!(args.last().unwrap(), "prod.ts.net:'/srv/my app/'");
+        assert!(has(&args, "--update"));
+        assert!(!args.iter().any(|a| a.starts_with("--info")), "{args:?}");
+
+        // Local-to-local sync omits -z and -e and uses plain local paths without quoting.
+        let mut local_job = RsyncJob {
+            direction: SyncDirection::LocalToRemote,
+            host_alias: "Local".into(),
+            ssh_target: String::new(),
+            local_dir: "/tmp/left".into(),
+            remote_dir: "/tmp/right dir".into(),
+            dry_run: false,
+            delete_extra: false,
+            keep_newer: true,
+            preserve_permissions: true,
+            preserve_timestamps: true,
+            watch: false,
+        };
+        assert!(local_job.is_local());
+        let local_args = rsync_args(&local_job, "", false, recent);
+        assert_eq!(local_args[0], "-a");
+        assert!(!local_args.iter().any(|a| a == "-e"));
+        assert_eq!(local_args[local_args.len() - 2], "/tmp/left/");
+        assert_eq!(local_args[local_args.len() - 1], "/tmp/right dir/");
+        assert_eq!(
+            local_job.short_command(),
+            "rsync -a --update /tmp/left/ /tmp/right dir/"
+        );
+
+        // Separate permissions & timestamps toggles map to -rlp / -rlt / -rl (and +z for remote).
+        local_job.preserve_timestamps = false;
+        assert_eq!(rsync_args(&local_job, "", false, recent)[0], "-rlp");
+        local_job.preserve_permissions = false;
+        assert_eq!(rsync_args(&local_job, "", false, recent)[0], "-rl");
+        local_job.preserve_timestamps = true;
+        assert_eq!(rsync_args(&local_job, "", false, recent)[0], "-rlt");
+
+        let mut remote_no_preserve = job.clone();
+        remote_no_preserve.preserve_permissions = false;
+        remote_no_preserve.preserve_timestamps = false;
+        assert_eq!(
+            rsync_args(&remote_no_preserve, "ssh", false, recent)[0],
+            "-rlz"
+        );
+        remote_no_preserve.preserve_permissions = true;
+        assert_eq!(
+            rsync_args(&remote_no_preserve, "ssh", false, recent)[0],
+            "-rlpz"
+        );
+        remote_no_preserve.preserve_permissions = false;
+        remote_no_preserve.preserve_timestamps = true;
+        assert_eq!(
+            rsync_args(&remote_no_preserve, "ssh", false, recent)[0],
+            "-rltz"
+        );
+    }
+
+    #[test]
+    fn the_version_tells_what_rsync_can_do() {
+        for (output, progress, literal_paths) in [
+            (
+                "rsync  version 3.5.2-ga8306e06  protocol version 33\n",
+                true,
+                true,
+            ),
+            ("rsync  version 3.2.4  protocol version 31\n", true, true),
+            (
+                "rsync  version 3.2.4pre1  protocol version 31\n",
+                true,
+                true,
+            ),
+            ("rsync  version 3.2.3  protocol version 31\n", true, false),
+            ("rsync  version v3.1.0  protocol version 31\n", false, false),
+            ("rsync  version 3.0.9  protocol version 30\n", false, false),
+            (
+                "openrsync: protocol version 29\nrsync version 2.6.9 compatible\n",
+                false,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                RsyncFeatures::from_version_output(output),
+                RsyncFeatures {
+                    progress,
+                    names_kept_files: progress,
+                    literal_paths
+                },
+                "{output}"
+            );
+        }
     }
 }

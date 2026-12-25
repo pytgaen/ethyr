@@ -1,5 +1,6 @@
 mod actions;
 mod app;
+mod cli_color;
 mod completions;
 mod config;
 mod doctor;
@@ -7,18 +8,26 @@ mod editor;
 mod fsutil;
 mod sftp;
 mod ssh;
+mod text_encoding;
 mod ui;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use crossterm::cursor::{MoveTo, Show};
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use crossterm::terminal::{
-    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode, supports_keyboard_enhancement,
 };
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
@@ -33,7 +42,7 @@ use crate::config::state::LocalState;
 use crate::config::{SshHost, writer};
 use crate::editor::{EditorTarget, MAX_EDITOR_BYTES, MiniEditor};
 use crate::sftp::client::RemoteSftpClient;
-use crate::sftp::{editor as sftp_editor, sync};
+use crate::sftp::editor as sftp_editor;
 use crate::ssh::{control_master, keys, options, route, session, snippets, tailscale, tmux};
 
 #[derive(Parser, Debug)]
@@ -75,7 +84,7 @@ enum CliCommand {
     },
     /// Execute a command in parallel across one or more hosts (e.g. `ethyr run s1 s2 -- df -h`)
     Run {
-        /// Target host queries (fuzzy alias, hostname, or user@host)
+        /// Exact host aliases or addresses (optionally user@host); no fuzzy match
         targets: Vec<String>,
         /// Target all hosts matching this tag (e.g. --tag prod)
         #[arg(long)]
@@ -229,7 +238,7 @@ enum SessionAction {
     },
     /// Launch a multi-host local tmux cluster (one pane per host)
     Cluster {
-        /// One or more host queries (alias, hostname, IP or tag; optionally `user@query`)
+        /// Exact host aliases or addresses (optionally `user@host`); no fuzzy match
         queries: Vec<String>,
         /// Target all hosts matching this tag (e.g. --tag prod)
         #[arg(long)]
@@ -435,6 +444,14 @@ fn parse_edit_target(raw: &str, user_flag: Option<&str>) -> Result<EditTarget, S
     Ok(EditTarget::Local(PathBuf::from(s)))
 }
 
+/// Add the Tailscale peers to the inventory, unless the user turned Tailscale off.
+async fn discover_tailscale(app: &mut App) {
+    if app.settings.tailscale_enabled.value {
+        let discovery = tailscale::discover_peers().await;
+        app.apply_tailscale_discovery(discovery);
+    }
+}
+
 fn match_hosts_for_cli<'a>(hosts: &'a [SshHost], query: &str) -> Vec<&'a SshHost> {
     let q = query.trim();
     if q.is_empty() {
@@ -484,7 +501,7 @@ async fn main() -> anyhow::Result<()> {
                     println!("{serialized}");
                 }
             } else {
-                print!("{}", report.format_human());
+                print!("{}", cli_color::stdout(&report.format_human()));
             }
             let code = report.exit_code();
             if code != 0 {
@@ -530,18 +547,23 @@ async fn main() -> anyhow::Result<()> {
     app.cli_theme_override = cli.theme;
     app.apply_validated_config(&validated_cfg);
 
+    let ignored_files = config::store::warnings();
+    for warning in &ignored_files {
+        eprintln!("ethyr: {warning}");
+    }
+
     match cli.command {
         None => {
+            if let Some(warning) = ignored_files.first() {
+                app.set_error(warning.clone());
+            }
             app.trigger_tailscale_refresh();
             app.trigger_auto_ping_if_configured();
         }
         Some(CliCommand::Ssh { query, user }) => {
             let (inline_user, host_query) = split_user_query(&query);
             let effective_user = user.as_deref().or(inline_user).map(ToString::to_string);
-            if app.settings.tailscale_enabled.value {
-                let discovery = tailscale::discover_peers().await;
-                app.apply_tailscale_discovery(discovery);
-            }
+            discover_tailscale(&mut app).await;
             let matches = match_hosts_for_cli(&app.hosts, host_query);
             match matches.len() {
                 0 => {
@@ -570,13 +592,13 @@ async fn main() -> anyhow::Result<()> {
                             host.alias, resolved.target
                         );
                     }
-                    session::exec_interactive_ssh(
+                    session::replace_process(session::interactive_ssh_command(
                         app.custom_config_arg.as_deref(),
                         &resolved.target,
                         app.host_key_policy(),
                         host.landing_dir.as_deref(),
                         host.has_remote_command(),
-                    )?;
+                    ))?;
                     return Ok(());
                 }
                 n => {
@@ -640,8 +662,7 @@ async fn main() -> anyhow::Result<()> {
                     user: effective_user,
                     remote_path,
                 } => {
-                    let discovery = tailscale::discover_peers().await;
-                    app.apply_tailscale_discovery(discovery);
+                    discover_tailscale(&mut app).await;
                     let matches = match_hosts_for_cli(&app.hosts, &host_query);
                     match matches.len() {
                         0 => {
@@ -768,6 +789,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                     };
                     if is_new {
+                        ed.baseline = None;
                         ed.status_hint = Some("New file — Ctrl+s to save".to_string());
                     }
                     app.standalone_editor = true;
@@ -778,8 +800,7 @@ async fn main() -> anyhow::Result<()> {
                     user: effective_user,
                     remote_path,
                 } => {
-                    let discovery = tailscale::discover_peers().await;
-                    app.apply_tailscale_discovery(discovery);
+                    discover_tailscale(&mut app).await;
                     let matches = match_hosts_for_cli(&app.hosts, &host_query);
                     let mut host = match matches.len() {
                         0 => {
@@ -803,7 +824,7 @@ async fn main() -> anyhow::Result<()> {
                     if let Some(u) = effective_user {
                         host.session_user = Some(u);
                     }
-                    let is_prod = host.tags.iter().any(|t| t.eq_ignore_ascii_case("prod"));
+                    let is_prod = app.is_protected_host(&host);
                     let policy = app.route_policy_for(&host.alias);
                     let resolved = route::resolve_route_with_policy(&host, policy).await;
                     if resolved.kind == route::RouteKind::TailscaleFallback
@@ -837,7 +858,7 @@ async fn main() -> anyhow::Result<()> {
                         Ok(Some(b)) => (b, false),
                         Ok(None) => (Vec::new(), true),
                         Err(err) => {
-                            client.close().await;
+                            drop(client);
                             eprintln!("ethyr file edit: {err}");
                             std::process::exit(1);
                         }
@@ -861,12 +882,13 @@ async fn main() -> anyhow::Result<()> {
                     ) {
                         Ok(e) => e,
                         Err(err) => {
-                            client.close().await;
+                            drop(client);
                             eprintln!("ethyr file edit: {err}");
                             std::process::exit(1);
                         }
                     };
                     if is_new {
+                        ed.baseline = None;
                         ed.status_hint = Some("New remote file — Ctrl+s to create".to_string());
                     }
 
@@ -889,10 +911,7 @@ async fn main() -> anyhow::Result<()> {
                     split,
                 },
         }) => {
-            if app.settings.tailscale_enabled.value {
-                let discovery = tailscale::discover_peers().await;
-                app.apply_tailscale_discovery(discovery);
-            }
+            discover_tailscale(&mut app).await;
             let (inline_user, host_query) = split_user_query(&query);
             let effective_user = user.as_deref().or(inline_user).map(ToString::to_string);
             let matches = match_hosts_for_cli(&app.hosts, host_query);
@@ -950,14 +969,14 @@ async fn main() -> anyhow::Result<()> {
                         return Ok(());
                     }
 
-                    tmux::exec_interactive_remote_attach(
+                    session::replace_process(tmux::remote_attach_command(
                         app.custom_config_arg.as_deref(),
                         &target,
                         &sess_name,
                         app.host_key_policy(),
                         host.landing_dir.as_deref(),
                         host.has_remote_command(),
-                    )?;
+                    ))?;
                     return Ok(());
                 }
                 n => {
@@ -977,10 +996,7 @@ async fn main() -> anyhow::Result<()> {
         Some(CliCommand::Session {
             action: SessionAction::Ls { query, user },
         }) => {
-            if app.settings.tailscale_enabled.value {
-                let discovery = tailscale::discover_peers().await;
-                app.apply_tailscale_discovery(discovery);
-            }
+            discover_tailscale(&mut app).await;
             let (inline_user, host_query) = split_user_query(&query);
             let effective_user = user.as_deref().or(inline_user).map(ToString::to_string);
             let matches = match_hosts_for_cli(&app.hosts, host_query);
@@ -1054,10 +1070,7 @@ async fn main() -> anyhow::Result<()> {
                 );
                 std::process::exit(1);
             }
-            if app.settings.tailscale_enabled.value {
-                let discovery = tailscale::discover_peers().await;
-                app.apply_tailscale_discovery(discovery);
-            }
+            discover_tailscale(&mut app).await;
             let (label, hosts) = match resolve_cluster_targets(
                 &app.hosts,
                 &queries,
@@ -1077,7 +1090,7 @@ async fn main() -> anyhow::Result<()> {
                 app.local_state.record_connection(&h.alias);
                 targets.push((h.alias.clone(), resolved.target));
             }
-            tmux::open_local_tmux_cluster(
+            let attach = tmux::open_local_tmux_cluster(
                 app.custom_config_arg.as_deref(),
                 &label,
                 &targets,
@@ -1085,7 +1098,7 @@ async fn main() -> anyhow::Result<()> {
                 !no_sync,
                 app.host_key_policy(),
             )?;
-            return Ok(());
+            return attach.map_or(Ok(()), session::replace_process);
         }
         Some(CliCommand::Run {
             targets,
@@ -1104,11 +1117,15 @@ async fn main() -> anyhow::Result<()> {
                     }
                 };
 
-            let discovery = tailscale::discover_peers().await;
-            app.apply_tailscale_discovery(discovery);
+            discover_tailscale(&mut app).await;
 
-            let resolved_targets =
-                resolve_run_targets(&app.hosts, &targets, tag.as_deref(), user.as_deref());
+            let resolved_targets = resolve_run_targets(
+                &app.hosts,
+                &targets,
+                tag.as_deref(),
+                user.as_deref(),
+                TargetMatch::Exact,
+            );
             let hosts = match resolved_targets {
                 Ok(h) => h,
                 Err(msg) => {
@@ -1137,10 +1154,7 @@ async fn main() -> anyhow::Result<()> {
                     json,
                 },
         }) => {
-            if app.settings.tailscale_enabled.value {
-                let discovery = tailscale::discover_peers().await;
-                app.apply_tailscale_discovery(discovery);
-            }
+            discover_tailscale(&mut app).await;
 
             let (hosts, skipped_git) = if targets.is_empty() && tag.is_none() {
                 let mut selected = Vec::new();
@@ -1162,7 +1176,13 @@ async fn main() -> anyhow::Result<()> {
                 }
                 (selected, skipped)
             } else {
-                match resolve_run_targets(&app.hosts, &targets, tag.as_deref(), user.as_deref()) {
+                match resolve_run_targets(
+                    &app.hosts,
+                    &targets,
+                    tag.as_deref(),
+                    user.as_deref(),
+                    TargetMatch::Fuzzy,
+                ) {
                     Ok(h) => (h, 0),
                     Err(msg) => {
                         eprintln!("ethyr host validate: {msg}");
@@ -1202,9 +1222,8 @@ async fn main() -> anyhow::Result<()> {
                     json,
                 },
         }) => {
-            if !no_tailscale && app.settings.tailscale_enabled.value {
-                let discovery = tailscale::discover_peers().await;
-                app.apply_tailscale_discovery(discovery);
+            if !no_tailscale {
+                discover_tailscale(&mut app).await;
             }
             execute_cli_ls(&app, query.as_deref(), tag.as_deref(), names, false, json);
             return Ok(());
@@ -1212,9 +1231,8 @@ async fn main() -> anyhow::Result<()> {
         Some(CliCommand::Host {
             action: HostAction::Tags { no_tailscale, json },
         }) => {
-            if !no_tailscale && app.settings.tailscale_enabled.value {
-                let discovery = tailscale::discover_peers().await;
-                app.apply_tailscale_discovery(discovery);
+            if !no_tailscale {
+                discover_tailscale(&mut app).await;
             }
             execute_cli_ls(&app, None, None, false, true, json);
             return Ok(());
@@ -1224,56 +1242,27 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let mut terminal = setup_terminal()?;
+    let (mut terminal, keyboard_enhanced) = setup_terminal()?;
+    app.keyboard_enhanced = keyboard_enhanced;
     let run_result = run_event_loop(&mut terminal, &mut app).await;
     restore_terminal(&mut terminal)?;
     drop(terminal);
 
-    app.tunnels.stop_all();
-    if let Some(client) = app.sftp.remote_client.take() {
-        client.close().await;
+    if app.interrupted_by_quitting().is_some() {
+        eprintln!("ethyr: waiting for the running transfer or save to end…");
+        for note in app.finish_background_work().await {
+            eprintln!("ethyr: {note}");
+        }
     }
+    app.tunnels.stop_all();
+    app.sftp.remote_client = None;
     app.control_masters.close_all_owned();
 
     match run_result? {
+        Some(session) => session
+            .command(&app)?
+            .map_or(Ok(()), session::replace_process),
         None => Ok(()),
-        Some(ExitHandoff::Ssh {
-            target,
-            landing_dir,
-            has_remote_command,
-        }) => session::exec_interactive_ssh(
-            app.custom_config_arg.as_deref(),
-            &target,
-            app.host_key_policy(),
-            landing_dir.as_deref(),
-            has_remote_command,
-        ),
-        Some(ExitHandoff::RemoteTmuxAttach {
-            target,
-            session,
-            landing_dir,
-            has_remote_command,
-        }) => tmux::exec_interactive_remote_attach(
-            app.custom_config_arg.as_deref(),
-            &target,
-            &session,
-            app.host_key_policy(),
-            landing_dir.as_deref(),
-            has_remote_command,
-        ),
-        Some(ExitHandoff::TmuxCluster {
-            window_name,
-            targets,
-            remote_session,
-            sync,
-        }) => tmux::open_local_tmux_cluster(
-            app.custom_config_arg.as_deref(),
-            &window_name,
-            &targets,
-            remote_session.as_deref(),
-            sync,
-            app.host_key_policy(),
-        ),
     }
 }
 
@@ -1374,13 +1363,17 @@ fn handle_config_command(
     }
 }
 
-enum ExitHandoff {
+/// An interactive session opened from the TUI: it either replaces ethyr or runs as its child
+/// (see [`App::returns_after_ssh`]).
+enum ForegroundSession {
     Ssh {
+        alias: String,
         target: String,
         landing_dir: Option<String>,
         has_remote_command: bool,
     },
     RemoteTmuxAttach {
+        alias: String,
         target: String,
         session: String,
         landing_dir: Option<String>,
@@ -1394,8 +1387,89 @@ enum ExitHandoff {
     },
 }
 
-fn setup_terminal() -> anyhow::Result<Terminal<CrosstermBackend<io::Stdout>>> {
+impl ForegroundSession {
+    /// Command to run in the terminal, `None` when a tmux window was opened instead.
+    fn command(&self, app: &App) -> anyhow::Result<Option<Command>> {
+        let config = app.custom_config_arg.as_deref();
+        let host_key = app.host_key_policy();
+        match self {
+            Self::Ssh {
+                target,
+                landing_dir,
+                has_remote_command,
+                ..
+            } => Ok(Some(session::interactive_ssh_command(
+                config,
+                target,
+                host_key,
+                landing_dir.as_deref(),
+                *has_remote_command,
+            ))),
+            Self::RemoteTmuxAttach {
+                target,
+                session,
+                landing_dir,
+                has_remote_command,
+                ..
+            } => Ok(Some(tmux::remote_attach_command(
+                config,
+                target,
+                session,
+                host_key,
+                landing_dir.as_deref(),
+                *has_remote_command,
+            ))),
+            Self::TmuxCluster {
+                window_name,
+                targets,
+                remote_session,
+                sync,
+            } => tmux::open_local_tmux_cluster(
+                config,
+                window_name,
+                targets,
+                remote_session.as_deref(),
+                *sync,
+                host_key,
+            ),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Ssh { alias, .. } => format!("SSH session on '{alias}'"),
+            Self::RemoteTmuxAttach { alias, session, .. } => {
+                format!("tmux session '{session}' on '{alias}'")
+            }
+            Self::TmuxCluster { targets, .. } => {
+                format!("tmux cluster ({} hosts)", targets.len())
+            }
+        }
+    }
+
+    /// Whether `status` means the session never worked, rather than the exit code of the last
+    /// command typed in it. The explanation is then on the screen the TUI is about to cover.
+    fn failed(&self, status: ExitStatus) -> bool {
+        match self {
+            Self::Ssh { .. } => status.code() == Some(255),
+            Self::RemoteTmuxAttach { .. } | Self::TmuxCluster { .. } => !status.success(),
+        }
+    }
+}
+
+static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+
+fn keyboard_enhancement_flags() -> KeyboardEnhancementFlags {
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+}
+
+fn setup_terminal() -> anyhow::Result<(Terminal<CrosstermBackend<io::Stdout>>, bool)> {
     enable_raw_mode()?;
+    let enhanced = supports_keyboard_enhancement().unwrap_or(false);
+    KEYBOARD_ENHANCED.store(enhanced, Ordering::Relaxed);
     let mut stdout = io::stdout();
     execute!(
         stdout,
@@ -1404,13 +1478,27 @@ fn setup_terminal() -> anyhow::Result<Terminal<CrosstermBackend<io::Stdout>>> {
         Clear(ClearType::All),
         MoveTo(0, 0)
     )?;
+    if enhanced {
+        let _ = execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(keyboard_enhancement_flags()),
+            EnableFocusChange
+        );
+    }
     stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
     let terminal = Terminal::new(backend)?;
-    Ok(terminal)
+    Ok((terminal, enhanced))
 }
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow::Result<()> {
+    if KEYBOARD_ENHANCED.load(Ordering::Relaxed) {
+        let _ = execute!(
+            terminal.backend_mut(),
+            PopKeyboardEnhancementFlags,
+            DisableFocusChange
+        );
+    }
     let _ = disable_raw_mode();
     let _ = execute!(
         terminal.backend_mut(),
@@ -1425,7 +1513,8 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> an
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
-) -> anyhow::Result<Option<ExitHandoff>> {
+) -> anyhow::Result<Option<ForegroundSession>> {
+    survive_keyboard_signals()?;
     let mut last_tick = Instant::now();
     let tick_rate = Duration::from_millis(250);
 
@@ -1447,7 +1536,7 @@ async fn run_event_loop(
         }
 
         if let Some(suspend) = app.pending_suspend.take() {
-            match suspend {
+            let opened = match suspend {
                 PendingSuspend::Ssh {
                     alias,
                     target,
@@ -1455,11 +1544,12 @@ async fn run_event_loop(
                     has_remote_command,
                 } => {
                     let final_target = ensure_resolved_target(app, &alias, target).await;
-                    return Ok(Some(ExitHandoff::Ssh {
+                    ForegroundSession::Ssh {
+                        alias,
                         target: final_target,
                         landing_dir,
                         has_remote_command,
-                    }));
+                    }
                 }
                 PendingSuspend::RemoteTmuxAttach {
                     alias,
@@ -1469,12 +1559,13 @@ async fn run_event_loop(
                     has_remote_command,
                 } => {
                     let final_target = ensure_resolved_target(app, &alias, target).await;
-                    return Ok(Some(ExitHandoff::RemoteTmuxAttach {
+                    ForegroundSession::RemoteTmuxAttach {
+                        alias,
                         target: final_target,
                         session,
                         landing_dir,
                         has_remote_command,
-                    }));
+                    }
                 }
                 PendingSuspend::TmuxCluster {
                     window_name,
@@ -1487,27 +1578,36 @@ async fn run_event_loop(
                         let final_target = ensure_resolved_target(app, &alias, target).await;
                         resolved_targets.push((alias, final_target));
                     }
-                    return Ok(Some(ExitHandoff::TmuxCluster {
+                    ForegroundSession::TmuxCluster {
                         window_name,
                         targets: resolved_targets,
                         remote_session,
                         sync,
-                    }));
+                    }
                 }
                 other => {
                     handle_suspend(terminal, app, other).await?;
                     last_tick = Instant::now();
                     continue;
                 }
+            };
+            if !app.returns_after_ssh() {
+                return Ok(Some(opened));
             }
+            run_session_and_return(terminal, app, opened)?;
+            last_tick = Instant::now();
+            continue;
         }
 
         // Poll stdin synchronously with a short timeout (no background EventStream reader thread,
         // so child processes like `ssh`, `$EDITOR`, `tmux`, `rsync` get clean exclusive tty access).
         if event::poll(Duration::from_millis(25))? {
             match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    app.handle_key(key);
+                Event::Key(key) => {
+                    app.handle_key_event(key);
+                }
+                Event::FocusLost => {
+                    app.clear_modifier_state();
                 }
                 Event::Mouse(mouse) => {
                     app.handle_mouse(mouse);
@@ -1522,18 +1622,70 @@ async fn run_event_loop(
     }
 }
 
+/// Ctrl+C typed before a child program takes over the keyboard reaches the whole foreground
+/// process group: it must stop that program only, not ethyr with its tunnels and transfers.
+///
+/// Tokio's handler stays installed for the life of the process and is not inherited by children.
+/// In the TUI itself Ctrl+C is an ordinary key.
+fn survive_keyboard_signals() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let _ = signal(SignalKind::interrupt())?;
+        let _ = signal(SignalKind::quit())?;
+    }
+    Ok(())
+}
+
+fn run_session_and_return(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    opened: ForegroundSession,
+) -> anyhow::Result<()> {
+    let label = opened.label();
+    app.clear_modifier_state();
+    restore_terminal(terminal)?;
+    let outcome = opened.command(app).and_then(|command| {
+        command
+            .map(|mut cmd| cmd.status().context("Failed to launch the session"))
+            .transpose()
+    });
+    if let Ok(Some(status)) = &outcome
+        && opened.failed(*status)
+    {
+        eprint!("\nethyr: {label} ended with {status} — press Enter to go back ");
+        let _ = io::stdin().read_line(&mut String::new());
+    }
+    reenter_tui(terminal)?;
+
+    let tunnels = match app.tunnels.active_count() {
+        0 => String::new(),
+        n => format!(" — {n} tunnel(s) still running"),
+    };
+    match outcome {
+        Ok(None) => app.set_success(format!("Opened {label}{tunnels}")),
+        Ok(Some(status)) if opened.failed(status) => {
+            app.set_error(format!("{label} failed ({status}){tunnels}"));
+        }
+        Ok(Some(_)) => app.set_info(format!("Back from {label}{tunnels}")),
+        Err(err) => app.set_error(format!("{err:#}")),
+    }
+    Ok(())
+}
+
 async fn handle_suspend(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     suspend: PendingSuspend,
 ) -> anyhow::Result<()> {
+    app.clear_modifier_state();
     restore_terminal(terminal)?;
 
     match suspend {
         PendingSuspend::Ssh { .. }
         | PendingSuspend::RemoteTmuxAttach { .. }
         | PendingSuspend::TmuxCluster { .. } => {
-            unreachable!("SSH / Attach handoffs exit the TUI before handle_suspend")
+            unreachable!("sessions are handled by the event loop")
         }
         PendingSuspend::CopyKey {
             alias,
@@ -1608,7 +1760,7 @@ async fn handle_suspend(
         PendingSuspend::EditLocal { path } => {
             let res = sftp_editor::open_in_editor_with(&path, app.settings.editor.value.as_deref());
             reenter_tui(terminal)?;
-            let _ = app.sftp.refresh_local();
+            let _ = app.sftp.refresh_all_local();
             match res {
                 Ok(()) => app.set_success(format!("Finished editing {}", path.display())),
                 Err(err) => app.set_error(err.to_string()),
@@ -1647,27 +1799,6 @@ async fn handle_suspend(
                 }
             }
         }
-        PendingSuspend::Rsync { job } => {
-            let res = sync::run_interactive_rsync(
-                app.custom_config_arg.as_deref(),
-                &job,
-                app.host_key_policy(),
-            );
-            reenter_tui(terminal)?;
-            app.refresh_after_rsync();
-            match res {
-                Ok(status) if status.success() => {
-                    let note = if job.dry_run { " (dry-run)" } else { "" };
-                    app.set_success(format!("Rsync {} completed{note}", job.direction.label()));
-                }
-                Ok(status) => {
-                    app.set_error(format!("Rsync exited with {status}"));
-                }
-                Err(err) => {
-                    app.set_error(err.to_string());
-                }
-            }
-        }
     }
 
     Ok(())
@@ -1689,7 +1820,7 @@ fn resolve_cluster_targets(
     tag: Option<&str>,
     global_user: Option<&str>,
 ) -> Result<(String, Vec<SshHost>), String> {
-    let chosen = resolve_run_targets(hosts, queries, tag, global_user)?;
+    let chosen = resolve_run_targets(hosts, queries, tag, global_user, TargetMatch::Exact)?;
     let label = match (tag, queries.is_empty()) {
         (Some(t), true) => format!("tag:{t}"),
         _ => format!("cluster:{}", chosen.len()),
@@ -1711,6 +1842,13 @@ fn reenter_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow:
         Clear(ClearType::All),
         MoveTo(0, 0)
     )?;
+    if KEYBOARD_ENHANCED.load(Ordering::Relaxed) {
+        let _ = execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(keyboard_enhancement_flags()),
+            EnableFocusChange
+        );
+    }
     stdout.flush()?;
     // Replace the Terminal instance so Ratatui's diff buffer starts fresh without calling
     // `Terminal::clear()` (which queries cursor position via DSR `\x1b[6n`).
@@ -1770,11 +1908,41 @@ fn resolve_run_command(
     )
 }
 
+/// The host `query` designates without any guess: its alias, or the address of a single host.
+fn find_exact_host<'a>(hosts: &'a [SshHost], query: &str) -> Option<&'a SshHost> {
+    fn only<'a>(mut found: impl Iterator<Item = &'a SshHost>) -> Option<&'a SshHost> {
+        let first = found.next();
+        first.filter(|_| found.next().is_none())
+    }
+    hosts
+        .iter()
+        .find(|h| h.alias == query)
+        .or_else(|| only(hosts.iter().filter(|h| h.alias.eq_ignore_ascii_case(query))))
+        .or_else(|| {
+            only(hosts.iter().filter(|h| {
+                let tailscale = h.tailscale.as_ref();
+                h.hostname.as_deref() == Some(query)
+                    || tailscale.is_some_and(|t| t.dns_name == query)
+                    || tailscale.and_then(|t| t.tailscale_ip.as_deref()) == Some(query)
+            }))
+        })
+}
+
+/// How the host arguments of a multi-host command are matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetMatch {
+    /// For commands acting on the hosts: a typo must never land on another machine.
+    Exact,
+    /// A fuzzy query matching a single host is accepted.
+    Fuzzy,
+}
+
 fn resolve_run_targets(
     hosts: &[SshHost],
     queries: &[String],
     tag: Option<&str>,
     global_user: Option<&str>,
+    matching: TargetMatch,
 ) -> Result<Vec<SshHost>, String> {
     let mut chosen: Vec<SshHost> = Vec::new();
 
@@ -1798,15 +1966,27 @@ fn resolve_run_targets(
         let (inline_user, q) = split_user_query(raw_q);
         let eff_user = global_user.or(inline_user);
         let matched = match_hosts_for_cli(hosts, q);
-        let chosen_host = match matched.len() {
-            0 => return Err(format!("no host matching '{q}' in SSH config or Tailscale")),
-            1 => matched[0],
-            _ => {
-                let candidates: Vec<&str> = matched.iter().map(|h| h.alias.as_str()).collect();
+        let candidates = || {
+            let names: Vec<&str> = matched.iter().map(|h| h.alias.as_str()).collect();
+            names.join(", ")
+        };
+        let chosen_host = match (find_exact_host(hosts, q), matched.as_slice(), matching) {
+            (Some(host), _, _) => host,
+            (None, [], _) => {
+                return Err(format!("no host matching '{q}' in SSH config or Tailscale"));
+            }
+            (None, [host], TargetMatch::Fuzzy) => host,
+            (None, _, TargetMatch::Exact) => {
+                return Err(format!(
+                    "'{q}' is not the exact alias of a host — did you mean: {}? (or use --tag)",
+                    candidates()
+                ));
+            }
+            (None, _, TargetMatch::Fuzzy) => {
                 return Err(format!(
                     "ambiguous host query '{q}' matches {} hosts: {} — specify an exact alias or use --tag",
-                    candidates.len(),
-                    candidates.join(", ")
+                    matched.len(),
+                    candidates()
                 ));
             }
         };
@@ -1869,10 +2049,11 @@ async fn execute_cli_run(app: &App, hosts: Vec<SshHost>, command: &str, json_out
         if !unknown_indices.is_empty() {
             for &idx in &unknown_indices {
                 let (alias, resolved, _) = &results[idx];
-                eprintln!(
+                let line = format!(
                     "\x1b[33m? {alias}\x1b[0m ({}) — unknown host key, verify fingerprint:",
                     resolved.target
                 );
+                eprintln!("{}", cli_color::stderr(&line));
                 let _ = options::prompt_accept_host_key(
                     app.custom_config_arg.as_deref(),
                     &resolved.target,
@@ -1931,9 +2112,10 @@ async fn execute_cli_run(app: &App, hosts: Vec<SshHost>, command: &str, json_out
                     } else {
                         ""
                     };
-                    println!(
+                    let line = format!(
                         "{color}{icon} {alias}\x1b[0m \x1b[90m[exit {exit_code} • {duration_ms}ms{route_tag}]\x1b[0m"
                     );
+                    println!("{}", cli_color::stdout(&line));
                     for line in output.lines() {
                         println!("  {line}");
                     }
@@ -1956,9 +2138,10 @@ async fn execute_cli_run(app: &App, hosts: Vec<SshHost>, command: &str, json_out
                         error: Some(message),
                     });
                 } else {
-                    println!(
+                    let line = format!(
                         "\x1b[31m✗ {alias}\x1b[0m \x1b[90m[{duration_ms}ms]\x1b[0m \x1b[31m{message}\x1b[0m\n"
                     );
+                    println!("{}", cli_color::stdout(&line));
                 }
             }
             snippets::SnippetExecStatus::Running => {}
@@ -2123,13 +2306,14 @@ async fn execute_cli_host_validate(
             } else {
                 ""
             };
-            println!(
+            let line = format!(
                 "{color}{icon} {:<alias_width$}  {:<11}\x1b[0m \x1b[90m[{:>4}ms{route_tag}]\x1b[0m  {}",
                 alias,
                 outcome.status.label(),
                 outcome.duration_ms,
                 outcome.detail
             );
+            println!("{}", cli_color::stdout(&line));
         }
     }
 
@@ -2281,10 +2465,11 @@ fn execute_cli_ls(
         .unwrap_or(7)
         .clamp(7, 38);
 
-    println!(
+    let header = format!(
         "\x1b[1m{:<alias_w$}  {:<addr_w$}  {:<11}  TAGS\x1b[0m",
         "ALIAS", "ADDRESS", "SOURCE"
     );
+    println!("{}", cli_color::stdout(&header));
     for h in hosts {
         let (src_label, src_color) = if h.is_tailscale_discovered() {
             match h.tailscale.as_ref().map(|t| t.online) {
@@ -2301,13 +2486,14 @@ fn execute_cli_ls(
         } else {
             h.tags.join(", ")
         };
-        println!(
+        let line = format!(
             "{:<alias_w$}  {:<addr_w$}  {src_color}{:<11}\x1b[0m  \x1b[90m{}\x1b[0m",
             h.alias,
             h.display_address(),
             src_label,
             tags_str
         );
+        println!("{}", cli_color::stdout(&line));
     }
 }
 
@@ -2635,22 +2821,39 @@ mod tests {
     }
 
     #[test]
-    fn run_rejects_ambiguous_targets_and_preserves_arg_boundaries() {
+    fn run_only_accepts_exact_targets_and_preserves_arg_boundaries() {
         let hosts = vec![
             mk_host("api-dev", "10.0.0.1"),
             mk_host("api-prod", "10.0.0.2"),
             mk_host("db", "10.0.0.3"),
         ];
 
-        // Ambiguous query `api` MUST fail with candidate list rather than picking `api-dev` silently.
-        let err = resolve_run_targets(&hosts, &["api".into()], None, None).unwrap_err();
-        assert!(err.contains("ambiguous"), "got: {err}");
-        assert!(err.contains("api-dev"));
-        assert!(err.contains("api-prod"));
+        let resolve = |query: &str, matching| {
+            resolve_run_targets(&hosts, &[query.to_string()], None, None, matching)
+                .map(|found| found.into_iter().map(|h| h.alias).collect::<Vec<_>>())
+        };
 
-        // Exact aliases resolve cleanly.
-        let ok = resolve_run_targets(&hosts, &["api-dev".into(), "db".into()], None, None).unwrap();
-        assert_eq!(ok.len(), 2);
+        // Several hosts look like `api`, a single one looks like `apiprd`: neither is a target.
+        let err = resolve("api", TargetMatch::Exact).unwrap_err();
+        assert!(err.contains("api-dev") && err.contains("api-prod"), "{err}");
+        let err = resolve("apiprd", TargetMatch::Exact).unwrap_err();
+        assert!(err.contains("did you mean: api-prod?"), "{err}");
+        assert!(resolve("nothing", TargetMatch::Exact).is_err());
+        assert!(resolve("api", TargetMatch::Fuzzy).is_err());
+        assert_eq!(resolve("apiprd", TargetMatch::Fuzzy).unwrap(), ["api-prod"]);
+
+        // Exact aliases and addresses resolve cleanly.
+        for matching in [TargetMatch::Exact, TargetMatch::Fuzzy] {
+            assert_eq!(resolve("api-dev", matching).unwrap(), ["api-dev"]);
+            assert_eq!(resolve("API-Prod", matching).unwrap(), ["api-prod"]);
+            assert_eq!(resolve("root@10.0.0.3", matching).unwrap(), ["db"]);
+        }
+
+        // An address shared by several aliases designates none of them.
+        let twins = vec![mk_host("web-root", "10.0.0.9"), mk_host("web", "10.0.0.9")];
+        let err = resolve_run_targets(&twins, &["10.0.0.9".into()], None, None, TargetMatch::Exact)
+            .unwrap_err();
+        assert!(err.contains("web-root") && err.contains("web"), "{err}");
 
         // Argument boundaries after `--` are shell-quoted; `-c` stays raw shell syntax.
         let quoted = resolve_run_command(

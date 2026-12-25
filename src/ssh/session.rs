@@ -26,17 +26,41 @@ pub fn shell_dir_expr(landing_dir: &str) -> String {
     }
 }
 
-/// Hand off the current terminal directly to the native OpenSSH client.
+/// Give the terminal to `cmd` for good. Must be called after leaving TUI mode.
 ///
 /// On Unix, replaces the `ethyr` process via `exec(2)` so `ethyr` exits immediately
-/// with zero background memory/process residue. Must be called after leaving TUI mode.
-pub fn exec_interactive_ssh(
+/// with zero background memory/process residue.
+pub fn replace_process(mut cmd: Command) -> anyhow::Result<()> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        Err(anyhow::Error::new(err).context(format!("Failed to launch `{program}`")))
+    }
+
+    #[cfg(not(unix))]
+    {
+        use anyhow::Context;
+        let status = cmd
+            .status()
+            .with_context(|| format!("Failed to launch `{program}`"))?;
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        Ok(())
+    }
+}
+
+/// Native OpenSSH client opening an interactive shell on `alias`, in its landing directory.
+pub fn interactive_ssh_command(
     config_path: Option<&Path>,
     alias: &str,
     host_key_policy: HostKeyPolicy,
     landing_dir: Option<&str>,
     has_remote_command: bool,
-) -> anyhow::Result<()> {
+) -> Command {
     let mut cmd = Command::new("ssh");
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
@@ -61,26 +85,7 @@ pub fn exec_interactive_ssh(
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        Err(anyhow::Error::new(err)
-            .context(format!("Failed to launch native `ssh` for host '{alias}'")))
-    }
-
-    #[cfg(not(unix))]
-    {
-        use anyhow::Context;
-        let status = cmd
-            .status()
-            .with_context(|| format!("Failed to launch native `ssh` for host '{alias}'"))?;
-        if !status.success() {
-            std::process::exit(status.code().unwrap_or(1));
-        }
-        Ok(())
-    }
+    cmd
 }
 
 #[cfg(test)]

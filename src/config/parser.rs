@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 use super::{ForwardKind, ForwardRule, HostSource, SshHost, expand_tilde};
+use crate::text_encoding::TextEncoding;
 
 /// Parse an OpenSSH config file (and any `Include` directives recursively).
 pub fn parse_config_file(path: &Path) -> anyhow::Result<Vec<SshHost>> {
@@ -12,6 +13,12 @@ pub fn parse_config_file(path: &Path) -> anyhow::Result<Vec<SshHost>> {
     let mut hosts = Vec::new();
     parse_recursive(path, false, &mut visited, &mut hosts)?;
     Ok(hosts)
+}
+
+/// Text of an OpenSSH config file. OpenSSH does not care about encodings, so an accent in an old
+/// comment must not hide every host.
+pub(crate) fn read_config(path: &Path) -> std::io::Result<(TextEncoding, String)> {
+    fs::read(path).map(|bytes| TextEncoding::decode(&bytes))
 }
 
 fn parse_recursive(
@@ -28,7 +35,7 @@ fn parse_recursive(
         return Ok(());
     }
 
-    let content = fs::read_to_string(path)
+    let (_, content) = read_config(path)
         .with_context(|| format!("Failed to read SSH config: {}", path.display()))?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
 
@@ -79,9 +86,13 @@ pub fn parse_config_str(
 
         if let Some(comment) = trimmed.strip_prefix('#') {
             // An unindented comment (or any comment after a blank line) starts metadata/notes
-            // for the upcoming Host block rather than belonging to the previous Host block.
+            // for the upcoming Host block rather than belonging to the previous Host block,
+            // unless directives of the previous block follow.
             let is_indented = raw_line.starts_with(char::is_whitespace);
-            if !current_blocks.is_empty() && (saw_blank || !is_indented) {
+            if !current_blocks.is_empty()
+                && (saw_blank || !is_indented)
+                && !block_goes_on(&lines, idx)
+            {
                 finalize_blocks(&mut current_blocks, idx, &mut hosts);
                 pending_tags.clear();
                 pending_dir = None;
@@ -228,6 +239,11 @@ pub fn parse_config_str(
         }
 
         if in_match_block || current_blocks.is_empty() {
+            // The comments above described this directive, not a later host.
+            pending_tags.clear();
+            pending_dir = None;
+            pending_notes.clear();
+            pending_pinned = false;
             continue;
         }
 
@@ -297,6 +313,19 @@ fn finalize_blocks(blocks: &mut Vec<SshHost>, end_line: usize, out: &mut Vec<Ssh
 
 pub(crate) fn is_wildcard_or_negation(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?') || pattern.starts_with('!')
+}
+
+/// Whether the block open before line `idx` goes on after it: `Host`, `Match` or the end of the
+/// file is not the next thing that is neither blank nor a comment.
+///
+/// For OpenSSH a comment never ends a block, wherever it starts on the line.
+pub(crate) fn block_goes_on<S: AsRef<str>>(lines: &[S], idx: usize) -> bool {
+    lines[idx..]
+        .iter()
+        .find_map(|line| split_directive(line.as_ref()))
+        .is_some_and(|(key, _)| {
+            !key.eq_ignore_ascii_case("host") && !key.eq_ignore_ascii_case("match")
+        })
 }
 
 pub(crate) fn split_directive(line: &str) -> Option<(&str, &str)> {
@@ -614,5 +643,39 @@ Host dev-box
         assert_eq!(hosts[1].alias, "dev-box");
         assert_eq!(hosts[1].landing_dir.as_deref(), Some("~/work/project"));
         assert!(hosts[1].has_remote_command());
+    }
+
+    #[test]
+    fn a_comment_never_cuts_a_host_block_in_two() {
+        let text = "\
+Host web
+    HostName 10.0.0.1
+# the deploy account, not root
+    User deploy
+
+# tags: prod
+    Port 2222
+
+# tags: dev
+Host db
+    HostName 10.0.0.2
+";
+        let hosts = parse_config_str(text, Path::new("/tmp/config"), false).0;
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].user.as_deref(), Some("deploy"));
+        assert_eq!(hosts[0].port, Some(2222));
+        assert_eq!(hosts[0].tags, ["prod"]);
+        assert_eq!(hosts[1].tags, ["dev"]);
+        assert_eq!(hosts[1].note, None);
+    }
+
+    #[test]
+    fn comments_of_global_directives_do_not_describe_the_next_host() {
+        let text = "# tags: x\n# my defaults\nForwardAgent no\nHost web\nHost *\n    # keep\n    User me\nHost db\n";
+        let hosts = parse_config_str(text, Path::new("/tmp/config"), false).0;
+        assert_eq!(hosts.len(), 2);
+        for host in hosts {
+            assert!(host.tags.is_empty() && host.note.is_none(), "{host:?}");
+        }
     }
 }

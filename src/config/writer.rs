@@ -1,15 +1,15 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use chrono::Local;
 
 use super::parser::{
-    is_wildcard_or_negation, parse_dir_comment, parse_tags_comment, split_directive,
-    split_inline_comment,
+    block_goes_on, is_wildcard_or_negation, parse_dir_comment, parse_tags_comment, read_config,
+    split_directive, split_inline_comment,
 };
 use super::{ForwardRule, HostDraft};
+use crate::fsutil::{WriteMode, atomic_write, parent_dir};
 
 const MAX_BACKUPS: usize = 20;
 
@@ -76,20 +76,31 @@ pub fn upsert_host(
     draft: &HostDraft,
 ) -> anyhow::Result<Option<PathBuf>> {
     draft.validate().map_err(|e| anyhow::anyhow!(e))?;
+    if original_alias.is_none() && !config_path.exists() {
+        let content = insert_host_in_str("", draft)?;
+        write_config_atomic(config_path, content.as_bytes())?;
+        return Ok(None);
+    }
+    edit_config(config_path, |content| match original_alias {
+        Some(alias) => update_host_in_str(content, alias, draft),
+        None => insert_host_in_str(content, draft),
+    })
+}
 
-    let existing = if config_path.exists() {
-        fs::read_to_string(config_path)
-            .with_context(|| format!("Failed to read {}", config_path.display()))?
-    } else {
-        String::new()
-    };
-
-    let updated = if let Some(orig) = original_alias {
-        update_host_in_str(&existing, orig, draft)?
-    } else {
-        insert_host_in_str(&existing, draft)?
-    };
-
+/// Apply `edit` to the text of `config_path`, after a backup and in the encoding of the file.
+fn edit_config(
+    config_path: &Path,
+    edit: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let (encoding, content) = read_config(config_path)
+        .with_context(|| format!("Failed to read {}", config_path.display()))?;
+    let updated = encoding.encode(&edit(&content)?).map_err(|c| {
+        anyhow::anyhow!(
+            "{} is in {}, which has no '{c}'",
+            config_path.display(),
+            encoding.label()
+        )
+    })?;
     let backup = backup_config(config_path)?;
     write_config_atomic(config_path, &updated)?;
     Ok(backup)
@@ -97,12 +108,7 @@ pub fn upsert_host(
 
 /// Delete a host block from `config_path` while preserving surrounding comments and hosts.
 pub fn delete_host(config_path: &Path, alias: &str) -> anyhow::Result<Option<PathBuf>> {
-    let existing = fs::read_to_string(config_path)
-        .with_context(|| format!("Failed to read {}", config_path.display()))?;
-    let updated = delete_host_in_str(&existing, alias)?;
-    let backup = backup_config(config_path)?;
-    write_config_atomic(config_path, &updated)?;
-    Ok(backup)
+    edit_config(config_path, |content| delete_host_in_str(content, alias))
 }
 
 /// Add a `LocalForward` / `RemoteForward` / `DynamicForward` directive to a host block.
@@ -111,12 +117,9 @@ pub fn add_forward(
     alias: &str,
     rule: &ForwardRule,
 ) -> anyhow::Result<Option<PathBuf>> {
-    let existing = fs::read_to_string(config_path)
-        .with_context(|| format!("Failed to read {}", config_path.display()))?;
-    let updated = add_forward_in_str(&existing, alias, rule)?;
-    let backup = backup_config(config_path)?;
-    write_config_atomic(config_path, &updated)?;
-    Ok(backup)
+    edit_config(config_path, |content| {
+        add_forward_in_str(content, alias, rule)
+    })
 }
 
 /// Remove a matching forward directive from a host block.
@@ -125,12 +128,9 @@ pub fn remove_forward(
     alias: &str,
     rule: &ForwardRule,
 ) -> anyhow::Result<Option<PathBuf>> {
-    let existing = fs::read_to_string(config_path)
-        .with_context(|| format!("Failed to read {}", config_path.display()))?;
-    let updated = remove_forward_in_str(&existing, alias, rule)?;
-    let backup = backup_config(config_path)?;
-    write_config_atomic(config_path, &updated)?;
-    Ok(backup)
+    edit_config(config_path, |content| {
+        remove_forward_in_str(content, alias, rule)
+    })
 }
 
 /// Non-destructively set or update `IdentityFile` on an existing host block.
@@ -139,12 +139,9 @@ pub fn set_identity_file(
     alias: &str,
     identity_file: &str,
 ) -> anyhow::Result<Option<PathBuf>> {
-    let existing = fs::read_to_string(config_path)
-        .with_context(|| format!("Failed to read {}", config_path.display()))?;
-    let updated = set_identity_file_in_str(&existing, alias, identity_file)?;
-    let backup = backup_config(config_path)?;
-    write_config_atomic(config_path, &updated)?;
-    Ok(backup)
+    edit_config(config_path, |content| {
+        set_identity_file_in_str(content, alias, identity_file)
+    })
 }
 
 pub fn set_identity_file_in_str(
@@ -176,47 +173,23 @@ pub fn set_identity_file_in_str(
 /// Backup `config_path` and atomically write raw content edited by the user.
 pub fn write_raw_config_with_backup(
     config_path: &Path,
-    content: &str,
+    content: &[u8],
 ) -> anyhow::Result<Option<PathBuf>> {
     let backup = backup_config(config_path)?;
     write_config_atomic(config_path, content)?;
     Ok(backup)
 }
 
-fn write_config_atomic(config_path: &Path, content: &str) -> anyhow::Result<()> {
-    let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".ethyr-config-")
-        .suffix(".tmp")
-        .tempfile_in(parent)
-        .with_context(|| format!("Failed to create temp file in {}", parent.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tmp
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    tmp.write_all(content.as_bytes())
-        .with_context(|| format!("Failed to write temp config for {}", config_path.display()))?;
-    tmp.as_file()
-        .sync_all()
-        .with_context(|| format!("Failed to sync temp config for {}", config_path.display()))?;
-    tmp.persist(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to atomically replace {}: {}",
-            config_path.display(),
-            e.error
-        )
-    })?;
-    Ok(())
+fn write_config_atomic(config_path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    fs::create_dir_all(parent_dir(config_path))?;
+    atomic_write(config_path, content, WriteMode::Force(0o600))
 }
 
 /// Find `(start_line, end_line_exclusive)` of a single-alias `Host <alias>` block,
 /// matching `config::parser`'s block boundary rules:
 /// an unindented `# ...` comment or any `# ...` comment after a blank line belongs
-/// to the *next* block and terminates the current block immediately before it.
+/// to the *next* block and terminates the current block immediately before it, unless
+/// directives of the current block follow.
 fn find_host_block(lines: &[String], alias: &str) -> Option<(usize, usize)> {
     let mut start = None;
     let mut saw_blank = false;
@@ -231,7 +204,7 @@ fn find_host_block(lines: &[String], alias: &str) -> Option<(usize, usize)> {
             }
             if trimmed.starts_with('#') {
                 let is_indented = line.starts_with(char::is_whitespace);
-                if saw_blank || !is_indented {
+                if (saw_blank || !is_indented) && !block_goes_on(lines, idx) {
                     return Some((s, idx));
                 }
                 continue;
@@ -259,6 +232,76 @@ fn find_host_block(lines: &[String], alias: &str) -> Option<(usize, usize)> {
     }
 
     start.map(|s| (s, lines.len()))
+}
+
+/// First line of the comments that `config::parser` attaches to the `Host` line at `host_idx`
+/// (`host_idx` itself when there are none).
+///
+/// An indented comment directly under a host's directives still belongs to *that* host, so
+/// walking up over every `#` line would reach into the previous block.
+fn leading_comments_start(lines: &[String], host_idx: usize) -> usize {
+    let mut in_host = false;
+    let mut saw_blank = false;
+    let mut pending: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate().take(host_idx) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            saw_blank = true;
+            if !in_host {
+                pending = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if in_host
+                && (saw_blank || !line.starts_with(char::is_whitespace))
+                && !block_goes_on(lines, idx)
+            {
+                in_host = false;
+                pending = None;
+            }
+            saw_blank = false;
+            if !in_host {
+                pending.get_or_insert(idx);
+            }
+            continue;
+        }
+        saw_blank = false;
+        let Some((key, value)) = split_directive(line) else {
+            continue;
+        };
+        // Comments above any other directive describe that directive.
+        pending = None;
+        match key.to_ascii_lowercase().as_str() {
+            "match" => in_host = false,
+            "host" => {
+                in_host = split_inline_comment(value)
+                    .0
+                    .split_whitespace()
+                    .any(|pat| !is_wildcard_or_negation(pat));
+            }
+            _ => {}
+        }
+    }
+
+    pending.unwrap_or(host_idx)
+}
+
+/// Indices in `range` of comment lines whose text satisfies `matches`.
+fn comment_indices(
+    lines: &[String],
+    range: std::ops::Range<usize>,
+    matches: impl Fn(&str) -> bool,
+) -> Vec<usize> {
+    range
+        .filter(|&i| {
+            lines[i]
+                .trim()
+                .strip_prefix('#')
+                .is_some_and(|c| matches(c.trim()))
+        })
+        .collect()
 }
 
 fn find_first_wildcard_host(lines: &[String]) -> Option<usize> {
@@ -298,11 +341,8 @@ pub fn insert_host_in_str(content: &str, draft: &HostDraft) -> anyhow::Result<St
     let block = render_new_host_block(draft);
 
     if let Some(wild_idx) = find_first_wildcard_host(&lines) {
-        let mut insert_at = wild_idx;
         // Keep comments attached to Host * above it.
-        while insert_at > 0 && lines[insert_at - 1].trim().starts_with('#') {
-            insert_at -= 1;
-        }
+        let insert_at = leading_comments_start(&lines, wild_idx);
         let mut snippet = Vec::new();
         if insert_at > 0 && !lines[insert_at - 1].trim().is_empty() {
             snippet.push(String::new());
@@ -393,33 +433,20 @@ pub fn update_host_in_str(
         updated_inline_tags = true;
     }
 
-    // Check leading comment lines immediately above `start` (without crossing a blank line)
-    let mut above_tag_idx = None;
-    let mut scan = start;
-    while scan > 0 {
-        let trimmed = lines[scan - 1].trim();
-        let Some(comment) = trimmed.strip_prefix('#') else {
-            break;
-        };
-        if parse_tags_comment(comment.trim()).is_some() {
-            above_tag_idx = Some(scan - 1);
-            break;
-        }
-        scan -= 1;
-    }
+    let lead = leading_comments_start(&lines, start);
+    let above_tags = comment_indices(&lines, lead..start, |c| parse_tags_comment(c).is_some());
 
-    if let Some(idx) = above_tag_idx {
-        if tags.is_empty() {
-            lines.splice(start..content_end, block);
-            lines.remove(idx);
-            let updated_str = join_lines(&lines);
-            return update_landing_dir_in_str(&updated_str, draft.alias.trim(), draft);
-        } else {
-            lines[idx] = format!("# tags: {}", tags.join(", "));
-            lines.splice(start..content_end, block);
-            let updated_str = join_lines(&lines);
-            return update_landing_dir_in_str(&updated_str, draft.alias.trim(), draft);
+    if !above_tags.is_empty() {
+        lines.splice(start..content_end, block);
+        let mut stale = above_tags.as_slice();
+        if !tags.is_empty() {
+            lines[above_tags[0]] = format!("# tags: {}", tags.join(", "));
+            stale = &above_tags[1..];
         }
+        for &idx in stale.iter().rev() {
+            lines.remove(idx);
+        }
+        return update_landing_dir_in_str(&join_lines(&lines), draft.alias.trim(), draft);
     }
 
     if !updated_inline_tags && !tags.is_empty() {
@@ -447,46 +474,24 @@ fn update_landing_dir_in_str(
         content_end -= 1;
     }
 
-    // Check inline `# dir:` inside block
-    let mut inline_idx = None;
-    for (i, line) in lines.iter().enumerate().take(content_end).skip(start + 1) {
-        if let Some(c) = line.trim().strip_prefix('#')
-            && parse_dir_comment(c.trim()).is_some()
-        {
-            inline_idx = Some(i);
-            break;
-        }
-    }
-
-    // Check leading `# dir:` immediately above block (without crossing a blank line)
-    let mut above_idx = None;
-    let mut scan = start;
-    while scan > 0 {
-        let trimmed = lines[scan - 1].trim();
-        let Some(c) = trimmed.strip_prefix('#') else {
-            break;
-        };
-        if parse_dir_comment(c.trim()).is_some() {
-            above_idx = Some(scan - 1);
-            break;
-        }
-        scan -= 1;
-    }
+    let is_dir = |c: &str| parse_dir_comment(c).is_some();
+    let lead = leading_comments_start(&lines, start);
+    let above = comment_indices(&lines, lead..start, is_dir);
+    let inline = comment_indices(&lines, start + 1..content_end, is_dir);
 
     match landing_dir {
+        // Same precedence as the parser: the last one above the block, then the first inside.
         Some(dir) => {
-            if let Some(idx) = inline_idx {
-                lines[idx] = format!("{indent}# dir: {dir}");
-            } else if let Some(idx) = above_idx {
+            if let Some(&idx) = above.last() {
                 lines[idx] = format!("# dir: {dir}");
+            } else if let Some(&idx) = inline.first() {
+                lines[idx] = format!("{indent}# dir: {dir}");
             } else {
                 lines.insert(start, format!("# dir: {dir}"));
             }
         }
         None => {
-            if let Some(idx) = inline_idx {
-                lines.remove(idx);
-            } else if let Some(idx) = above_idx {
+            for &idx in above.iter().chain(&inline).rev() {
                 lines.remove(idx);
             }
         }
@@ -496,27 +501,36 @@ fn update_landing_dir_in_str(
 
 pub fn delete_host_in_str(content: &str, alias: &str) -> anyhow::Result<String> {
     let mut lines: Vec<String> = content.lines().map(ToString::to_string).collect();
-    let Some((mut start, end)) = find_host_block(&lines, alias) else {
+    let Some((start, end)) = find_host_block(&lines, alias) else {
         bail!("Host '{alias}' not found");
     };
 
-    // Also remove an immediately preceding `# tags:`, `# dir:`, or `# pinned:` comment belonging to this host.
-    while start > 0 {
-        let trimmed = lines[start - 1].trim();
-        if let Some(c) = trimmed.strip_prefix('#') {
-            let c = c.trim();
-            if parse_tags_comment(c).is_some()
-                || parse_dir_comment(c).is_some()
-                || c.to_ascii_lowercase().starts_with("pinned:")
-            {
-                start -= 1;
-                continue;
-            }
-        }
-        break;
-    }
-
+    let had_blank_after = lines[end - 1].trim().is_empty();
     lines.drain(start..end);
+
+    // Also remove the metadata comments of this host. Free-text comments above it are kept.
+    let lead = leading_comments_start(&lines, start);
+    let metadata = comment_indices(&lines, lead..start, |c| {
+        parse_tags_comment(c).is_some()
+            || parse_dir_comment(c).is_some()
+            || c.to_ascii_lowercase().starts_with("pinned:")
+    });
+    for &idx in metadata.iter().rev() {
+        lines.remove(idx);
+    }
+    let gap = start - metadata.len();
+
+    // Without a blank line, what is left on either side would change owner: a kept note would
+    // describe the next host, and an indented comment of the next host would join the previous one.
+    let kept_note = lead < gap;
+    if (had_blank_after || kept_note)
+        && gap > 0
+        && gap < lines.len()
+        && !lines[gap - 1].trim().is_empty()
+        && !lines[gap].trim().is_empty()
+    {
+        lines.insert(gap, String::new());
+    }
 
     // Collapse accidental leading blank lines or triple blank lines.
     while lines.first().is_some_and(|l| l.trim().is_empty()) {
@@ -822,13 +836,145 @@ Host api-prod
         assert_eq!(remaining[0].note.as_deref(), Some("Production API"));
     }
 
+    fn parsed(content: &str) -> Vec<crate::config::SshHost> {
+        crate::config::parser::parse_config_str(content, Path::new("/tmp/config"), false).0
+    }
+
+    /// `(alias, tags, landing_dir, note)`: what the user sees of a host's metadata.
+    type Metadata = (String, Vec<String>, Option<String>, Option<String>);
+
+    fn metadata(content: &str) -> Vec<Metadata> {
+        parsed(content)
+            .into_iter()
+            .map(|h| (h.alias, h.tags, h.landing_dir, h.note))
+            .collect()
+    }
+
+    #[test]
+    fn saving_unchanged_or_deleting_never_alters_neighbour_metadata() {
+        // Every way a comment can sit between two hosts: indented or not, with or without a
+        // blank line, several metadata lines, notes, wildcard and Match blocks in between.
+        let configs = [
+            "Host a\n    HostName 1.1.1.1\n    # tags: critical\nHost b\n    HostName 2.2.2.2\n",
+            "Host a\n    HostName 1.1.1.1\n    # tags: critical\n    # dir: /srv/a\nHost b\n    HostName 2.2.2.2\n    # tags: dev\n",
+            "Host a\n    HostName 1.1.1.1\n# tags: dev\nHost b\n    HostName 2.2.2.2\n",
+            "Host a\n    HostName 1.1.1.1\n\n    # tags: dev\n    # dir: /srv/b\nHost b\n    HostName 2.2.2.2\n\n    # tags: prod\nHost c\n    HostName 3.3.3.3\n",
+            "# tags: prod\n# Production API\nHost a\n    HostName 1.1.1.1\n\nHost b\n    HostName 2.2.2.2\n\n# tags: x\n# tags: y\n# note c\nHost c\n",
+            "Host a\n    HostName 1.1.1.1\n# LAN address\n    User me\n\n# tags: prod\n    Port 2222\n\n# tags: dev\nHost b\n    HostName 2.2.2.2\n",
+            "# tags: x\nForwardAgent no\nHost a\n    HostName 1.1.1.1\nMatch host z\n    # tags: m\n    User z\nHost b\n    HostName 2.2.2.2\n",
+            "Host *\n    # tags: shared\nHost a\n    HostName 1.1.1.1\n\nMatch host z\n    # tags: m\n    User z\nHost b\n    HostName 2.2.2.2\n",
+        ];
+        for original in configs {
+            let before = metadata(original);
+            for (i, host) in parsed(original).iter().enumerate() {
+                let saved = update_host_in_str(original, &host.alias, &host.to_draft()).unwrap();
+                assert_eq!(
+                    metadata(&saved),
+                    before,
+                    "no-op save of {}:\n{saved}",
+                    host.alias
+                );
+
+                let mut retagged = host.to_draft();
+                retagged.tags = "changed".into();
+                retagged.landing_dir = "/new".into();
+                let saved = update_host_in_str(original, &host.alias, &retagged).unwrap();
+                let mut expected = before.clone();
+                expected[i].1 = vec!["changed".into()];
+                expected[i].2 = Some("/new".into());
+                assert_eq!(
+                    metadata(&saved),
+                    expected,
+                    "retag of {}:\n{saved}",
+                    host.alias
+                );
+
+                let deleted = delete_host_in_str(original, &host.alias).unwrap();
+                let mut expected = before.clone();
+                expected.remove(i);
+                assert_eq!(
+                    metadata(&deleted),
+                    expected,
+                    "delete of {}:\n{deleted}",
+                    host.alias
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn editing_never_moves_a_directive_to_another_block() {
+        /// Every directive with the `Host`/`Match` line it applies to.
+        fn owners(content: &str) -> Vec<(String, String)> {
+            let mut block = String::new();
+            let mut out = Vec::new();
+            for line in content.lines().map(str::trim) {
+                match split_directive(line) {
+                    Some((key, _)) if ["Host", "Match"].contains(&key) => block = line.into(),
+                    Some(_) => out.push((block.clone(), line.to_string())),
+                    None => {}
+                }
+            }
+            out
+        }
+        let original = "\
+# my defaults
+ForwardAgent no
+
+Host a
+    HostName 1.1.1.1
+# the deploy account
+    User deploy
+
+Match host z
+    # only for z
+    User z
+Host *
+    # everywhere
+    User me
+";
+        let new = HostDraft {
+            alias: "new".into(),
+            hostname: "9.9.9.9".into(),
+            ..Default::default()
+        };
+        let mut inserted = owners(&insert_host_in_str(original, &new).unwrap());
+        inserted.retain(|(block, _)| block != "Host new");
+        assert_eq!(inserted, owners(original));
+
+        let draft = parsed(original)[0].to_draft();
+        assert_eq!(draft.user, "deploy");
+        let saved = update_host_in_str(original, "a", &draft).unwrap();
+        assert_eq!(saved, original);
+
+        let deleted = owners(&delete_host_in_str(original, "a").unwrap());
+        let mut expected = owners(original);
+        expected.retain(|(block, _)| block != "Host a");
+        assert_eq!(deleted, expected);
+    }
+
+    #[test]
+    fn inserting_before_wildcard_keeps_the_comments_of_the_previous_host() {
+        let original = "Host a\n    HostName 1.1.1.1\n    # tags: critical\nHost *\n    User me\n";
+        let draft = HostDraft {
+            alias: "new".into(),
+            hostname: "9.9.9.9".into(),
+            ..Default::default()
+        };
+        let updated = insert_host_in_str(original, &draft).unwrap();
+        let hosts = parsed(&updated);
+        assert_eq!(hosts[0].tags, vec!["critical"], "{updated}");
+        assert_eq!(hosts[1].alias, "new");
+        assert!(hosts[1].tags.is_empty(), "{updated}");
+    }
+
     #[test]
     fn write_config_atomic_replaces_file_with_0600_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("config");
         fs::write(&cfg, "Host old\n    HostName 1.1.1.1\n").unwrap();
 
-        write_config_atomic(&cfg, "Host new\n    HostName 2.2.2.2\n").unwrap();
+        write_config_atomic(&cfg, b"Host new\n    HostName 2.2.2.2\n").unwrap();
         assert_eq!(
             fs::read_to_string(&cfg).unwrap(),
             "Host new\n    HostName 2.2.2.2\n"
@@ -887,5 +1033,40 @@ Host api-prod
         assert_eq!(rem[0].alias, "api-prod");
         assert_eq!(rem[0].landing_dir.as_deref(), Some("/srv/prod's app"));
         assert_eq!(rem[0].tags, vec!["prod"]);
+    }
+
+    #[test]
+    fn a_config_that_is_not_utf8_is_read_and_edited_in_its_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        // Latin-1, then the same with a UTF-8 comment pasted in.
+        for extra in [&b""[..], "# caf\u{e9} UTF-8\n".as_bytes()] {
+            let mut original = b"# r\xe9seau interne\nHost web\n    HostName 10.0.0.1\n\n".to_vec();
+            original.extend_from_slice(extra);
+            original.extend_from_slice(b"Host db\n    HostName 10.0.0.2 # \xe0 migrer\n");
+            fs::write(&cfg, &original).unwrap();
+
+            let hosts = crate::config::parser::parse_config_file(&cfg).unwrap();
+            assert_eq!(hosts.len(), 2);
+            assert_eq!(hosts[0].note.as_deref(), Some("réseau interne"));
+
+            let mut draft = hosts[0].to_draft();
+            draft.user = "root".into();
+            draft.tags = "été".into();
+            upsert_host(&cfg, Some("web"), &draft).unwrap();
+            let expected = [
+                &b"# r\xe9seau interne\nHost web\n    # tags: \xe9t\xe9\n    HostName 10.0.0.1\n    User root\n\n"[..],
+                extra,
+                b"Host db\n    HostName 10.0.0.2 # \xe0 migrer\n",
+            ]
+            .concat();
+            let written = fs::read(&cfg).unwrap();
+            assert_eq!(written, expected, "{}", written.escape_ascii());
+
+            draft.tags = "→".into();
+            let err = upsert_host(&cfg, Some("web"), &draft).unwrap_err();
+            assert!(err.to_string().contains("Windows-1252"), "{err}");
+            assert_eq!(fs::read(&cfg).unwrap(), expected);
+        }
     }
 }

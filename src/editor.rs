@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::text_encoding::TextEncoding;
+
 /// Maximum file size allowed in the built-in mini-editor (2 MiB).
 pub const MAX_EDITOR_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UNDO_HISTORY: usize = 100;
@@ -59,6 +61,14 @@ impl SyntaxKind {
         }
         let lower = name.to_ascii_lowercase();
         if lower == "config" && target.location_label().contains(".ssh") {
+            return Self::SshConfig;
+        }
+        Self::detect_for_path(name, &target.location_label())
+    }
+
+    pub fn detect_for_path(name: &str, path: &str) -> Self {
+        let lower = name.to_ascii_lowercase();
+        if lower == "config" && path.contains(".ssh") {
             return Self::SshConfig;
         }
         if lower == ".env" || lower.starts_with(".env.") || lower.ends_with(".env") {
@@ -132,6 +142,13 @@ pub enum EditorCommand {
     Close,
 }
 
+/// The file was changed by someone else since it was loaded, so the save was held back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditConflict {
+    /// Content found instead of the baseline, `None` when the file is gone.
+    pub found: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone)]
 struct UndoSnapshot {
     lines: Vec<String>,
@@ -149,6 +166,7 @@ pub struct MiniEditor {
     pub target: EditorTarget,
     pub syntax: SyntaxKind,
     pub lines: Vec<String>,
+    pub encoding: TextEncoding,
     pub use_crlf: bool,
     pub trailing_newline: bool,
     pub cursor_row: usize,
@@ -160,6 +178,10 @@ pub struct MiniEditor {
     pub dirty: bool,
     pub saving: bool,
     pub confirm_close: bool,
+    /// Content of the file when it was loaded or last saved, `None` when it did not exist.
+    pub baseline: Option<Vec<u8>>,
+    /// Set while the user must choose what to do with somebody else's change.
+    pub conflict: Option<EditConflict>,
     pub mode: EditorBarMode,
     pub last_search: String,
     pub status_hint: Option<String>,
@@ -168,32 +190,62 @@ pub struct MiniEditor {
     redo_stack: Vec<UndoSnapshot>,
 }
 
-impl MiniEditor {
-    /// Construct a `MiniEditor` from raw file bytes, rejecting binary files or oversized files.
-    pub fn from_bytes(title: String, target: EditorTarget, bytes: &[u8]) -> Result<Self, String> {
+/// Text of a file split into editor lines.
+struct LoadedText {
+    lines: Vec<String>,
+    encoding: TextEncoding,
+    use_crlf: bool,
+    trailing_newline: bool,
+}
+
+impl LoadedText {
+    fn parse(title: &str, bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_EDITOR_BYTES {
             return Err(format!(
-                "File '{}' is too large for built-in editor ({} bytes > 2 MiB) — press 'E' for external $EDITOR",
-                title,
+                "File '{title}' is too large for built-in editor ({} bytes > 2 MiB) — press 'E' for external $EDITOR",
                 bytes.len()
             ));
         }
         if is_likely_binary(bytes) {
             return Err(format!(
-                "Binary file '{}' cannot be edited in text editor — press 'v' for hex preview or 'E' for $EDITOR",
-                title
+                "Binary file '{title}' cannot be edited in text editor — press 'v' for hex preview or 'E' for $EDITOR"
             ));
         }
 
-        let text = String::from_utf8_lossy(bytes);
-        let use_crlf = text.contains("\r\n");
-        let trailing_newline = text.ends_with('\n');
-        let normalized = text.replace("\r\n", "\n");
-        let stripped = normalized.strip_suffix('\n').unwrap_or(&normalized);
-        let mut lines: Vec<String> = stripped.split('\n').map(ToString::to_string).collect();
-        if lines.is_empty() {
-            lines.push(String::new());
+        if TextEncoding::is_mixed(bytes) {
+            return Err(format!(
+                "File '{title}' mixes UTF-8 with another encoding, the built-in editor would damage it — press 'E' for external $EDITOR"
+            ));
         }
+        let (encoding, text) = TextEncoding::decode(bytes);
+        // With mixed line endings, each `\r` stays in its line and is written back as it was.
+        let newlines = text.matches('\n').count();
+        let use_crlf = newlines > 0 && text.matches("\r\n").count() == newlines;
+        let sep = if use_crlf { "\r\n" } else { "\n" };
+        // A lone line ending is an empty first line, unlike an empty file.
+        let ended = text.strip_suffix(sep).filter(|rest| !rest.is_empty());
+        Ok(Self {
+            lines: ended
+                .unwrap_or(&text)
+                .split(sep)
+                .map(ToString::to_string)
+                .collect(),
+            encoding,
+            use_crlf,
+            trailing_newline: ended.is_some() || text.is_empty(),
+        })
+    }
+}
+
+impl MiniEditor {
+    /// Construct a `MiniEditor` from raw file bytes, rejecting binary files or oversized files.
+    pub fn from_bytes(title: String, target: EditorTarget, bytes: &[u8]) -> Result<Self, String> {
+        let LoadedText {
+            lines,
+            encoding,
+            use_crlf,
+            trailing_newline,
+        } = LoadedText::parse(&title, bytes)?;
 
         let syntax = SyntaxKind::detect(&title, &target);
         Ok(Self {
@@ -201,8 +253,9 @@ impl MiniEditor {
             target,
             syntax,
             lines,
+            encoding,
             use_crlf,
-            trailing_newline: trailing_newline || bytes.is_empty(),
+            trailing_newline,
             cursor_row: 0,
             cursor_col: 0,
             selection_anchor: None,
@@ -212,6 +265,8 @@ impl MiniEditor {
             dirty: false,
             saving: false,
             confirm_close: false,
+            baseline: Some(bytes.to_vec()),
+            conflict: None,
             mode: EditorBarMode::Normal,
             last_search: String::new(),
             status_hint: None,
@@ -225,10 +280,58 @@ impl MiniEditor {
     pub fn content(&self) -> String {
         let sep = if self.use_crlf { "\r\n" } else { "\n" };
         let mut out = self.lines.join(sep);
-        if self.trailing_newline && !out.ends_with('\n') {
+        if self.trailing_newline && !out.is_empty() {
             out.push_str(sep);
         }
         out
+    }
+
+    /// What saving writes: the text in the encoding the file already has.
+    pub fn content_bytes(&self) -> Result<Vec<u8>, String> {
+        self.encoding.encode(&self.content()).map_err(|c| {
+            format!(
+                "this file is in {}, which has no '{c}': remove it to save",
+                self.encoding.label()
+            )
+        })
+    }
+
+    /// Record that `data` is now what the file holds. Edits typed while the save was running
+    /// stay unsaved.
+    pub fn mark_saved(&mut self, data: Vec<u8>) {
+        self.saving = false;
+        self.dirty = self.content_bytes().as_ref() != Ok(&data);
+        self.baseline = Some(data);
+    }
+
+    /// Hold the save back and ask the user what to do with the change made by someone else.
+    pub fn enter_conflict(&mut self, found: Option<Vec<u8>>) {
+        self.saving = false;
+        self.confirm_close = false;
+        self.mode = EditorBarMode::Normal;
+        self.status_hint = None;
+        self.conflict = Some(EditConflict { found });
+    }
+
+    /// Replace the text with `bytes`, the file's current content. Ctrl+Z brings the edits back.
+    fn reload(&mut self, bytes: Vec<u8>) {
+        let loaded = match LoadedText::parse(&self.title, &bytes) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                self.status_hint = Some(err);
+                return;
+            }
+        };
+        self.push_undo();
+        self.lines = loaded.lines;
+        self.encoding = loaded.encoding;
+        self.use_crlf = loaded.use_crlf;
+        self.trailing_newline = loaded.trailing_newline;
+        self.selection_anchor = None;
+        self.clamp_cursor();
+        self.baseline = Some(bytes);
+        self.dirty = false;
+        self.status_hint = Some("Reloaded (Ctrl+z brings your edits back)".to_string());
     }
 
     pub fn line_char_len(&self, row: usize) -> usize {
@@ -380,8 +483,27 @@ impl MiniEditor {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        // The file changed behind the editor's back: no key may overwrite it by accident.
+        if let Some(conflict) = self.conflict.take() {
+            match (key.code, conflict.found) {
+                (KeyCode::Esc, _) => {
+                    self.status_hint = Some("Not saved".to_string());
+                }
+                (KeyCode::Char('o' | 'O'), found) if !ctrl && !alt => {
+                    self.baseline = found;
+                    return EditorCommand::Save;
+                }
+                (KeyCode::Char('r' | 'R'), Some(found)) if !ctrl && !alt => self.reload(found),
+                (_, found) => self.conflict = Some(EditConflict { found }),
+            }
+            return EditorCommand::None;
+        }
+
         // Save always works regardless of inline prompt state.
         if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+            if self.saving {
+                return EditorCommand::None;
+            }
             self.confirm_close = false;
             self.mode = EditorBarMode::Normal;
             return EditorCommand::Save;
@@ -1311,9 +1433,10 @@ fn is_likely_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8192).any(|&b| b == 0)
 }
 
-/// Best-effort write to the terminal/OS clipboard via OSC 52 (works over SSH & tmux!).
+/// Best-effort write to the terminal/OS clipboard via OSC 52 (works over SSH & tmux!)
+/// plus native clipboard command fallback when available locally.
 #[cfg(not(test))]
-fn write_system_clipboard(text: &str) {
+pub fn write_system_clipboard(text: &str) {
     use std::io::{IsTerminal, Write};
     if std::io::stdout().is_terminal() {
         let encoded = base64_encode(text.as_bytes());
@@ -1321,10 +1444,37 @@ fn write_system_clipboard(text: &str) {
         let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
         let _ = stdout.flush();
     }
+    if std::env::var_os("SSH_CONNECTION").is_none() {
+        use std::process::{Command, Stdio};
+        let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            &[("wl-copy", &[])]
+        } else {
+            &[
+                ("pbcopy", &[]),
+                ("xclip", &["-in", "-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        };
+        for (bin, args) in candidates {
+            if let Ok(mut child) = Command::new(bin)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
-fn write_system_clipboard(_text: &str) {}
+pub fn write_system_clipboard(_text: &str) {}
 
 /// Best-effort read from OS clipboard (`wl-paste`, `xclip`, `pbpaste`).
 #[cfg(not(test))]
@@ -1542,5 +1692,103 @@ mod tests {
             &huge,
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn a_conflict_waits_for_an_explicit_choice() {
+        let open = || {
+            let mut ed = MiniEditor::from_bytes(
+                "app.conf".into(),
+                EditorTarget::LocalFile(PathBuf::from("/tmp/app.conf")),
+                b"port=1\n",
+            )
+            .unwrap();
+            ed.handle_key(mk_key(KeyCode::Char('#')), 20);
+            ed.enter_conflict(Some(b"port=2\n".to_vec()));
+            ed
+        };
+
+        // Saving again or typing must not go through.
+        let mut ed = open();
+        for key in [
+            mk_ctrl('s'),
+            mk_key(KeyCode::Char('x')),
+            mk_key(KeyCode::Enter),
+        ] {
+            assert!(matches!(ed.handle_key(key, 20), EditorCommand::None));
+            assert!(ed.conflict.is_some());
+        }
+        assert_eq!(ed.content(), "#port=1\n");
+        ed.handle_key(mk_key(KeyCode::Esc), 20);
+        assert!(ed.conflict.is_none() && ed.dirty);
+        assert_eq!(ed.baseline.as_deref(), Some(&b"port=1\n"[..]));
+
+        // Overwriting is only valid against the version that was shown.
+        let mut ed = open();
+        assert!(matches!(
+            ed.handle_key(mk_key(KeyCode::Char('o')), 20),
+            EditorCommand::Save
+        ));
+        assert_eq!(ed.baseline.as_deref(), Some(&b"port=2\n"[..]));
+        assert_eq!(ed.content(), "#port=1\n");
+
+        // Loading their version keeps mine one undo away.
+        let mut ed = open();
+        ed.handle_key(mk_key(KeyCode::Char('r')), 20);
+        assert_eq!(ed.content(), "port=2\n");
+        assert!(!ed.dirty);
+        ed.handle_key(mk_ctrl('z'), 20);
+        assert_eq!(ed.content(), "#port=1\n");
+        assert!(ed.dirty);
+    }
+
+    fn load(bytes: &[u8]) -> Result<MiniEditor, String> {
+        let target = EditorTarget::LocalFile(PathBuf::from("/tmp/f.conf"));
+        MiniEditor::from_bytes("f.conf".into(), target, bytes)
+    }
+
+    #[test]
+    fn saving_without_editing_gives_back_the_same_bytes() {
+        let all_high: Vec<u8> = (0x80..=0xff).collect();
+        let files: [&[u8]; 14] = [
+            b"",
+            b"\n",
+            b"\r\n",
+            b"\n\n",
+            b"a",
+            b"a\n",
+            b"a\n\n\n",
+            b"a\r\nb\r\n",
+            b"a\r\nb\r\n\r\n",
+            b"mixed\r\nendings\n",
+            b"old mac\rfile\r",
+            "\u{feff}caf\u{e9} \u{2192} \u{65e5}\u{672c}\n".as_bytes(),
+            b"# r\xe9seau \x80 50\xa0000 \x93x\x94\r\nport = 1\r\n",
+            &all_high,
+        ];
+        for bytes in files {
+            let ed = load(bytes).unwrap();
+            assert_eq!(ed.content_bytes().unwrap(), bytes, "{:?}", ed.lines);
+        }
+    }
+
+    #[test]
+    fn a_windows_1252_file_stays_in_its_encoding() {
+        let mut ed = load(b"# r\xe9seau\nport = 1\n").unwrap();
+        assert_eq!(ed.encoding, TextEncoding::Windows1252);
+        assert_eq!(ed.lines[0], "# réseau");
+        for c in "é€".chars() {
+            ed.handle_key(mk_key(KeyCode::Char(c)), 20);
+        }
+        assert_eq!(
+            ed.content_bytes().unwrap(),
+            b"\xe9\x80# r\xe9seau\nport = 1\n"
+        );
+        // Not representable: refused rather than replaced by '?'.
+        ed.handle_key(mk_key(KeyCode::Char('→')), 20);
+        assert!(ed.content_bytes().unwrap_err().contains('→'));
+
+        let err = load(b"caf\xc3\xa9 and caf\xe9\n").unwrap_err();
+        assert!(err.contains("mixes UTF-8"), "{err}");
     }
 }

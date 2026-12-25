@@ -45,7 +45,7 @@ pub fn open_in_editor_with(path: &Path, configured: Option<&str>) -> anyhow::Res
 
 /// Prepared temporary file for editing a remote SFTP file in `$EDITOR`.
 pub struct RemoteEditTemp {
-    _dir: TempDir,
+    dir: TempDir,
     pub local_path: PathBuf,
     pub remote_path: String,
     pub file_name: String,
@@ -75,12 +75,18 @@ impl RemoteEditTemp {
         }
 
         Ok(Self {
-            _dir: dir,
+            dir,
             local_path,
             remote_path,
             file_name,
             original_bytes: bytes,
         })
+    }
+
+    /// While set, the edited copy stays on disk whatever happens to ethyr: it may be the only
+    /// place holding the user's work.
+    pub fn keep_on_disk(&mut self, keep: bool) {
+        self.dir.disable_cleanup(keep);
     }
 
     /// Returns `Some(new_bytes)` if the edited file differs from the original content.

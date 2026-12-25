@@ -8,12 +8,16 @@ use crate::app::App;
 use crate::ssh::ping::PingStatus;
 use crate::ssh::route::{self, RouteKind};
 use crate::ssh::telemetry::{self, TelemetryState};
-use crate::ui::theme;
+use crate::ui::text::{truncate_end, truncate_middle, width};
+use crate::ui::{compact_bar, is_compact, theme};
 
 pub fn render_hosts(frame: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .constraints([
+            Constraint::Length(if is_compact(frame) { 1 } else { 3 }),
+            Constraint::Min(6),
+        ])
         .split(area);
 
     render_search_bar(frame, chunks[0], app);
@@ -34,11 +38,11 @@ pub fn render_hosts(frame: &mut Frame, area: Rect, app: &mut App) {
             .split(chunks[1]);
 
         app.ui_rects.hosts_table = main_split[0];
-        render_host_table(frame, main_split[0], app);
+        render_host_table(frame, main_split[0], app, true);
         render_host_details(frame, main_split[1], app);
     } else {
         app.ui_rects.hosts_table = chunks[1];
-        render_host_table(frame, chunks[1], app);
+        render_host_table(frame, chunks[1], app, false);
     }
 }
 
@@ -49,9 +53,44 @@ fn render_search_bar(frame: &mut Frame, area: Rect, app: &App) {
     let route_label = app.global_route_policy().short_label();
     let hk_label = app.host_key_policy().short_label();
 
-    let title = format!(
-        " Search (/)  •  Tag [g]: {tag_badge}  •  Sort [o]: {sort_label}  •  Group [G]: {group_label}  •  Route [L]: {route_label}  •  HostKey [K]: {hk_label} "
-    );
+    let settings = [
+        format!("Tag [g]: {tag_badge}"),
+        format!("Sort [o]: {sort_label}"),
+        format!("Group [G]: {group_label}"),
+        format!("Route [L]: {route_label}"),
+        format!("HostKey: {hk_label}"),
+    ];
+
+    if is_compact(frame) {
+        let accent = Style::default().fg(theme::accent_yellow());
+        let lead = if app.search_active {
+            vec![
+                Span::styled(" / ", accent),
+                Span::styled(
+                    format!("{}▌", app.search_query),
+                    Style::default().fg(theme::text_primary()),
+                ),
+            ]
+        } else if app.search_query.is_empty() {
+            vec![
+                Span::styled(" /", theme::key_badge_style()),
+                Span::styled(" Search", theme::muted_style()),
+            ]
+        } else {
+            vec![
+                Span::styled(
+                    format!(" Filter: {}", app.search_query),
+                    Style::default().fg(theme::accent_teal()),
+                ),
+                Span::styled(" (Esc to clear)", theme::muted_style()),
+            ]
+        };
+        let bar = compact_bar(area.width, lead, &settings);
+        frame.render_widget(Paragraph::new(bar), area);
+        return;
+    }
+
+    let title = format!(" Search (/)  •  {} ", settings.join("  •  "));
     let block = Block::default()
         .title(title)
         .title_style(if app.search_active {
@@ -91,15 +130,87 @@ fn render_search_bar(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(text).block(block), area);
 }
 
-fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App) {
+const HIGHLIGHT: &str = "▸ ";
+const PIN_WIDTH: u16 = 2;
+const PING_WIDTH: u16 = 8;
+
+/// Widths of the text columns of the host table.
+struct HostColumns {
+    alias: u16,
+    /// `None` when there is no room to show it usefully next to the inspector, which has it.
+    address: Option<u16>,
+    tags: u16,
+}
+
+impl HostColumns {
+    /// The alias is what tells hosts apart, so it is served first. Widths depend on the whole
+    /// inventory, not on the search, so that columns do not move while typing.
+    fn new(table_width: u16, app: &App, beside_inspector: bool) -> Self {
+        const BORDERS: u16 = 2;
+        const SPACING: u16 = 4;
+        const USEFUL_ADDRESS: u16 = 15;
+
+        let longest = |cell: &dyn Fn(&crate::config::SshHost) -> usize| {
+            app.hosts.iter().map(cell).max().unwrap_or(0) as u16
+        };
+        let fixed = BORDERS + width(HIGHLIGHT) as u16 + PIN_WIDTH + PING_WIDTH + SPACING;
+        let room = table_width.saturating_sub(fixed).max(12);
+        // Room for the tree branch or the Tailscale mark in front of the name.
+        let alias = (longest(&|h| width(&h.alias)) + 3).clamp(8, room * 3 / 5 + 1);
+        let others = room - alias;
+        let tags = longest(&|h| width(&h.tags.join(", "))).clamp(4, (others * 2 / 5).max(4));
+        let address = others.saturating_sub(tags);
+        if beside_inspector && address < USEFUL_ADDRESS {
+            return Self {
+                alias,
+                address: None,
+                tags: others + 1,
+            };
+        }
+        Self {
+            alias,
+            address: Some(address),
+            tags,
+        }
+    }
+
+    fn constraints(&self) -> impl Iterator<Item = Constraint> {
+        [
+            Some(PIN_WIDTH),
+            Some(self.alias),
+            self.address,
+            Some(self.tags),
+            Some(PING_WIDTH),
+        ]
+        .into_iter()
+        .flatten()
+        .map(Constraint::Length)
+    }
+}
+
+fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspector: bool) {
     let filtered = app.filtered_host_indices();
-    let header = Row::new([
+    let columns = HostColumns::new(area.width, app, beside_inspector);
+    let alias_width = columns.alias as usize;
+    let row_of = |pin: Cell<'static>,
+                  alias: Cell<'static>,
+                  address: Cell<'static>,
+                  tags: Cell<'static>,
+                  ping: Cell<'static>| {
+        let address = columns.address.map(|_| address);
+        Row::new(
+            [Some(pin), Some(alias), address, Some(tags), Some(ping)]
+                .into_iter()
+                .flatten(),
+        )
+    };
+    let header = row_of(
         Cell::from("★"),
         Cell::from("Alias"),
         Cell::from("Address"),
         Cell::from("Tags"),
         Cell::from("Ping"),
-    ])
+    )
     .style(
         Style::default()
             .fg(theme::accent_blue())
@@ -140,17 +251,17 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App) {
                 let ts_mark = if host.tailscale.is_some() { "◈ " } else { "" };
                 let header_label = format!("▾ {ts_mark}{} ({group_total})", host.group_label());
                 rows.push(
-                    Row::new([
+                    row_of(
                         Cell::from(" "),
-                        Cell::from(header_label).style(
+                        Cell::from(truncate_middle(&header_label, alias_width).into_owned()).style(
                             Style::default()
                                 .fg(theme::accent_blue())
                                 .add_modifier(Modifier::BOLD),
                         ),
-                        Cell::from("").style(theme::muted_style()),
-                        Cell::from("").style(theme::muted_style()),
-                        Cell::from("").style(theme::muted_style()),
-                    ])
+                        Cell::from(""),
+                        Cell::from(""),
+                        Cell::from(""),
+                    )
                     .style(Style::default().bg(theme::bg_surface())),
                 );
                 row_map.push(None);
@@ -194,14 +305,17 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             ""
         };
-        let alias_text = if active_tunnels > 0 {
-            format!(
-                "{tree_prefix}{ts_prefix}{} [T:{}]",
-                host.alias, active_tunnels
-            )
+        let tunnels = if active_tunnels > 0 {
+            format!(" [T:{active_tunnels}]")
         } else {
-            format!("{tree_prefix}{ts_prefix}{}", host.alias)
+            String::new()
         };
+        let room =
+            alias_width.saturating_sub(width(tree_prefix) + width(ts_prefix) + width(&tunnels));
+        let alias_text = format!(
+            "{tree_prefix}{ts_prefix}{}{tunnels}",
+            truncate_middle(&host.alias, room)
+        );
 
         let tags_str = if host.tags.is_empty() {
             "—".to_string()
@@ -250,13 +364,22 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App) {
             host.display_address()
         };
 
-        rows.push(Row::new([
+        // The machine matters more than the user and port when all do not fit.
+        let address_width = columns.address.unwrap_or(0) as usize;
+        let address = if width(&addr_display) > address_width && group_total < 2 {
+            truncate_middle(host.effective_host(), address_width).into_owned()
+        } else {
+            truncate_middle(&addr_display, address_width).into_owned()
+        };
+
+        rows.push(row_of(
             pin_cell,
             Cell::from(alias_text).style(Style::default().fg(theme::text_primary())),
-            Cell::from(addr_display).style(Style::default().fg(theme::accent_teal())),
-            Cell::from(tags_str).style(Style::default().fg(theme::accent_mauve())),
+            Cell::from(address).style(Style::default().fg(theme::accent_teal())),
+            Cell::from(truncate_end(&tags_str, columns.tags as usize).into_owned())
+                .style(Style::default().fg(theme::accent_mauve())),
             Cell::from(ping_text).style(ping_style),
-        ]));
+        ));
         row_map.push(Some(pos));
     }
 
@@ -286,26 +409,17 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App) {
         filtered.len(),
         app.hosts.len()
     );
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(2),
-            Constraint::Percentage(26),
-            Constraint::Percentage(36),
-            Constraint::Percentage(22),
-            Constraint::Length(10),
-        ],
-    )
-    .header(header)
-    .block(
-        Block::default()
-            .title(count_title)
-            .title_style(theme::title_style())
-            .borders(Borders::ALL)
-            .border_style(theme::border_style(!app.search_active)),
-    )
-    .row_highlight_style(theme::selected_row_style(true))
-    .highlight_symbol("▸ ");
+    let table = Table::new(rows, columns.constraints())
+        .header(header)
+        .block(
+            Block::default()
+                .title(count_title)
+                .title_style(theme::title_style())
+                .borders(Borders::ALL)
+                .border_style(theme::border_style(!app.search_active)),
+        )
+        .row_highlight_style(theme::selected_row_style(true))
+        .highlight_symbol(HIGHLIGHT);
 
     let mut state = TableState::default();
     if let Some(sel) = visual_selected {

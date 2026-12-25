@@ -6,7 +6,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::config::SshHost;
-use crate::ssh::options::HostKeyPolicy;
+use crate::ssh::options::{HostKeyPolicy, NO_FORWARDS};
 use crate::ssh::route;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +93,7 @@ async fn probe_via_ssh(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    cmd.args(NO_FORWARDS);
     cmd.args([
         "-o",
         "BatchMode=yes",

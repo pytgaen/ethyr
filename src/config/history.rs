@@ -1,8 +1,9 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+
+use super::store;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,10 +70,7 @@ impl HistoryStore {
     }
 
     pub fn load_from(path: PathBuf) -> Self {
-        let mut store: Self = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let mut store: Self = store::load(&path).unwrap_or_default();
         store.path_override = Some(path);
         store
     }
@@ -84,14 +82,9 @@ impl HistoryStore {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        let path = self.path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(&self.entries)?;
         let wrapper = format!("{{\n  \"entries\": {json}\n}}\n");
-        write_atomic(&path, &wrapper)?;
-        Ok(())
+        store::save::<Self>(&self.path(), &wrapper)
     }
 
     /// Record a new connection event if `enabled` is true, pruning oldest entries beyond `max_entries`.
@@ -140,22 +133,6 @@ impl HistoryStore {
         self.entries.clear();
         let _ = self.save();
     }
-}
-
-fn write_atomic(path: &Path, content: &str) -> anyhow::Result<()> {
-    use std::io::Write;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".ethyr-hist-")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
-    tmp.write_all(content.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
 }
 
 #[cfg(test)]

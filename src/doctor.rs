@@ -370,7 +370,7 @@ fn check_ssh_inventory(custom_config: Option<&Path>, default_config: &Path) -> D
                 local_detail: Some(format!("path: {}", custom.display())),
             };
         }
-        if fs::read_to_string(custom).is_err() {
+        if fs::read(custom).is_err() {
             return DoctorCheck {
                 id: "ssh.inventory",
                 status: CheckStatus::Error,
@@ -431,7 +431,7 @@ fn check_ssh_inventory(custom_config: Option<&Path>, default_config: &Path) -> D
         };
     }
 
-    if fs::read_to_string(default_config).is_err() {
+    if fs::read(default_config).is_err() {
         return DoctorCheck {
             id: "ssh.inventory",
             status: CheckStatus::Error,

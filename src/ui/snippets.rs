@@ -6,12 +6,16 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, 
 
 use crate::app::{App, SnippetFocus};
 use crate::ssh::snippets::SnippetExecStatus;
-use crate::ui::theme;
+use crate::ui::text::{truncate_end, truncate_middle, width};
+use crate::ui::{compact_bar, is_compact, theme};
 
 pub fn render_snippets(frame: &mut Frame, area: Rect, app: &mut App) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .constraints([
+            Constraint::Length(if is_compact(frame) { 1 } else { 3 }),
+            Constraint::Min(6),
+        ])
         .split(area);
 
     render_target_bar(frame, outer[0], app);
@@ -40,6 +44,28 @@ fn render_target_bar(frame: &mut Frame, area: Rect, app: &App) {
         }
     };
 
+    let scope_style = Style::default()
+        .fg(theme::bg_surface())
+        .bg(theme::accent_mauve())
+        .add_modifier(Modifier::BOLD);
+    let scope = format!(" {} ({}) ", app.snippet_scope.label(), targets.len());
+
+    if is_compact(frame) {
+        let lead = vec![
+            Span::styled(" t", theme::key_badge_style()),
+            Span::styled(" Targets: ", theme::muted_style()),
+            Span::styled(scope, scope_style),
+        ];
+        let used = Line::from(lead.clone()).width() + 2;
+        let room = (area.width as usize).saturating_sub(used);
+        let names = truncate_end(&names_preview, room).into_owned();
+        frame.render_widget(
+            Paragraph::new(compact_bar(area.width, lead, &[names])),
+            area,
+        );
+        return;
+    }
+
     let block = Block::default()
         .title(" Multi-Host Target Scope [t to cycle] ")
         .title_style(theme::muted_style())
@@ -47,13 +73,7 @@ fn render_target_bar(frame: &mut Frame, area: Rect, app: &App) {
         .border_style(theme::border_style(false));
 
     let line = Line::from(vec![
-        Span::styled(
-            format!(" {} ({}) ", app.snippet_scope.label(), targets.len()),
-            Style::default()
-                .fg(theme::bg_surface())
-                .bg(theme::accent_mauve())
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(scope, scope_style),
         Span::raw("  "),
         Span::styled(names_preview, Style::default().fg(theme::accent_teal())),
     ]);
@@ -94,26 +114,38 @@ fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
             .add_modifier(Modifier::BOLD),
     );
 
+    let highlight = if active { "▸ " } else { "  " };
+    // The command of the selected snippet is shown in full on the right.
+    let room = (area.width.saturating_sub(4)) as usize;
+    let longest = app.snippets.snippets.iter().map(|s| width(&s.name)).max();
+    let name_width = longest.unwrap_or(0).clamp(4, room.max(4));
+    let command_width = room.saturating_sub(name_width + 1);
+
     let rows: Vec<Row> = app
         .snippets
         .snippets
         .iter()
         .map(|s| {
             Row::new([
-                Cell::from(s.name.clone()).style(Style::default().fg(theme::text_primary())),
-                Cell::from(s.command.clone()).style(theme::muted_style()),
+                Cell::from(truncate_middle(&s.name, name_width).into_owned())
+                    .style(Style::default().fg(theme::text_primary())),
+                Cell::from(truncate_end(&s.command, command_width).into_owned())
+                    .style(theme::muted_style()),
             ])
         })
         .collect();
 
     let table = Table::new(
         rows,
-        [Constraint::Percentage(44), Constraint::Percentage(56)],
+        [
+            Constraint::Length(name_width as u16),
+            Constraint::Length(command_width as u16),
+        ],
     )
     .header(header)
     .block(block)
     .row_highlight_style(theme::selected_row_style(active))
-    .highlight_symbol(if active { "▸ " } else { "  " });
+    .highlight_symbol(highlight);
 
     let mut state = TableState::default();
     state.select(Some(
@@ -203,7 +235,7 @@ fn render_snippet_output(frame: &mut Frame, area: Rect, app: &App) {
                 theme::muted_style(),
             )),
             Line::from(Span::styled(
-                "  Tip: Mark multiple hosts with 'm' in [1] Hosts or filter by tag with 'g'.",
+                "  Tip: Mark multiple hosts with Space in [1] Hosts or filter by tag with 'g'.",
                 theme::muted_style(),
             )),
         ])

@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
 
-use crate::ssh::options::HostKeyPolicy;
+use crate::ssh::options::{HostKeyPolicy, NO_FORWARDS};
 
 /// Detect whether an SSH/SFTP error is an authentication failure eligible for interactive
 /// OpenSSH retry (password, passphrase, keyboard-interactive / 2FA).
@@ -136,6 +136,7 @@ pub fn run_interactive_master_auth(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    cmd.args(NO_FORWARDS);
     cmd.args([
         "-M",
         "-N",

@@ -1,10 +1,11 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::time::timeout;
+
+use crate::config::store;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snippet {
@@ -25,23 +26,12 @@ impl SnippetStore {
     }
 
     pub fn load() -> Self {
-        let path = Self::store_path();
-        if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(store) = serde_json::from_str::<Self>(&raw)
-        {
-            return store;
-        }
-        Self::default_presets()
+        store::load(&Self::store_path()).unwrap_or_else(Self::default_presets)
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        let path = Self::store_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
-        Ok(())
+        store::save::<Self>(&Self::store_path(), &json)
     }
 
     pub fn default_presets() -> Self {

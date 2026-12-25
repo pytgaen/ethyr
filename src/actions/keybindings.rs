@@ -31,6 +31,13 @@ impl KeyCombo {
                     modifiers: modifiers - KeyModifiers::SHIFT,
                 };
             }
+            if modifiers.contains(KeyModifiers::SHIFT) && c.is_ascii_lowercase() {
+                modifiers.remove(KeyModifiers::SHIFT);
+                return Self {
+                    code: KeyCode::Char(c.to_ascii_uppercase()),
+                    modifiers,
+                };
+            }
             if !c.is_ascii_control() {
                 modifiers.remove(KeyModifiers::SHIFT);
             }
@@ -107,6 +114,13 @@ impl KeyCombo {
         };
 
         Ok(Self::normalize(code, modifiers))
+    }
+
+    /// Whether this keybinding belongs to the Shift layer (uppercase letter or Shift-modified key).
+    pub fn is_shift_layer(self) -> bool {
+        self.modifiers.contains(KeyModifiers::SHIFT)
+            || matches!(self.code, KeyCode::BackTab)
+            || matches!(self.code, KeyCode::Char(c) if c.is_ascii_uppercase())
     }
 
     /// Format concisely for UI badges (Palette, Help, Footer).
@@ -280,6 +294,10 @@ impl KeyBindingMap {
         self.action_to_key.get(&id).copied()
     }
 
+    pub fn is_shift_layer(&self, id: ActionId) -> bool {
+        self.key_for(id).is_some_and(KeyCombo::is_shift_layer)
+    }
+
     pub fn label_for(&self, id: ActionId) -> String {
         self.key_for(id)
             .map(KeyCombo::display_label)
@@ -320,6 +338,16 @@ mod tests {
         // Crossterm often sets SHIFT on uppercase chars; normalization must match parsed "I".
         let evt = KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT);
         assert_eq!(KeyCombo::from_key_event(evt), upper_i);
+
+        // Under Kitty keyboard protocol without alternate key, Shift+i may arrive as ('i', SHIFT).
+        let evt_lower = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::SHIFT);
+        assert_eq!(KeyCombo::from_key_event(evt_lower), upper_i);
+
+        assert!(!lower_i.is_shift_layer());
+        assert!(upper_i.is_shift_layer());
+        assert!(!ctrl_p.is_shift_layer());
+        assert!(KeyCombo::parse("shift+enter").unwrap().is_shift_layer());
+        assert!(KeyCombo::parse("backtab").unwrap().is_shift_layer());
     }
 
     #[test]

@@ -1,7 +1,10 @@
 pub mod client;
+pub mod diff;
 pub mod editor;
+pub mod find;
 pub mod local;
 pub mod sync;
+pub mod sync_run;
 pub mod transport;
 
 use chrono::{DateTime, Local};
@@ -70,39 +73,114 @@ pub fn sort_entries(entries: &mut [FileEntry], sort: SftpSort) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreserveAttrs {
+    pub permissions: bool,
+    pub timestamps: bool,
+}
+
+impl Default for PreserveAttrs {
+    fn default() -> Self {
+        Self {
+            permissions: true,
+            timestamps: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FollowDelta {
+    Unchanged,
+    Appended { bytes: Vec<u8>, new_offset: u64 },
+    Truncated { bytes: Vec<u8>, new_offset: u64 },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransferOp {
+    #[default]
+    Copy,
+    Move,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferDirection {
     Upload,
     Download,
+    LocalLeftToRight,
+    LocalRightToLeft,
 }
 
 impl TransferDirection {
     pub fn arrow(self) -> &'static str {
-        match self {
-            Self::Upload => "↑ Upload",
-            Self::Download => "↓ Download",
+        self.arrow_for(TransferOp::Copy)
+    }
+
+    pub fn arrow_for(self, op: TransferOp) -> &'static str {
+        match (self, op) {
+            (Self::Upload, TransferOp::Copy) => "↑ Upload",
+            (Self::Download, TransferOp::Copy) => "↓ Download",
+            (Self::LocalLeftToRight, TransferOp::Copy) => "→ Copy",
+            (Self::LocalRightToLeft, TransferOp::Copy) => "← Copy",
+            (Self::Upload, TransferOp::Move) => "↑ Move",
+            (Self::Download, TransferOp::Move) => "↓ Move",
+            (Self::LocalLeftToRight, TransferOp::Move) => "→ Move",
+            (Self::LocalRightToLeft, TransferOp::Move) => "← Move",
         }
     }
+
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::LocalLeftToRight | Self::LocalRightToLeft)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileTotal {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+impl FileTotal {
+    pub fn add(&mut self, bytes: u64) {
+        self.files += 1;
+        self.bytes += bytes;
+    }
+}
+
+/// What a transfer has to copy in all, everything inside its directories included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferSize {
+    /// Directories are still being read, while the copy goes on.
+    Counting,
+    Known(FileTotal),
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
 pub struct TransferProgress {
     pub direction: TransferDirection,
+    /// The file being copied, how much of it is done and its size.
     pub file_name: String,
     pub transferred: u64,
     pub total: u64,
-    pub item_index: usize,
-    pub item_count: usize,
+    /// Files finished so far, and all the bytes copied.
+    pub copied: FileTotal,
+    pub size: TransferSize,
     pub bytes_per_sec: f64,
     pub eta_secs: Option<u64>,
 }
 
 impl TransferProgress {
+    /// How much of the whole transfer is done, 0 as long as its size is not known.
     pub fn ratio(&self) -> f64 {
-        if self.total == 0 {
-            1.0
-        } else {
-            (self.transferred as f64 / self.total as f64).clamp(0.0, 1.0)
-        }
+        let (done, all) = match self.size {
+            TransferSize::Known(size) if size.bytes > 0 => (self.copied.bytes, size.bytes),
+            TransferSize::Known(size) => (self.copied.files as u64, size.files as u64),
+            TransferSize::Counting | TransferSize::Unknown => return 0.0,
+        };
+        (done as f64 / all.max(1) as f64).clamp(0.0, 1.0)
+    }
+
+    pub fn file_ratio(&self) -> f64 {
+        (self.transferred as f64 / self.total.max(1) as f64).clamp(0.0, 1.0)
     }
 
     pub fn speed_label(&self) -> String {
@@ -198,6 +276,132 @@ pub fn parent_remote_path(dir: &str) -> String {
     }
 }
 
+/// Smart-case glob matcher supporting `*`, `?`, `[abc]`/`[!abc]`/`[a-z]`, and `{a,b}` alternatives.
+/// Patterns without uppercase characters match case-insensitively; patterns with any uppercase
+/// character match case-sensitively.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let case_sensitive = trimmed.chars().any(|c| c.is_uppercase());
+    glob_match_with_case(trimmed, text, case_sensitive)
+}
+
+pub fn glob_match_with_case(pattern: &str, text: &str, case_sensitive: bool) -> bool {
+    let alternatives = expand_braces(pattern);
+    if case_sensitive {
+        let t: Vec<char> = text.chars().collect();
+        alternatives
+            .iter()
+            .any(|alt| glob_chars(&alt.chars().collect::<Vec<_>>(), &t))
+    } else {
+        let t: Vec<char> = text.to_lowercase().chars().collect();
+        alternatives
+            .iter()
+            .any(|alt| glob_chars(&alt.to_lowercase().chars().collect::<Vec<_>>(), &t))
+    }
+}
+
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let Some(open) = pattern.find('{') else {
+        return vec![pattern.to_string()];
+    };
+    let rest = &pattern[open + 1..];
+    let Some(close_rel) = rest.find('}') else {
+        return vec![pattern.to_string()];
+    };
+    let prefix = &pattern[..open];
+    let body = &rest[..close_rel];
+    let suffix = &rest[close_rel + 1..];
+    let mut out = Vec::new();
+    for part in body.split(',') {
+        let combined = format!("{prefix}{part}{suffix}");
+        out.extend(expand_braces(&combined));
+    }
+    out
+}
+
+fn glob_chars(pat: &[char], text: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < pat.len() && pat[pi] == '?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '[' {
+            if let Some((matched, next_pi)) = match_char_class(pat, pi, text[ti]) {
+                if matched {
+                    pi = next_pi;
+                    ti += 1;
+                    continue;
+                }
+            } else if pat[pi] == text[ti] {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        } else if pi < pat.len() && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn match_char_class(pat: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    if i >= pat.len() {
+        return None;
+    }
+    let negate = pat[i] == '!' || pat[i] == '^';
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    let first = i;
+    while i < pat.len() {
+        if pat[i] == ']' && i > first {
+            return Some((if negate { !matched } else { matched }, i + 1));
+        }
+        if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            if ch >= pat[i] && ch <= pat[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == pat[i] {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +456,22 @@ mod tests {
         assert_eq!(list[1].name, "alpha");
         assert_eq!(list[2].name, "big.log");
         assert_eq!(list[3].name, "small.txt");
+    }
+
+    #[test]
+    fn glob_match_supports_wildcards_braces_classes_and_smart_case() {
+        assert!(glob_match("*.log", "app.log"));
+        assert!(glob_match("*.log", "APP.LOG")); // smart-case: lowercase pattern is case-insensitive
+        assert!(!glob_match("*.LOG", "app.log")); // uppercase in pattern -> case-sensitive
+        assert!(glob_match("*.LOG", "app.LOG"));
+        assert!(glob_match("*.{yml,yaml}", "docker-compose.yaml"));
+        assert!(glob_match("*.{yml,yaml}", "ci.yml"));
+        assert!(!glob_match("*.{yml,yaml}", "ci.toml"));
+        assert!(glob_match("file_?.txt", "file_1.txt"));
+        assert!(!glob_match("file_?.txt", "file_12.txt"));
+        assert!(glob_match("log_[0-9].txt", "log_7.txt"));
+        assert!(!glob_match("log_[!0-9].txt", "log_7.txt"));
+        assert!(glob_match("log_[!0-9].txt", "log_a.txt"));
+        assert!(!glob_match("", "anything"));
     }
 }

@@ -1,0 +1,838 @@
+//! Tests of [`RemoteSftpClient`] against an in-process SFTP server that behaves like OpenSSH's.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+};
+use russh_sftp::server::{Handler, StatusReply};
+use tokio::sync::mpsc;
+
+use super::*;
+
+/// Faults a test can switch on while the client is connected.
+#[derive(Default)]
+struct Faults {
+    disk_full: AtomicBool,
+    chmod_refused: AtomicBool,
+    dates_refused: AtomicBool,
+}
+
+enum Node {
+    File(fs::File),
+    Dir { path: PathBuf, listed: bool },
+}
+
+/// The behaviours of `sftp-server` that matter here: opening without `CREATE` fails on a missing
+/// file, the mode given to `open` goes through the umask, and `RENAME` never overwrites.
+struct OpenSshLike {
+    home: PathBuf,
+    faults: Arc<Faults>,
+    nodes: HashMap<String, Node>,
+    next: u32,
+}
+
+type Reply<T> = Result<T, StatusReply>;
+
+fn io_status(err: std::io::Error) -> StatusReply {
+    let code = match err.kind() {
+        ErrorKind::NotFound => StatusCode::NoSuchFile,
+        ErrorKind::PermissionDenied => StatusCode::PermissionDenied,
+        _ => StatusCode::Failure,
+    };
+    code.with_message(err.to_string())
+}
+
+fn ok(id: u32) -> Status {
+    Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: "Success".into(),
+        language_tag: String::new(),
+    }
+}
+
+fn attrs_of(meta: &fs::Metadata) -> FileAttributes {
+    FileAttributes {
+        size: Some(meta.len()),
+        uid: Some(meta.uid()),
+        gid: Some(meta.gid()),
+        permissions: Some(meta.mode()),
+        atime: Some(meta.atime() as u32),
+        mtime: Some(meta.mtime() as u32),
+        ..FileAttributes::empty()
+    }
+}
+
+impl OpenSshLike {
+    fn add(&mut self, node: Node) -> String {
+        self.next += 1;
+        let handle = self.next.to_string();
+        self.nodes.insert(handle.clone(), node);
+        handle
+    }
+
+    fn file(&mut self, handle: &str) -> Reply<&mut fs::File> {
+        match self.nodes.get_mut(handle) {
+            Some(Node::File(f)) => Ok(f),
+            _ => Err(StatusCode::Failure.into()),
+        }
+    }
+
+    fn apply(&self, file: &fs::File, attrs: &FileAttributes) -> Reply<()> {
+        if let Some(mode) = attrs.permissions {
+            if self.faults.chmod_refused.load(Ordering::Relaxed) {
+                return Err(StatusCode::PermissionDenied.into());
+            }
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(io_status)?;
+        }
+        if let Some(mtime) = attrs.mtime {
+            if self.faults.dates_refused.load(Ordering::Relaxed) {
+                return Err(StatusCode::PermissionDenied.into());
+            }
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(mtime.into()))
+                .map_err(io_status)?;
+        }
+        Ok(())
+    }
+}
+
+impl Handler for OpenSshLike {
+    type Error = StatusReply;
+
+    fn unimplemented(&self) -> StatusReply {
+        StatusCode::OpUnsupported.into()
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: String,
+        pflags: OpenFlags,
+        attrs: FileAttributes,
+    ) -> Reply<Handle> {
+        let file = fs::OpenOptions::from(pflags)
+            .mode(attrs.permissions.unwrap_or(0o666) & 0o7777)
+            .open(filename)
+            .map_err(io_status)?;
+        let handle = self.add(Node::File(file));
+        Ok(Handle { id, handle })
+    }
+
+    async fn close(&mut self, id: u32, handle: String) -> Reply<Status> {
+        self.nodes.remove(&handle);
+        Ok(ok(id))
+    }
+
+    async fn read(&mut self, id: u32, handle: String, offset: u64, len: u32) -> Reply<Data> {
+        let file = self.file(&handle)?;
+        let mut data = vec![0; len as usize];
+        file.seek(SeekFrom::Start(offset)).map_err(io_status)?;
+        let n = file.read(&mut data).map_err(io_status)?;
+        if n == 0 {
+            return Err(StatusCode::Eof.into());
+        }
+        data.truncate(n);
+        Ok(Data { id, data })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Reply<Status> {
+        if self.faults.disk_full.load(Ordering::Relaxed) {
+            return Err(StatusCode::Failure.with_message("No space left on device"));
+        }
+        let file = self.file(&handle)?;
+        file.seek(SeekFrom::Start(offset)).map_err(io_status)?;
+        file.write_all(&data).map_err(io_status)?;
+        Ok(ok(id))
+    }
+
+    async fn stat(&mut self, id: u32, path: String) -> Reply<Attrs> {
+        let attrs = attrs_of(&fs::metadata(path).map_err(io_status)?);
+        Ok(Attrs { id, attrs })
+    }
+
+    async fn lstat(&mut self, id: u32, path: String) -> Reply<Attrs> {
+        let attrs = attrs_of(&fs::symlink_metadata(path).map_err(io_status)?);
+        Ok(Attrs { id, attrs })
+    }
+
+    async fn fstat(&mut self, id: u32, handle: String) -> Reply<Attrs> {
+        let attrs = attrs_of(&self.file(&handle)?.metadata().map_err(io_status)?);
+        Ok(Attrs { id, attrs })
+    }
+
+    async fn setstat(&mut self, id: u32, path: String, attrs: FileAttributes) -> Reply<Status> {
+        self.apply(&fs::File::open(path).map_err(io_status)?, &attrs)?;
+        Ok(ok(id))
+    }
+
+    async fn fsetstat(&mut self, id: u32, handle: String, attrs: FileAttributes) -> Reply<Status> {
+        let file = self.file(&handle)?.try_clone().map_err(io_status)?;
+        self.apply(&file, &attrs)?;
+        Ok(ok(id))
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Reply<Handle> {
+        fs::read_dir(&path).map_err(io_status)?;
+        let handle = self.add(Node::Dir {
+            path: path.into(),
+            listed: false,
+        });
+        Ok(Handle { id, handle })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: String) -> Reply<Name> {
+        let Some(Node::Dir { path, listed }) = self.nodes.get_mut(&handle) else {
+            return Err(StatusCode::Failure.into());
+        };
+        if std::mem::replace(listed, true) {
+            return Err(StatusCode::Eof.into());
+        }
+        let mut names = vec![".".to_string(), "..".to_string()];
+        for entry in fs::read_dir(&*path).map_err(io_status)? {
+            names.push(entry.map_err(io_status)?.file_name().into_string().unwrap());
+        }
+        let mut files = Vec::new();
+        for name in names {
+            let meta = fs::symlink_metadata(path.join(&name)).map_err(io_status)?;
+            files.push(File::new(name, attrs_of(&meta)));
+        }
+        Ok(Name { id, files })
+    }
+
+    async fn remove(&mut self, id: u32, filename: String) -> Reply<Status> {
+        fs::remove_file(filename).map_err(io_status)?;
+        Ok(ok(id))
+    }
+
+    async fn mkdir(&mut self, id: u32, path: String, _attrs: FileAttributes) -> Reply<Status> {
+        fs::DirBuilder::new()
+            .mode(0o777)
+            .create(path)
+            .map_err(io_status)?;
+        Ok(ok(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Reply<Status> {
+        fs::remove_dir(path).map_err(io_status)?;
+        Ok(ok(id))
+    }
+
+    async fn realpath(&mut self, id: u32, path: String) -> Reply<Name> {
+        let real = fs::canonicalize(self.home.join(path)).map_err(io_status)?;
+        Ok(Name {
+            id,
+            files: vec![File::dummy(real.to_str().unwrap())],
+        })
+    }
+
+    async fn rename(&mut self, id: u32, oldpath: String, newpath: String) -> Reply<Status> {
+        if fs::symlink_metadata(&newpath).is_ok() {
+            return Err(StatusCode::Failure.into());
+        }
+        fs::rename(oldpath, newpath).map_err(io_status)?;
+        Ok(ok(id))
+    }
+}
+
+struct Bench {
+    _tmp: tempfile::TempDir,
+    remote: PathBuf,
+    local: PathBuf,
+    faults: Arc<Faults>,
+    client: RemoteSftpClient,
+}
+
+impl Bench {
+    async fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (remote, local) = (root.join("remote"), root.join("local"));
+        fs::create_dir(&remote).unwrap();
+        fs::create_dir(&local).unwrap();
+        let faults = Arc::new(Faults::default());
+        let (ours, theirs) = tokio::io::duplex(256 * 1024);
+        russh_sftp::server::run(
+            theirs,
+            OpenSshLike {
+                home: remote.clone(),
+                faults: Arc::clone(&faults),
+                nodes: HashMap::new(),
+                next: 0,
+            },
+        )
+        .await;
+        let client = RemoteSftpClient::from_stream("bench", ours).await.unwrap();
+        Self {
+            _tmp: tmp,
+            remote,
+            local,
+            faults,
+            client,
+        }
+    }
+
+    fn rpath(&self, name: &str) -> String {
+        self.remote.join(name).to_str().unwrap().to_string()
+    }
+
+    async fn upload(&self, name: &str) -> anyhow::Result<Vec<String>> {
+        let batch = TransferBatch::new(TransferDirection::Upload, Arc::default(), |_| {});
+        self.upload_batch(name, &batch).await
+    }
+
+    async fn upload_batch(&self, name: &str, batch: &TransferBatch) -> anyhow::Result<Vec<String>> {
+        let mut items = crate::sftp::local::list_dir(&self.local, true, SftpSort::Name)?;
+        items.retain(|e| e.name == name);
+        assert_eq!(items.len(), 1, "{name}");
+        self.client
+            .upload(&items, self.remote.to_str().unwrap(), batch)
+            .await
+    }
+
+    /// Download `name`, cancelling as soon as the first bytes arrive when `cancel` is set.
+    async fn download(&self, name: &str, cancel: bool) -> anyhow::Result<Vec<String>> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let batch = TransferBatch::new(TransferDirection::Download, Arc::clone(&flag), move |p| {
+            if cancel && p.transferred > 0 {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+        self.download_batch(name, &batch).await
+    }
+
+    async fn download_batch(
+        &self,
+        name: &str,
+        batch: &TransferBatch,
+    ) -> anyhow::Result<Vec<String>> {
+        let items = self.remote_items(name).await;
+        self.client.download(&items, &self.local, batch).await
+    }
+
+    async fn remote_items(&self, name: &str) -> Vec<FileEntry> {
+        let dir = self.remote.to_str().unwrap();
+        let mut items = self
+            .client
+            .list_dir(dir, true, SftpSort::Name)
+            .await
+            .unwrap();
+        items.retain(|e| e.name == name);
+        assert_eq!(items.len(), 1, "{name}");
+        items
+    }
+}
+
+fn put(path: &Path, content: &str, mode: u32) {
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `mode` minus the umask of this process.
+fn masked(mode: u32) -> u32 {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&probe)
+        .unwrap();
+    mode_of(&probe)
+}
+
+#[tokio::test]
+async fn removing_a_link_never_touches_what_it_points_to() {
+    let b = Bench::new().await;
+    fs::create_dir_all(b.remote.join("releases/42")).unwrap();
+    put(&b.remote.join("releases/42/app.jar"), "jar", 0o644);
+    symlink("releases/42", b.remote.join("current")).unwrap();
+    symlink("gone", b.remote.join("dangling")).unwrap();
+
+    b.client.remove(&b.rpath("current")).await.unwrap();
+    b.client.remove(&b.rpath("dangling")).await.unwrap();
+    assert_eq!(names(&b.remote), ["releases"]);
+    assert_eq!(names(&b.remote.join("releases/42")), ["app.jar"]);
+
+    // A real directory goes away as a whole, links inside it included, their targets excluded.
+    fs::create_dir(b.remote.join("old")).unwrap();
+    put(&b.remote.join("old/file"), "x", 0o644);
+    symlink("../releases/42", b.remote.join("old/link")).unwrap();
+    b.client.remove(&b.rpath("old")).await.unwrap();
+    assert_eq!(names(&b.remote), ["releases"]);
+    assert_eq!(names(&b.remote.join("releases/42")), ["app.jar"]);
+
+    assert!(b.client.remove(&b.rpath("missing")).await.is_err());
+}
+
+#[tokio::test]
+async fn creates_and_overwrites_remote_files() {
+    let b = Bench::new().await;
+    b.client.create_empty_file(&b.rpath("empty")).await.unwrap();
+    assert_eq!(fs::read(b.remote.join("empty")).unwrap(), b"");
+    let err = b.client.create_empty_file(&b.rpath("empty")).await;
+    assert!(err.unwrap_err().to_string().contains("already exists"));
+
+    b.client
+        .write_bytes(&b.rpath("new.conf"), b"one")
+        .await
+        .unwrap();
+    assert_eq!(mode_of(&b.remote.join("new.conf")), masked(0o666));
+    b.client
+        .write_bytes(&b.rpath("new.conf"), b"two, longer")
+        .await
+        .unwrap();
+    assert_eq!(fs::read(b.remote.join("new.conf")).unwrap(), b"two, longer");
+    assert_eq!(names(&b.remote), ["empty", "new.conf"]);
+}
+
+#[tokio::test]
+async fn failed_writes_are_reported_and_leave_the_original() {
+    let b = Bench::new().await;
+    put(&b.remote.join("app.conf"), "original", 0o640);
+    put(&b.local.join("app.conf"), "replacement", 0o644);
+
+    b.faults.disk_full.store(true, Ordering::Relaxed);
+    let err = b.client.write_bytes(&b.rpath("app.conf"), b"edited").await;
+    assert!(format!("{:#}", err.unwrap_err()).contains("No space left"));
+    assert!(b.upload("app.conf").await.is_err());
+    b.faults.disk_full.store(false, Ordering::Relaxed);
+
+    // Without its permissions a private file could become readable: refuse instead.
+    b.faults.chmod_refused.store(true, Ordering::Relaxed);
+    let err = b.upload("app.conf").await.unwrap_err();
+    assert!(format!("{err:#}").contains("permissions"), "{err:#}");
+
+    assert_eq!(fs::read(b.remote.join("app.conf")).unwrap(), b"original");
+    assert_eq!(mode_of(&b.remote.join("app.conf")), 0o640);
+    assert_eq!(names(&b.remote), ["app.conf"]);
+
+    fs::create_dir(b.local.join("app")).unwrap();
+    fs::create_dir(b.remote.join("dir")).unwrap();
+    put(&b.local.join("dir"), "a file", 0o644);
+    assert!(b.upload("dir").await.is_err());
+    assert_eq!(names(&b.remote), ["app.conf", "dir"]);
+}
+
+#[tokio::test]
+async fn transfers_keep_permissions() {
+    let b = Bench::new().await;
+    // New files take the mode of the source, minus the umask.
+    put(&b.local.join("deploy.sh"), "up", 0o755);
+    put(&b.local.join("id_key"), "up", 0o600);
+    put(&b.remote.join("secret.env"), "down", 0o600);
+    put(&b.remote.join("tool"), "down", 0o755);
+    b.upload("deploy.sh").await.unwrap();
+    b.upload("id_key").await.unwrap();
+    b.download("secret.env", false).await.unwrap();
+    b.download("tool", false).await.unwrap();
+    assert_eq!(mode_of(&b.remote.join("deploy.sh")), masked(0o755));
+    assert_eq!(mode_of(&b.remote.join("id_key")), 0o600);
+    assert_eq!(mode_of(&b.local.join("secret.env")), 0o600);
+    assert_eq!(mode_of(&b.local.join("tool")), masked(0o755));
+
+    // Existing files keep their own.
+    put(&b.local.join("kept"), "from local", 0o644);
+    put(&b.remote.join("kept"), "from remote", 0o4750);
+    b.upload("kept").await.unwrap();
+    assert_eq!(fs::read(b.remote.join("kept")).unwrap(), b"from local");
+    assert_eq!(mode_of(&b.remote.join("kept")), 0o4750);
+    b.client
+        .write_bytes(&b.rpath("kept"), b"edited")
+        .await
+        .unwrap();
+    assert_eq!(mode_of(&b.remote.join("kept")), 0o4750);
+    put(&b.local.join("kept"), "old", 0o600);
+    b.download("kept", false).await.unwrap();
+    assert_eq!(fs::read(b.local.join("kept")).unwrap(), b"edited");
+    assert_eq!(mode_of(&b.local.join("kept")), 0o600);
+}
+
+#[tokio::test]
+async fn transfers_keep_dates() {
+    let old = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let set = |path: &Path, date| fs::File::open(path).unwrap().set_modified(date).unwrap();
+    let date = |path: PathBuf| fs::metadata(path).unwrap().modified().unwrap();
+    let copied = ["tree", "tree/sub", "tree/sub/file"];
+
+    let b = Bench::new().await;
+    for (from, to) in [(&b.local, &b.remote), (&b.remote, &b.local)] {
+        let _ = fs::remove_dir_all(to.join("tree"));
+        fs::create_dir_all(from.join("tree/sub")).unwrap();
+        put(&from.join("tree/sub/file"), "content", 0o644);
+        for path in copied.iter().rev() {
+            set(&from.join(path), old);
+        }
+        // The second time, everything is already there.
+        for _ in 0..2 {
+            if from == &b.local {
+                b.upload("tree").await.unwrap();
+            } else {
+                b.download("tree", false).await.unwrap();
+            }
+            for path in copied {
+                assert_eq!(date(to.join(path)), old, "{path} in {}", to.display());
+            }
+        }
+    }
+
+    // An edited file is a new version, not a copy.
+    b.client
+        .write_bytes(&b.rpath("tree/sub/file"), b"edited")
+        .await
+        .unwrap();
+    assert!(date(b.remote.join("tree/sub/file")) > old);
+
+    // A server that refuses to change dates still gets the files.
+    b.faults.dates_refused.store(true, Ordering::Relaxed);
+    put(&b.local.join("plain"), "content", 0o644);
+    set(&b.local.join("plain"), old);
+    b.upload("plain").await.unwrap();
+    assert_eq!(fs::read(b.remote.join("plain")).unwrap(), b"content");
+    assert!(date(b.remote.join("plain")) > old);
+}
+
+#[tokio::test]
+async fn directory_transfers_keep_private_directories_private() {
+    let b = Bench::new().await;
+    for root in [&b.local, &b.remote] {
+        let name = if root == &b.local { "up" } else { "down" };
+        fs::create_dir_all(root.join(name).join("keys")).unwrap();
+        put(&root.join(name).join("keys/id"), "k", 0o600);
+        fs::set_permissions(
+            root.join(name).join("keys"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    b.upload("up").await.unwrap();
+    b.download("down", false).await.unwrap();
+    assert_eq!(mode_of(&b.remote.join("up/keys")), 0o700);
+    assert_eq!(mode_of(&b.remote.join("up/keys/id")), 0o600);
+    assert_eq!(mode_of(&b.local.join("down/keys")), 0o700);
+    assert_eq!(mode_of(&b.local.join("down/keys/id")), 0o600);
+
+    // Uploading again into directories that already exist is fine.
+    b.upload("up").await.unwrap();
+}
+
+#[tokio::test]
+async fn writes_go_through_symlinks() {
+    let b = Bench::new().await;
+    for root in [&b.local, &b.remote] {
+        fs::create_dir(root.join("shared")).unwrap();
+        put(&root.join("shared/app.conf"), "old", 0o640);
+        symlink("shared/app.conf", root.join("app.conf")).unwrap();
+    }
+    let remote_real = b.remote.join("shared/app.conf");
+
+    b.client
+        .write_bytes(&b.rpath("app.conf"), b"edited")
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&remote_real).unwrap(), b"edited");
+
+    b.download("app.conf", false).await.unwrap();
+    assert_eq!(
+        fs::read(b.local.join("shared/app.conf")).unwrap(),
+        b"edited"
+    );
+
+    fs::write(b.local.join("shared/app.conf"), "sent back").unwrap();
+    b.upload("app.conf").await.unwrap();
+    assert_eq!(fs::read(&remote_real).unwrap(), b"sent back");
+
+    for root in [&b.local, &b.remote] {
+        assert!(root.join("app.conf").is_symlink());
+        assert_eq!(mode_of(&root.join("shared/app.conf")), 0o640);
+        assert_eq!(names(root), ["app.conf", "shared"]);
+        assert_eq!(names(&root.join("shared")), ["app.conf"]);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_download_leaves_the_destination_and_no_staging_file() {
+    let b = Bench::new().await;
+    put(&b.remote.join("dump.sql"), &"x".repeat(4 << 20), 0o644);
+    put(&b.local.join("dump.sql"), "previous dump", 0o644);
+
+    let err = b.download("dump.sql", true).await.unwrap_err();
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    assert_eq!(
+        fs::read(b.local.join("dump.sql")).unwrap(),
+        b"previous dump"
+    );
+    assert_eq!(names(&b.local), ["dump.sql"]);
+}
+
+/// `tree/{a.txt,sub/b.txt}` with links to `tree` itself, to its own directory and to a sibling.
+fn tree_with_loops(root: &Path) {
+    fs::create_dir_all(root.join("tree/sub")).unwrap();
+    put(&root.join("tree/a.txt"), "a", 0o644);
+    put(&root.join("tree/sub/b.txt"), "b", 0o644);
+    symlink(".", root.join("tree/here")).unwrap();
+    symlink("../../tree", root.join("tree/sub/top")).unwrap();
+    symlink("sub", root.join("tree/twin")).unwrap();
+}
+
+fn assert_tree_copied_once(root: &Path, mut skipped: Vec<String>) {
+    let tree = root.join("tree");
+    assert_eq!(names(&tree), ["a.txt", "sub", "twin"]);
+    // A link to a directory that is not a parent is still followed.
+    assert_eq!(names(&tree.join("twin")), ["b.txt"]);
+    assert_eq!(names(&tree.join("sub")), ["b.txt"]);
+    skipped.sort();
+    let ends: Vec<bool> = ["tree/here", "tree/sub/top", "tree/twin/top"]
+        .iter()
+        .zip(&skipped)
+        .map(|(end, path)| path.ends_with(end))
+        .collect();
+    assert_eq!(ends, [true; 3], "{skipped:?}");
+    assert_eq!(skipped.len(), 3, "{skipped:?}");
+}
+
+#[tokio::test]
+async fn links_back_to_a_parent_directory_are_left_out() {
+    let b = Bench::new().await;
+    tree_with_loops(&b.remote);
+    let skipped = b.download("tree", false).await.unwrap();
+    assert_tree_copied_once(&b.local, skipped);
+
+    let b = Bench::new().await;
+    tree_with_loops(&b.local);
+    let skipped = b.upload("tree").await.unwrap();
+    assert_tree_copied_once(&b.remote, skipped);
+}
+
+#[tokio::test]
+async fn progress_covers_the_whole_tree() {
+    for direction in [TransferDirection::Download, TransferDirection::Upload] {
+        let b = Bench::new().await;
+        let source = match direction {
+            TransferDirection::Download => &b.remote,
+            TransferDirection::Upload => &b.local,
+            _ => unreachable!(),
+        };
+        tree_with_loops(source);
+        put(&source.join("tree/big"), &"x".repeat(300_000), 0o644);
+        symlink("big", source.join("tree/link")).unwrap();
+        // a.txt, b.txt twice (`twin` is copied), big, and the file behind `link`.
+        let all = FileTotal {
+            files: 5,
+            bytes: 600_003,
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<TransferProgress>();
+        let batch = TransferBatch::new(direction, Arc::default(), move |p| {
+            let _ = tx.send(p);
+        });
+        match direction {
+            TransferDirection::Download => {
+                let items = b.remote_items("tree").await;
+                assert_eq!(b.client.count_remote(&items).await.unwrap(), all);
+                b.download_batch("tree", &batch).await.unwrap();
+            }
+            TransferDirection::Upload => {
+                b.upload_batch("tree", &batch).await.unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(batch.copied(), all);
+        assert_eq!(batch.size.get(), Some(&TransferSize::Known(all)));
+
+        // It only ever goes forward, from one file to the next.
+        let mut last = (FileTotal::default(), 0.0);
+        while let Ok(p) = rx.try_recv() {
+            assert!(p.copied.files >= last.0.files && p.copied.bytes >= last.0.bytes);
+            assert!(p.ratio() >= last.1, "{p:?}");
+            last = (p.copied, p.ratio());
+        }
+        assert_eq!(last, (FileTotal { files: 4, ..all }, 1.0));
+    }
+}
+
+#[tokio::test]
+async fn the_size_of_plain_files_is_known_from_the_start() {
+    let b = Bench::new().await;
+    put(&b.remote.join("dump.sql"), &"x".repeat(100_000), 0o644);
+    let (tx, mut rx) = mpsc::unbounded_channel::<TransferProgress>();
+    let batch = TransferBatch::new(TransferDirection::Download, Arc::default(), move |p| {
+        let _ = tx.send(p);
+    });
+    b.download_batch("dump.sql", &batch).await.unwrap();
+    let first = rx.try_recv().unwrap();
+    let size = FileTotal {
+        files: 1,
+        bytes: 100_000,
+    };
+    assert_eq!(
+        (first.transferred, first.size),
+        (0, TransferSize::Known(size))
+    );
+}
+
+#[tokio::test]
+async fn a_lost_connection_ends_the_request_in_flight() {
+    let b = Bench::new().await;
+    let (ours, mut near) = tokio::io::duplex(64 * 1024);
+    let (mut far, theirs) = tokio::io::duplex(64 * 1024);
+    russh_sftp::server::run(
+        theirs,
+        OpenSshLike {
+            home: b.remote.clone(),
+            faults: Arc::clone(&b.faults),
+            nodes: HashMap::new(),
+            next: 0,
+        },
+    )
+    .await;
+    let (freeze, frozen) = tokio::sync::oneshot::channel::<()>();
+    let (cut, cut_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+            _ = frozen => {}
+        }
+        // The network is gone but `ssh` has not noticed yet: nothing moves, nothing closes.
+        let _ = cut_rx.await;
+        drop((near, far));
+    });
+    let client = RemoteSftpClient::from_stream("web", ours).await.unwrap();
+    let dir = b.remote.to_str().unwrap().to_string();
+    client.list_dir(&dir, true, SftpSort::Name).await.unwrap();
+    assert!(client.is_connected());
+
+    freeze.send(()).unwrap();
+    let pending = tokio::spawn({
+        let (client, dir) = (client.clone(), dir.clone());
+        async move { client.list_dir(&dir, true, SftpSort::Name).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!pending.is_finished());
+
+    cut.send(()).unwrap();
+    let err = timeout(Duration::from_secs(3), pending)
+        .await
+        .expect("still waiting for a reply that cannot come")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("'web' lost"), "{err}");
+    assert!(!client.is_connected());
+
+    // Later requests say the same, at once.
+    let err = timeout(Duration::from_secs(1), client.mkdir("/x"))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("'web' lost"), "{err}");
+}
+
+#[tokio::test]
+async fn a_connection_lives_as_long_as_its_last_user() {
+    let b = Bench::new().await;
+    let link = b.client.link();
+    let transfer = b.client.clone();
+    drop(b.client);
+    assert!(transfer.is_connected());
+    transfer
+        .list_dir(b.remote.to_str().unwrap(), true, SftpSort::Name)
+        .await
+        .unwrap();
+    drop(transfer);
+    timeout(Duration::from_secs(3), link.lost())
+        .await
+        .expect("the connection outlived every user");
+}
+
+#[tokio::test]
+async fn dropped_download_removes_its_staging_file() {
+    let b = Bench::new().await;
+    put(&b.remote.join("dump.sql"), &"x".repeat(4 << 20), 0o644);
+    let (tx, mut rx) = mpsc::unbounded_channel::<TransferProgress>();
+    let ctx = TransferBatch::new(TransferDirection::Download, Arc::default(), move |p| {
+        let _ = tx.send(p);
+    });
+    let (remote, local) = (b.rpath("dump.sql"), b.local.join("dump.sql"));
+
+    tokio::select! {
+        biased;
+        () = async { while rx.recv().await.is_some_and(|p| p.transferred == 0) {} } => {}
+        res = b.client.download_file(&remote, &local, &ctx) => panic!("not interrupted: {res:?}"),
+    }
+    assert!(names(&b.local).is_empty(), "{:?}", names(&b.local));
+}
+
+#[tokio::test]
+async fn saving_an_edit_detects_concurrent_changes() {
+    let b = Bench::new().await;
+    let path = b.rpath("app.conf");
+    let save = async |data: &[u8], baseline: Option<&[u8]>| {
+        b.client.save_edit(&path, data, baseline, 1024).await
+    };
+
+    // A file that did not exist when the editor was opened.
+    assert_eq!(b.client.read_for_edit(&path, 1024).await.unwrap(), None);
+    assert_eq!(save(b"mine", None).await.unwrap(), EditSave::Saved);
+    assert_eq!(
+        save(b"mine again", None).await.unwrap(),
+        EditSave::Conflict(Some(b"mine".to_vec()))
+    );
+
+    // Same length and possibly same timestamp: only the content tells.
+    fs::write(b.remote.join("app.conf"), "them").unwrap();
+    assert_eq!(
+        save(b"edit", Some(b"mine")).await.unwrap(),
+        EditSave::Conflict(Some(b"them".to_vec()))
+    );
+    assert_eq!(fs::read(b.remote.join("app.conf")).unwrap(), b"them");
+    assert_eq!(save(b"edit", Some(b"them")).await.unwrap(), EditSave::Saved);
+
+    fs::remove_file(b.remote.join("app.conf")).unwrap();
+    assert_eq!(
+        save(b"more", Some(b"edit")).await.unwrap(),
+        EditSave::Conflict(None)
+    );
+    assert!(!b.remote.join("app.conf").exists());
+}
+
+#[test]
+fn remote_and_local_temp_paths_live_in_destination_parent_dir() {
+    let lp = local_temp_path_for(Path::new("/tmp/work/app.conf"));
+    assert_eq!(lp.parent().unwrap(), Path::new("/tmp/work"));
+    assert!(
+        lp.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".ethyr-dl-app.conf-")
+    );
+
+    let rp = remote_temp_path_for("/srv/app/config.yaml", "ul");
+    assert!(rp.starts_with("/srv/app/.ethyr-ul-config.yaml-"));
+    assert!(rp.ends_with(".tmp"));
+}

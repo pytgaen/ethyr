@@ -61,7 +61,7 @@ pub fn build_remote_attach_cmd(session: &str, landing_dir: Option<&str>) -> Stri
     }
 }
 
-use crate::ssh::options::{HostKeyPolicy, enrich_host_key_error};
+use crate::ssh::options::{HostKeyPolicy, NO_FORWARDS, enrich_host_key_error};
 
 /// Build an `ssh` command string suitable for passing to local `tmux new-window` / `split-window`.
 pub fn build_ssh_shell_command(
@@ -98,6 +98,7 @@ pub async fn list_remote_sessions(
         cmd.arg("-F").arg(cfg);
     }
     let remote_cmd = "if ! command -v tmux >/dev/null 2>&1; then echo '__NO_TMUX__'; exit 0; fi; tmux list-sessions -F '#{session_name}|#{session_windows}|#{session_attached}|#{session_activity}' 2>/dev/null || true";
+    cmd.args(NO_FORWARDS);
     cmd.args([
         "-T",
         "-o",
@@ -176,6 +177,7 @@ pub async fn kill_remote_session(
         cmd.arg("-F").arg(cfg);
     }
     let remote_cmd = format!("tmux kill-session -t {}", shell_quote(session_name));
+    cmd.args(NO_FORWARDS);
     cmd.args([
         "-T",
         "-o",
@@ -224,6 +226,7 @@ pub async fn rename_remote_session(
         shell_quote(old_name),
         shell_quote(new_name)
     );
+    cmd.args(NO_FORWARDS);
     cmd.args([
         "-T",
         "-o",
@@ -255,17 +258,15 @@ pub async fn rename_remote_session(
     }
 }
 
-/// Hand off the current terminal directly to `ssh -t <target> "tmux new-session -A -s <session>"`.
-///
-/// On Unix, replaces the `ethyr` process via `exec(2)` so `ethyr` exits completely.
-pub fn exec_interactive_remote_attach(
+/// Command attaching to a remote tmux session: `ssh -t <target> "tmux new-session -A -s <session>"`.
+pub fn remote_attach_command(
     config_path: Option<&Path>,
     ssh_target: &str,
     session_name: &str,
     host_key_policy: HostKeyPolicy,
     landing_dir: Option<&str>,
     has_remote_command: bool,
-) -> anyhow::Result<()> {
+) -> StdCommand {
     let mut cmd = StdCommand::new("ssh");
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
@@ -289,26 +290,7 @@ pub fn exec_interactive_remote_attach(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        Err(anyhow::Error::new(err).context(format!(
-            "Failed to launch ssh+tmux attach for '{ssh_target}'"
-        )))
-    }
-
-    #[cfg(not(unix))]
-    {
-        let status = cmd
-            .status()
-            .with_context(|| format!("Failed to launch ssh+tmux attach for '{ssh_target}'"))?;
-        if !status.success() {
-            std::process::exit(status.code().unwrap_or(1));
-        }
-        Ok(())
-    }
+    cmd
 }
 
 /// Open an SSH (or SSH+remote tmux) session in a new local `tmux` window.
@@ -367,7 +349,8 @@ pub fn open_in_local_tmux_split(
 /// Open a multi-host local `tmux` cluster (1 SSH pane per host, tiled layout, optional synchronize-panes).
 ///
 /// - If already inside local `tmux`: opens a new window in the current tmux session.
-/// - If outside local `tmux` (e.g. invoked from CLI): creates a new tmux session and attaches to it.
+/// - If outside local `tmux` (e.g. invoked from CLI): creates a new tmux session and returns the
+///   command attaching to it.
 pub fn open_local_tmux_cluster(
     config_path: Option<&Path>,
     window_name: &str,
@@ -375,7 +358,7 @@ pub fn open_local_tmux_cluster(
     remote_tmux_session: Option<&str>,
     synchronize_panes: bool,
     host_key_policy: HostKeyPolicy,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<StdCommand>> {
     if targets.is_empty() {
         bail!("No target hosts for tmux cluster");
     }
@@ -468,34 +451,17 @@ pub fn open_local_tmux_cluster(
             .status();
     }
 
-    if !inside_tmux {
-        let session_part = target_window.split(':').next().unwrap_or(&target_window);
-        let mut cmd = StdCommand::new("tmux");
-        cmd.args(["attach-session", "-t", session_part])
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            let err = cmd.exec();
-            return Err(anyhow::Error::new(err)
-                .context("Failed to attach to newly created tmux cluster session"));
-        }
-
-        #[cfg(not(unix))]
-        {
-            let status = cmd
-                .status()
-                .context("Failed to attach to newly created tmux cluster session")?;
-            if !status.success() {
-                bail!("tmux attach-session exited with {status}");
-            }
-        }
+    if inside_tmux {
+        return Ok(None);
     }
-
-    Ok(())
+    let session_part = target_window.split(':').next().unwrap_or(&target_window);
+    let mut attach = StdCommand::new("tmux");
+    attach
+        .args(["attach-session", "-t", session_part])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    Ok(Some(attach))
 }
 
 #[cfg(test)]

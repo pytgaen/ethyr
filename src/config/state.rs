@@ -1,33 +1,29 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::PathBuf;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use super::store;
 use crate::ssh::options::HostKeyPolicy;
 use crate::ssh::route::RoutePolicy;
 use crate::ui::theme::ThemeName;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LocalState {
     pub pinned: HashSet<String>,
     /// Unix timestamp (seconds) of the last connection per host alias.
     pub last_connected: HashMap<String, i64>,
     /// Global default route policy for dual-route (config + Tailscale) hosts.
-    #[serde(default)]
     pub route_policy: RoutePolicy,
     /// Per-host explicit route policy overrides (keyed by host alias).
-    #[serde(default)]
     pub host_route_policies: HashMap<String, RoutePolicy>,
     /// OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`).
-    #[serde(default)]
     pub host_key_checking: HostKeyPolicy,
     /// Active TUI color theme (`catppuccin`, `tokyo-night`, `gruvbox`, `nord`, `dracula`).
-    #[serde(default)]
     pub theme: ThemeName,
     /// Hide Git forge hosts (`User git`, e.g. github.com/gitlab.com) in the Hosts table.
-    #[serde(default)]
     pub hide_git_hosts: bool,
 }
 
@@ -48,12 +44,7 @@ impl LocalState {
 
     pub fn load_with_presence() -> (Self, StatePresence) {
         let path = Self::state_path();
-        let Ok(raw) = fs::read_to_string(path) else {
-            return (Self::default(), StatePresence::default());
-        };
-        let presence = serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
+        let presence = store::load::<serde_json::Map<String, serde_json::Value>>(&path)
             .map(|obj| StatePresence {
                 route_policy: obj.contains_key("route_policy"),
                 host_key_checking: obj.contains_key("host_key_checking"),
@@ -61,17 +52,13 @@ impl LocalState {
                 hide_git_hosts: obj.contains_key("hide_git_hosts"),
             })
             .unwrap_or_default();
-        let state = serde_json::from_str(&raw).unwrap_or_default();
+        let state = store::load(&path).unwrap_or_default();
         (state, presence)
     }
 
     pub fn save(&self) {
-        let path = Self::state_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+            let _ = store::save::<Self>(&Self::state_path(), &json);
         }
     }
 

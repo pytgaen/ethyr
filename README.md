@@ -18,24 +18,31 @@ Un centre de contrôle **SSH, explorateur de fichiers / SFTP adaptatif, mini-éd
   - 5 thèmes (`Catppuccin`, `Tokyo Night`, `Gruvbox`, `Nord`, `Dracula`) via `T`, `--theme` ou `config.toml`.
 
 ### Dashboard SSH (`[1] Hosts`)
-- Lecture et édition **non destructive** de `~/.ssh/config` (commentaires, directives inconnues et `Host *` préservés, sauvegarde atomique `0600` et backup horodaté dans `.ethyr-backups/`).
+- Lecture et édition **non destructive** de `~/.ssh/config` (commentaires, directives inconnues, `Host *` et encodage préservés, y compris Latin-1, sauvegarde atomique `0600` et backup horodaté dans `.ethyr-backups/`).
 - Support des directives `Include` en lecture, regroupement par hôte ou convention `<group>--<profile>` (`G`), et masquage des forges Git (`H`).
 - **Répertoire de démarrage par hôte (`# dir: /srv/application`)** : appliqué à `Enter`/`ethyr ssh`, `f`/`ethyr file open`, et à la création de session `tmux` (`A`/`ethyr session attach`) tout en préservant les sessions existantes et `RemoteCommand`.
 - **Découverte Tailscale & routage intelligent** : fusion sans doublons avec `~/.ssh/config`, routage LAN ↔ Tailscale configurable (`L` global, `R` par hôte : `lan-first`, `ts-first`, `config`, `tailscale`).
 - Recherche préfixée (`/` : `tag:`, `user:`, `host:`, `ts:on|off|yes|no`), filtres par tags (`g`), épinglage (`*`), tri alias / récent / latence (`o`), ping asynchrone (`p` / `P`), télémétrie live (`i`), copie de clé SSH (`c`), édition brute de `~/.ssh/config` (`C`).
-- **Handoff natif via `exec(2)`** sur SSH (`Enter`) et Attach (`A` / `S`) : `ethyr` quitte proprement et laisse la place à `ssh`/`tmux` sans rester résident en mémoire.
+- **Handoff natif via `exec(2)`** sur SSH (`Enter` / `s`) et Attach (`A` / `S`) : `ethyr` quitte proprement et laisse la place à `ssh`/`tmux` sans rester résident en mémoire. Il attend au contraire la fin de la session et réaffiche la TUI si des tunnels ou un transfert sont actifs, ou toujours avec `ssh.return_to_tui = true`.
+- **Confirmations** : `Enter` ne confirme jamais une suppression (`y`), et une suppression, un écrasement ou un Rsync vers un hôte protégé demande de taper son alias.
 - **Diagnostic des clés d'hôte** : en cas de clé modifiée, interrompt la connexion, affiche cible, port, fichier `known_hosts`, ligne et empreinte `SHA256`, exige une vérification hors-bande déclarée et sauvegarde `known_hosts` avant de retirer uniquement l'entrée identifiée.
 
 ### Explorateur de fichiers & SFTP (`[2] Files`) + Mini-éditeur intégré
-- **Adaptatif** : panneau local **100 % largeur** hors connexion, bascule automatiquement en **dual-pane local ↔ distant** dès qu'un hôte est connecté (`f` depuis Hosts ou `ethyr file open <host>`), déconnexion avec `x`.
+- **Adaptatif & dual-pane local (`p`)** : panneau local **100 % largeur** hors connexion, bascule en **dual-pane local ↔ local** à la demande avec `p` (ou par défaut via `sftp.local_dual_pane = true` : copie `c`/`u`, déplacement `m`, Diff dossiers `D`, Diff contenu `F` et Rsync local `y`), et bascule automatiquement en **dual-pane local ↔ distant** dès qu'un hôte est connecté (`f` depuis Hosts ou `ethyr file open <host>`), déconnexion avec `x`. Actions "Commander" : égaliser les panneaux (`=`), inverser gauche ↔ droite (`Ctrl+u` en local), copier le chemin complet (`Y`), navigation `g` avec texte pré-sélectionné (*fast erase*, `→` pour compléter, `Tab` auto-complétion locale), et sélection par motif (`+` glob, `-` décocher, `*` inverser).
 - **Favoris SFTP & locaux (`b` / `Ctrl+B`)** : persistés dans `~/.config/ethyr/bookmarks.json` sur 3 portées (Local, Distant par alias, Distant global), recherche fuzzy, ajout (`a`), édition (`e`), suppression confirmée (`d`) et édition guidée si un chemin devient inaccessible.
 - **Authentification SFTP interactive (ControlMaster)** : si la connexion SFTP non interactive échoue sur un refus d'authentification (mot de passe, passphrase, 2FA), propose une authentification OpenSSH interactive dans un socket privé `0700` géré uniquement par Ethyr.
-- **Mini-éditeur pur Rust intégré (`e` / `ethyr file edit`)** : coloration syntaxique (`SSH`, `YAML`, `TOML`, `JSON`, `INI`, `SH`, `CONF`), sélection souris/clavier, copier/couper/coller (OSC 52 + presse-papiers système), recherche & remplacement (`Ctrl+f` / `Ctrl+h`), undo/redo 100 niveaux, commentaire (`Ctrl+/`), word-wrap (`Alt+z`), sauvegarde atomique, bandeau `⚠ PROD` pour les hôtes protégés. Éditeur externe `$VISUAL`/`$EDITOR` toujours accessible avec `E`.
-- Transferts atomiques avec garde d'écrasement (toujours active sur les hôtes protégés `prod`/`production`/`critical`), création de fichier (`n`) et dossier (`N`), renommage (`R`), suppression (`d`), `chmod` (`M`), Diff (`D`) et Rsync (`S`).
+- **Aperçu (`v`), Diff de contenu (`F`), Taille de dossiers (`S`) & Recherche récursive / Panelization (`f`)** :
+  - **Aperçu (`v`)** avec coloration syntaxique, recherche inline (`/` + `n`/`N`), bascule manuelle Texte/Hex (`h`) et mode **Follow (`f` = `tail -f`)** en local comme en SFTP.
+  - **Calcul de taille de dossiers (`S` / `du`)** asynchrone à la demande (local natif & SSH `du` en distant, annulable avec `Ctrl+x`).
+  - **Diff de contenu entre 2 fichiers (`F`)** en vue unifiée ou côte-à-côte (`s`), contexte compact/complet (`c`) et navigation par hunk (`n`/`N`).
+  - **Recherche récursive / Panelization (`f`)** par glob de nom et/ou contenu (grep) en local et en distant : affiche les résultats directement dans le panneau actif (`Enter` saute au dossier parent, `Esc` quitte la panelization).
+- **Mini-éditeur pur Rust intégré (`e` / `ethyr file edit`)** : coloration syntaxique (`SSH`, `YAML`, `TOML`, `JSON`, `INI`, `SH`, `CONF`), sélection souris/clavier, copier/couper/coller (OSC 52 + presse-papiers système), recherche & remplacement (`Ctrl+f` / `Ctrl+h`), undo/redo 100 niveaux, commentaire (`Ctrl+/`), word-wrap (`Alt+z`), sauvegarde atomique qui conserve permissions et liens symboliques, détection des modifications faites entre-temps par quelqu'un d'autre, encodage d'origine respecté (UTF-8 ou Windows-1252 / Latin-1), reconnexion à la sauvegarde si la connexion est tombée, bandeau `⚠ PROTECTED` pour les hôtes protégés. Éditeur externe `$VISUAL`/`$EDITOR` toujours accessible avec `E`.
+- Transferts d'un panneau à l'autre (`c`/`u` copie rapide, `C` copie avec options pour désactiver la conservation des permissions `chmod` ou des dates `mtime`, `m` déplacement avec `rename` instantané en local ou copie atomique + suppression sécurisée), jauge globale, garde d'écrasement (toujours active sur les hôtes protégés `prod`/`production`/`critical`), marquage (`Space`), session SSH sur l'hôte connecté (`s`), poursuite du transfert en arrière-plan si on change d'hôte (`Ctrl+x` l'annule), reconnexion au même dossier avec `r`, création de fichier (`n`) et dossier (`N`), renommage (`R`), suppression (`d`), `chmod` (`M`) et Diff dossiers (`D`).
+- **Synchronisation de dossiers (`y`, avec `rsync`)** : fonctionne en local ↔ distant comme en dual-pane local ↔ local, dans une fenêtre d'Ethyr avec jauge, liste des fichiers ajoutés (`+`), modifiés (`~`) et supprimés (`-`) et erreurs. Simulation (`n`) relançable pour de vrai avec `Enter`, suppression des fichiers en trop (`x`), fichiers plus récents gardés par défaut et signalés (`▲`, option `u`), conservation séparée des permissions (`p`) et des dates (`t`), et **surveillance (`w`)** : tant qu'Ethyr est ouvert, chaque changement local est envoyé en quelques secondes ; depuis un dossier distant, la comparaison tourne toutes les 5 à 60 s. `Esc` cache la fenêtre sans arrêter la synchro, `y` la rouvre, `Ctrl+x` l'arrête. Le dialogue et la fenêtre s'utilisent aussi à la souris. Sans confirmation de votre part, la surveillance ne supprime jamais plus de 50 éléments d'un coup et s'arrête si la source devient vide. `rsync` doit être installé des deux côtés (ou en local uniquement pour la synchro locale).
 
 ### Tunnels (`[3] Tunnels`) & Snippets (`[4] Snippets`)
-- Tunnels `LocalForward` / `RemoteForward` / `DynamicForward` isolés par fichier temporaire OpenSSH sanitisé (`Enter`/`Space` toggle, `a` créer, `d` supprimer, `X` tout arrêter).
-- Snippets persistés dans `~/.config/ethyr/snippets.json` avec exécution parallèle sur hôte sélectionné, hôtes marqués (`m`) ou hôtes visibles.
+- Tunnels `LocalForward` / `RemoteForward` / `DynamicForward` isolés par fichier temporaire OpenSSH sanitisé (`Enter`/`Space` toggle, `a` créer, `d` supprimer, `X` tout arrêter). Quitter `ethyr` les arrête, après confirmation.
+- Snippets persistés dans `~/.config/ethyr/snippets.json` avec exécution parallèle (`Enter`) sur hôte sélectionné, hôtes marqués (`Space`/`m`) ou hôtes visibles, avec confirmation si un hôte protégé est visé ou si la portée couvre tous les hôtes visibles.
 
 ## CLI rapide
 
@@ -43,6 +50,7 @@ Un centre de contrôle **SSH, explorateur de fichiers / SFTP adaptatif, mini-éd
 ethyr                                           # Ouvre la TUI complète (clavier + souris)
 ethyr ssh [user@]prod                           # Connexion SSH directe (exec, applique # dir:)
 ethyr run --tag prod -- df -h                   # Exécution parallèle sur un tag (`--json`, `-c`, `-l`)
+ethyr run web-1 web-2 -- uptime                 # … ou sur des hôtes : alias ou adresse exacts, jamais approchants
 
 ethyr host ls [--tag prod] [--json]             # Inventaire SSH + Tailscale (`--names`, `--no-tailscale`)
 ethyr host tags [--json]                        # Liste des tags uniques (`--no-tailscale`)
@@ -85,9 +93,13 @@ show_inspector = true     # repliable à chaud avec 'I'
 host_key_policy = "accept-new"  # accept-new | ask
 route = "lan-first"             # lan-first | ts-first | config | tailscale
 default_session = "main"
+return_to_tui = false           # true : revenir dans ethyr à la fin de la session SSH/tmux
 
 [sftp]
 confirm_overwrite = true
+local_dual_pane = false         # true : ouvrir [2] Files en dual-pane local par défaut
+preserve_permissions = true     # conserver les permissions (chmod) par défaut sur Copy & Rsync
+preserve_timestamps = true      # conserver les dates (mtime) par défaut sur Copy & Rsync
 interactive_auth = true
 control_persist_seconds = 300
 
@@ -104,6 +116,8 @@ command_palette = "ctrl+p"
 history = "ctrl+r"
 config = ","
 ```
+
+Les données propres à `ethyr` (`state.json`, `snippets.json`, `bookmarks.json`, `history.json`) sont écrites de façon atomique. Un fichier illisible est signalé au démarrage et copié en `*.invalid-<date>` avant d'être remplacé.
 
 ## Développement (avec `mise`)
 

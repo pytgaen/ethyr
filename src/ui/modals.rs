@@ -1,19 +1,22 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use crate::actions::{ActionId, KeyBindingMap};
 use crate::app::{
-    App, CopyKeyModalState, FilePreviewState, HostFormState, HostKeyDiagModalState,
+    App, Button, ConfirmGuard, CopyKeyModalState, CopyOptionsState, FilePreviewState,
+    FindModalState, HostFormState, HostKeyDiagModalState, InputAction, InputModalState,
     InteractiveAuthModalState, Modal, OverwriteGuardState, RemoteTmuxModalState, SnippetFormState,
     TunnelFormState,
 };
+use crate::sftp::diff::{DiffRow, FileDiffState, SideKind};
 use crate::sftp::format_size;
-use crate::sftp::sync::{RsyncJob, SyncDirection, build_rsync_args};
-use crate::ssh::options::HostKeyPolicy;
-use crate::ui::{bookmarks, history, palette, settings, theme};
+use crate::sftp::sync::{RsyncJob, SyncDirection};
+use crate::ui::editor_view::highlight_line_spans;
+use crate::ui::text::{truncate_middle, width, wrapped_rows};
+use crate::ui::{bookmarks, help, history, palette, settings, sync, theme};
 
 pub fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     let vertical = Layout::default()
@@ -35,10 +38,52 @@ pub fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
-pub fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, host_key_policy: HostKeyPolicy) {
+/// Fixed-size box in the middle of `area`, shrunk to fit.
+fn centered_box(width: u16, height: u16, area: Rect) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+pub fn plain_key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+/// Draw the keys of a dialog. Clicking on one is the same as pressing it.
+pub fn render_key_bar(
+    frame: &mut Frame,
+    area: Rect,
+    keys: &[(&str, &str, Option<KeyEvent>)],
+) -> Vec<Button> {
+    let mut spans = Vec::new();
+    let mut buttons = Vec::new();
+    let mut x = area.x;
+    for (label, what, key) in keys {
+        let (label, what) = (format!(" {label}"), format!(" {what} "));
+        let button = Rect {
+            x,
+            width: (width(&label) + width(&what)) as u16,
+            ..area
+        };
+        x += button.width;
+        buttons.extend(key.map(|key| (button.intersection(area), key)));
+        spans.push(Span::styled(label, theme::key_badge_style()));
+        spans.push(Span::styled(what, theme::muted_style()));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    buttons
+}
+
+/// Returns what can be clicked.
+pub fn render_modal(frame: &mut Frame, app: &App, modal: &Modal) -> Vec<Button> {
     match modal {
         Modal::None => {}
-        Modal::Help(scroll) => render_help_modal(frame, *scroll, &app.settings.keybindings),
+        Modal::Help(scroll) => help::render_help_modal(frame, *scroll, app),
         Modal::Palette(state) => palette::render_palette(frame, app, state),
         Modal::Settings(state) => settings::render_settings_modal(frame, app, state),
         Modal::Bookmarks(state) => bookmarks::render_bookmarks_modal(frame, app, state),
@@ -50,19 +95,26 @@ pub fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, host_key_policy
         Modal::TunnelForm(form) => render_tunnel_form(frame, form),
         Modal::CopyKey(state) => render_copy_key_modal(frame, state),
         Modal::FilePreview(preview) => render_file_preview_modal(frame, preview),
+        Modal::FileDiff(diff) => render_file_diff_modal(frame, diff),
+        Modal::Find(state) => render_find_modal(frame, state),
         Modal::SnippetForm(form) => render_snippet_form(frame, form),
-        Modal::SyncConfirm(job) => render_sync_confirm_modal(frame, job, host_key_policy),
+        Modal::SyncConfirm(job) => {
+            return render_sync_confirm_modal(frame, job, app.is_protected_alias(&job.host_alias));
+        }
+        Modal::SyncRun => return sync::render_sync_run(frame, app),
+        Modal::CopyOptions(state) => return render_copy_options_modal(frame, state),
         Modal::OverwriteGuard(state) => render_overwrite_guard_modal(frame, state),
         Modal::MiniEditor(_) => {}
         Modal::RemoteTmux(state) => render_remote_tmux_modal(frame, state),
-        Modal::Confirm { title, message, .. } => render_confirm_modal(frame, title, message),
-        Modal::Input {
+        Modal::Confirm {
             title,
-            prompt,
-            value,
+            message,
+            guard,
             ..
-        } => render_input_modal(frame, title, prompt, value),
+        } => return render_confirm_modal(frame, title, message, guard),
+        Modal::Input(state) => render_input_modal(frame, state),
     }
+    Vec::new()
 }
 
 fn render_host_form(frame: &mut Frame, form: &HostFormState) {
@@ -395,20 +447,226 @@ fn render_copy_key_modal(frame: &mut Frame, state: &CopyKeyModalState) {
 fn render_file_preview_modal(frame: &mut Frame, preview: &FilePreviewState) {
     let full = frame.area();
     let height = full.height.saturating_sub(4).max(10);
-    let area = centered_rect(86, height, full);
+    let area = centered_rect(88, height, full);
     frame.render_widget(Clear, area);
 
     let scope = if preview.is_remote { "Remote" } else { "Local" };
-    let trunc_badge = if preview.truncated {
+    let trunc_badge = if preview.from_tail {
+        " [tail 64 KB]"
+    } else if preview.truncated {
         " [first 64 KB]"
     } else {
         ""
     };
-    let kind_badge = if preview.is_binary { " [binary]" } else { "" };
+    let mode_badge = if preview.hex_mode {
+        " [HEX]"
+    } else {
+        preview.syntax_badge()
+    };
+    let follow_badge = if preview.follow {
+        if preview.follow_paused {
+            " [FOLLOW paused]"
+        } else {
+            " [FOLLOW ●]"
+        }
+    } else {
+        ""
+    };
     let title = format!(
-        " Preview ({scope}): {} — {}{kind_badge}{trunc_badge} ",
+        " Preview ({scope}): {} — {}{mode_badge}{trunc_badge}{follow_badge} ",
         preview.name,
         format_size(preview.size)
+    );
+
+    let border_color = if preview.follow && !preview.follow_paused {
+        theme::accent_green()
+    } else {
+        theme::border_active()
+    };
+    let block = Block::default()
+        .title(title)
+        .title_style(theme::title_style())
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme::bg_surface()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let show_search_bar = preview.search_active || !preview.search_query.is_empty();
+    let constraints = if show_search_bar {
+        vec![
+            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ]
+    } else {
+        vec![Constraint::Min(3), Constraint::Length(1)]
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(inner);
+
+    let visible_rows = chunks[0].height as usize;
+    let total_lines = preview.lines.len();
+    let start = preview.scroll.min(total_lines.saturating_sub(1));
+    let end = (start + visible_rows).min(total_lines);
+    let search_lower = preview.search_query.to_lowercase();
+    let current_match_line = preview.matches.get(preview.match_cursor).copied();
+    let bg = theme::bg_surface();
+
+    let rendered: Vec<Line> = preview.lines[start..end]
+        .iter()
+        .enumerate()
+        .map(|(offset, text)| {
+            let line_idx = start + offset;
+            let is_active_match = current_match_line == Some(line_idx);
+            let line_bg = if is_active_match {
+                theme::bg_highlight()
+            } else {
+                bg
+            };
+            if preview.hex_mode {
+                let spans = highlight_line_spans(
+                    text,
+                    crate::editor::SyntaxKind::Plain,
+                    &search_lower,
+                    line_bg,
+                );
+                let mut out = vec![Span::styled(" ", Style::default().bg(line_bg))];
+                out.extend(spans);
+                Line::from(out)
+            } else {
+                let lineno = line_idx + 1;
+                let mut out = vec![Span::styled(
+                    format!(" {lineno:>4} │ "),
+                    Style::default()
+                        .fg(if is_active_match {
+                            theme::accent_yellow()
+                        } else {
+                            theme::border_inactive()
+                        })
+                        .bg(line_bg),
+                )];
+                out.extend(highlight_line_spans(
+                    text,
+                    preview.syntax,
+                    &search_lower,
+                    line_bg,
+                ));
+                Line::from(out)
+            }
+        })
+        .collect();
+
+    frame.render_widget(Paragraph::new(rendered), chunks[0]);
+
+    if show_search_bar {
+        let match_info = if preview.search_query.is_empty() {
+            String::new()
+        } else if preview.matches.is_empty() {
+            "  [no matches]".to_string()
+        } else {
+            format!("  [{}/{}]", preview.match_cursor + 1, preview.matches.len())
+        };
+        let cursor = if preview.search_active { "▌" } else { "" };
+        let bar = Line::from(vec![
+            Span::styled(
+                " /",
+                Style::default()
+                    .fg(theme::accent_yellow())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}{cursor}", preview.search_query),
+                Style::default().fg(theme::text_primary()),
+            ),
+            Span::styled(match_info, Style::default().fg(theme::accent_teal())),
+            Span::styled(
+                if preview.search_active {
+                    "   Enter apply  Esc clear"
+                } else {
+                    "   n/N next/prev  Esc clear"
+                },
+                theme::muted_style(),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(bar).style(Style::default().bg(theme::bg_highlight())),
+            chunks[1],
+        );
+    }
+
+    let footer_chunk = if show_search_bar {
+        chunks[2]
+    } else {
+        chunks[1]
+    };
+    let footer = Line::from(vec![
+        Span::styled(
+            format!(" {}/{total_lines}  ", start + 1),
+            Style::default().fg(theme::accent_teal()),
+        ),
+        Span::styled("/", theme::key_badge_style()),
+        Span::styled(" find  ", theme::muted_style()),
+        Span::styled("h", theme::key_badge_style()),
+        Span::styled(
+            if preview.hex_mode {
+                " text  "
+            } else {
+                " hex  "
+            },
+            theme::muted_style(),
+        ),
+        Span::styled("f", theme::key_badge_style()),
+        Span::styled(
+            if preview.follow {
+                " stop-follow  "
+            } else {
+                " follow  "
+            },
+            theme::muted_style(),
+        ),
+        Span::styled("g/G", theme::key_badge_style()),
+        Span::styled(" top/end  ", theme::muted_style()),
+        Span::styled("e", theme::key_badge_style()),
+        Span::styled(" edit  ", theme::muted_style()),
+        Span::styled("E", theme::key_badge_style()),
+        Span::styled(" $ED  ", theme::muted_style()),
+        Span::styled("Esc/q", theme::key_badge_style()),
+        Span::styled(" close", theme::muted_style()),
+    ]);
+    frame.render_widget(Paragraph::new(footer), footer_chunk);
+}
+
+fn render_file_diff_modal(frame: &mut Frame, diff: &FileDiffState) {
+    let full = frame.area();
+    let height = full.height.saturating_sub(3).max(12);
+    let area = centered_rect(94, height, full);
+    frame.render_widget(Clear, area);
+
+    let effective_sbs = diff.side_by_side && area.width >= 100;
+    let mode_tag = if effective_sbs {
+        "Side-by-Side"
+    } else if diff.side_by_side {
+        "Unified (width<100)"
+    } else {
+        "Unified"
+    };
+    let ctx_tag = if diff.compact_context {
+        "Compact"
+    } else {
+        "Full"
+    };
+    let summary = if diff.is_identical() {
+        "identical".to_string()
+    } else {
+        format!("+{} -{}", diff.added, diff.removed)
+    };
+    let title = format!(
+        " File Diff: {} ↔ {} ({summary}) [{mode_tag} • {ctx_tag}] ",
+        truncate_middle(&diff.left_label, 28),
+        truncate_middle(&diff.right_label, 28),
     );
 
     let block = Block::default()
@@ -426,53 +684,274 @@ fn render_file_preview_modal(frame: &mut Frame, preview: &FilePreviewState) {
         .split(inner);
 
     let visible_rows = chunks[0].height as usize;
-    let total_lines = preview.lines.len();
-    let start = preview.scroll.min(total_lines.saturating_sub(1));
-    let end = (start + visible_rows).min(total_lines);
 
-    let rendered: Vec<Line> = preview.lines[start..end]
-        .iter()
-        .enumerate()
-        .map(|(offset, text)| {
-            if preview.is_binary {
-                Line::from(Span::styled(
-                    format!(" {text}"),
-                    Style::default().fg(theme::text_primary()),
-                ))
-            } else {
-                let lineno = start + offset + 1;
-                Line::from(vec![
+    let (total_rows, start, rendered): (usize, usize, Vec<Line>) = if diff.is_identical() {
+        let lines = vec![
+            Line::raw(""),
+            Line::from(Span::styled(
+                "  ✓ Both files are identical.",
+                Style::default()
+                    .fg(theme::accent_green())
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ];
+        (lines.len(), 0, lines)
+    } else if effective_sbs {
+        let rows = diff.visible_side_by_side_rows();
+        let total = rows.len();
+        let start = diff.scroll.min(total.saturating_sub(1));
+        let end = (start + visible_rows).min(total);
+        let half = (chunks[0].width as usize).saturating_sub(3) / 2;
+        let text_w = half.saturating_sub(7);
+
+        let lines = rows[start..end]
+            .iter()
+            .map(|r| {
+                if let Some(skipped) = r.gap_skipped {
+                    return Line::from(Span::styled(
+                        format!("  ··· {skipped} unchanged line(s) ···"),
+                        Style::default()
+                            .fg(theme::accent_mauve())
+                            .add_modifier(Modifier::DIM),
+                    ));
+                }
+                let fmt_half =
+                    |no: Option<usize>, txt: &str, kind: &SideKind| -> Vec<Span<'static>> {
+                        let num = no
+                            .map(|n| format!("{n:>4} "))
+                            .unwrap_or_else(|| "     ".into());
+                        let (sig, fg) = match kind {
+                            SideKind::Equal => (" ", theme::text_primary()),
+                            SideKind::Delete => ("-", theme::accent_red()),
+                            SideKind::Insert => ("+", theme::accent_green()),
+                            SideKind::Empty => (" ", theme::border_inactive()),
+                        };
+                        let clipped: String = txt.chars().take(text_w).collect();
+                        let pad = text_w.saturating_sub(clipped.chars().count());
+                        vec![
+                            Span::styled(num, Style::default().fg(theme::border_inactive())),
+                            Span::styled(
+                                format!("{sig} {clipped}{}", " ".repeat(pad)),
+                                Style::default().fg(fg),
+                            ),
+                        ]
+                    };
+                let mut spans = fmt_half(r.left_no, &r.left_text, &r.left_kind);
+                spans.push(Span::styled(
+                    " │ ",
+                    Style::default().fg(theme::border_inactive()),
+                ));
+                spans.extend(fmt_half(r.right_no, &r.right_text, &r.right_kind));
+                Line::from(spans)
+            })
+            .collect();
+        (total, start, lines)
+    } else {
+        let rows = diff.visible_unified_rows();
+        let total = rows.len();
+        let start = diff.scroll.min(total.saturating_sub(1));
+        let end = (start + visible_rows).min(total);
+        let lines = rows[start..end]
+            .iter()
+            .map(|r| match r {
+                DiffRow::HunkGap { skipped } => Line::from(Span::styled(
+                    format!("  ··· {skipped} unchanged line(s) ···"),
+                    Style::default()
+                        .fg(theme::accent_mauve())
+                        .add_modifier(Modifier::DIM),
+                )),
+                DiffRow::Equal {
+                    left_no,
+                    right_no,
+                    text,
+                } => Line::from(vec![
                     Span::styled(
-                        format!(" {lineno:>4} │ "),
+                        format!(" {left_no:>4} {right_no:>4} │ "),
                         Style::default().fg(theme::border_inactive()),
                     ),
-                    Span::styled(text.as_str(), Style::default().fg(theme::text_primary())),
-                ])
-            }
-        })
-        .collect();
+                    Span::styled(
+                        format!("  {text}"),
+                        Style::default().fg(theme::text_primary()),
+                    ),
+                ]),
+                DiffRow::Delete { left_no, text } => Line::from(vec![
+                    Span::styled(
+                        format!(" {left_no:>4}      │ "),
+                        Style::default().fg(theme::accent_red()),
+                    ),
+                    Span::styled(
+                        format!("- {text}"),
+                        Style::default().fg(theme::accent_red()),
+                    ),
+                ]),
+                DiffRow::Insert { right_no, text } => Line::from(vec![
+                    Span::styled(
+                        format!("      {right_no:>4} │ "),
+                        Style::default().fg(theme::accent_green()),
+                    ),
+                    Span::styled(
+                        format!("+ {text}"),
+                        Style::default().fg(theme::accent_green()),
+                    ),
+                ]),
+            })
+            .collect();
+        (total, start, lines)
+    };
 
     frame.render_widget(Paragraph::new(rendered), chunks[0]);
 
+    let hunks = diff.hunk_starts().len();
     let footer = Line::from(vec![
         Span::styled(
-            format!(" Line {}/{total_lines}   ", start + 1),
+            format!(
+                " Row {}/{total_rows}  ({hunks} hunk{})  ",
+                start + 1,
+                if hunks == 1 { "" } else { "s" }
+            ),
             Style::default().fg(theme::accent_teal()),
         ),
         Span::styled("j/k", theme::key_badge_style()),
         Span::styled(" scroll  ", theme::muted_style()),
-        Span::styled("PgUp/PgDn", theme::key_badge_style()),
-        Span::styled(" page  ", theme::muted_style()),
-        Span::styled("g/G", theme::key_badge_style()),
-        Span::styled(" top/end  ", theme::muted_style()),
-        Span::styled("e", theme::key_badge_style()),
-        Span::styled(" mini-edit  ", theme::muted_style()),
-        Span::styled("E", theme::key_badge_style()),
-        Span::styled(" $EDITOR  ", theme::muted_style()),
+        Span::styled("n/N", theme::key_badge_style()),
+        Span::styled(" hunk  ", theme::muted_style()),
+        Span::styled("s", theme::key_badge_style()),
+        Span::styled(" side-by-side  ", theme::muted_style()),
+        Span::styled("c", theme::key_badge_style()),
+        Span::styled(" context  ", theme::muted_style()),
         Span::styled("Esc/q", theme::key_badge_style()),
         Span::styled(" close", theme::muted_style()),
     ]);
     frame.render_widget(Paragraph::new(footer), chunks[1]);
+}
+
+fn render_find_modal(frame: &mut Frame, state: &FindModalState) {
+    let area = centered_rect(68, 15, frame.area());
+    frame.render_widget(Clear, area);
+
+    let scope = if state.is_remote { "Remote" } else { "Local" };
+    let title = format!(" Find / Panelize ({scope}) ");
+    let block = Block::default()
+        .title(title)
+        .title_style(theme::title_style())
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::accent_teal()))
+        .style(Style::default().bg(theme::bg_surface()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let root_room = (inner.width as usize).saturating_sub(14);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(" Root:        ", theme::muted_style()),
+            Span::styled(
+                truncate_middle(&state.root_label, root_room).into_owned(),
+                Style::default().fg(theme::accent_teal()),
+            ),
+        ]),
+        Line::raw(""),
+    ];
+
+    let text_fields = [
+        (
+            0usize,
+            "Name glob",
+            state.query.name_glob.as_str(),
+            "e.g. *.conf, nginx, *.{yml,yaml} (empty = all)",
+        ),
+        (
+            1usize,
+            "Content",
+            state.query.content_query.as_str(),
+            "optional grep substring inside files",
+        ),
+    ];
+
+    for (idx, label, val, placeholder) in text_fields {
+        let active = state.field_idx == idx;
+        let label_st = if active {
+            Style::default()
+                .fg(theme::accent_blue())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme::muted_style()
+        };
+        let display = if val.is_empty() && !active {
+            Span::styled(placeholder, theme::muted_style())
+        } else if active {
+            Span::styled(
+                format!("{val}▌"),
+                Style::default()
+                    .fg(theme::text_primary())
+                    .bg(theme::bg_highlight()),
+            )
+        } else {
+            Span::styled(val, Style::default().fg(theme::text_primary()))
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {label:<12}: "), label_st),
+            display,
+        ]));
+    }
+
+    lines.push(Line::raw(""));
+
+    let toggle_span = |idx: usize, on: bool, label: &'static str| -> Vec<Span<'static>> {
+        let focused = state.field_idx == idx;
+        let mark = if on { "[x]" } else { "[ ]" };
+        let st = if focused {
+            Style::default()
+                .fg(theme::accent_yellow())
+                .bg(theme::bg_highlight())
+                .add_modifier(Modifier::BOLD)
+        } else if on {
+            Style::default().fg(theme::accent_green())
+        } else {
+            theme::muted_style()
+        };
+        vec![
+            Span::styled(format!("{mark} {label}"), st),
+            Span::raw("   "),
+        ]
+    };
+
+    let mut opt_spans = vec![Span::styled(" Options     : ", theme::muted_style())];
+    opt_spans.extend(toggle_span(2, state.query.include_hidden, "Hidden"));
+    opt_spans.extend(toggle_span(3, state.query.case_sensitive, "Case"));
+    opt_spans.extend(toggle_span(
+        4,
+        state.query.skip_ignored,
+        "Skip .git/target/node_modules",
+    ));
+    lines.push(Line::from(opt_spans));
+
+    if let Some(err) = &state.error {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!(" ✗ {err}"),
+            Style::default().fg(theme::accent_red()),
+        )));
+    } else {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            " Results open directly in the active pane (Esc exits panelized view).",
+            theme::muted_style(),
+        )));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::styled(" Tab/↑↓", theme::key_badge_style()),
+        Span::styled(" field  ", theme::muted_style()),
+        Span::styled("Space", theme::key_badge_style()),
+        Span::styled(" toggle  ", theme::muted_style()),
+        Span::styled("Enter", theme::key_badge_style()),
+        Span::styled(" search  ", theme::muted_style()),
+        Span::styled("Esc", theme::key_badge_style()),
+        Span::styled(" cancel", theme::muted_style()),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_snippet_form(frame: &mut Frame, form: &SnippetFormState) {
@@ -554,12 +1033,12 @@ fn render_snippet_form(frame: &mut Frame, form: &SnippetFormState) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_sync_confirm_modal(frame: &mut Frame, job: &RsyncJob, host_key_policy: HostKeyPolicy) {
-    let area = centered_rect(76, 15, frame.area());
+fn render_copy_options_modal(frame: &mut Frame, state: &CopyOptionsState) -> Vec<Button> {
+    let area = centered_rect(72, 12, frame.area());
     frame.render_widget(Clear, area);
 
     let block = Block::default()
-        .title(format!(" Rsync Directory Sync ({}) ", job.host_alias))
+        .title(format!(" Copy Options ({}) ", state.direction.arrow()))
         .title_style(theme::title_style())
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_teal()))
@@ -567,90 +1046,267 @@ fn render_sync_confirm_modal(frame: &mut Frame, job: &RsyncJob, host_key_policy:
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let (src, dst) = match job.direction {
-        SyncDirection::LocalToRemote => (
-            job.local_dir.clone(),
-            format!("{}:{}", job.ssh_target, job.remote_dir),
-        ),
-        SyncDirection::RemoteToLocal => (
-            format!("{}:{}", job.ssh_target, job.remote_dir),
-            job.local_dir.clone(),
-        ),
-    };
-
-    let preview_cmd = format!(
-        "rsync {}",
-        build_rsync_args(None, job, host_key_policy).join(" ")
-    );
-
-    let dry_check = if job.dry_run {
-        Span::styled(
-            " [x] --dry-run (preview changes without modifying files)",
-            Style::default().fg(theme::accent_yellow()),
-        )
-    } else {
-        Span::styled(
-            " [ ] --dry-run (press 'n' to toggle dry-run preview)",
-            theme::muted_style(),
-        )
-    };
-    let del_check = if job.delete_extra {
-        Span::styled(
-            " [x] --delete (WARNING: removes extra files in destination!)",
-            Style::default()
-                .fg(theme::accent_red())
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
-            " [ ] --delete (press 'x' to toggle deletion of extra files)",
-            theme::muted_style(),
-        )
-    };
-
-    let lines = vec![
+    let names: Vec<&str> = state
+        .items
+        .iter()
+        .take(3)
+        .map(|e| e.name.as_str())
+        .collect();
+    let more = if state.items.len() > 3 { ", …" } else { "" };
+    let items_summary = format!("{} item(s) ({}{more})", state.items.len(), names.join(", "));
+    let room = (inner.width as usize).saturating_sub(13);
+    let choice = |on: bool, key: char, what: &'static str, style: Style| {
         Line::from(vec![
-            Span::styled(" Direction: ", theme::muted_style()),
             Span::styled(
-                format!("◀ {} ▶", job.direction.label()),
-                Style::default()
-                    .fg(theme::accent_mauve())
-                    .add_modifier(Modifier::BOLD),
+                if on { " [x] " } else { " [ ] " },
+                if on { style } else { theme::muted_style() },
             ),
-            Span::styled("  (Tab/d to flip)", theme::muted_style()),
-        ]),
-        Line::from(vec![
-            Span::styled(" Source:    ", theme::muted_style()),
-            Span::styled(src, Style::default().fg(theme::accent_teal())),
-        ]),
-        Line::from(vec![
-            Span::styled(" Dest:      ", theme::muted_style()),
-            Span::styled(dst, Style::default().fg(theme::accent_green())),
-        ]),
-        Line::raw(""),
-        Line::from(dry_check),
-        Line::from(del_check),
-        Line::raw(""),
-        Line::from(Span::styled(
-            format!(" $ {preview_cmd}"),
-            theme::muted_style(),
-        )),
-        Line::raw(""),
-        Line::from(vec![
-            Span::styled(" Enter", theme::key_badge_style()),
-            Span::styled(" run rsync  ", theme::muted_style()),
-            Span::styled("d/Tab", theme::key_badge_style()),
-            Span::styled(" flip  ", theme::muted_style()),
-            Span::styled("n", theme::key_badge_style()),
-            Span::styled(" dry-run  ", theme::muted_style()),
-            Span::styled("x", theme::key_badge_style()),
-            Span::styled(" --delete  ", theme::muted_style()),
-            Span::styled("Esc", theme::key_badge_style()),
-            Span::styled(" cancel", theme::muted_style()),
-        ]),
+            Span::styled(key.to_string(), theme::key_badge_style()),
+            Span::styled(
+                format!("  {what}"),
+                if on { style } else { theme::muted_style() },
+            ),
+        ])
+    };
+    let on = Style::default().fg(theme::accent_green());
+
+    let rows = [
+        (
+            Line::from(vec![
+                Span::styled(" Items:     ", theme::muted_style()),
+                Span::styled(
+                    truncate_middle(&items_summary, room).into_owned(),
+                    Style::default().fg(theme::accent_teal()),
+                ),
+            ]),
+            None,
+        ),
+        (
+            Line::from(vec![
+                Span::styled(" Dest:      ", theme::muted_style()),
+                Span::styled(
+                    truncate_middle(&state.destination_label, room).into_owned(),
+                    Style::default().fg(theme::accent_green()),
+                ),
+            ]),
+            None,
+        ),
+        (Line::raw(""), None),
+        (
+            choice(
+                state.preserve.permissions,
+                'p',
+                "Preserve permissions (chmod)",
+                on,
+            ),
+            Some(KeyCode::Char('p')),
+        ),
+        (
+            choice(
+                state.preserve.timestamps,
+                't',
+                "Preserve timestamps (modified time)",
+                on,
+            ),
+            Some(KeyCode::Char('t')),
+        ),
     ];
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let mut buttons = Vec::new();
+    let mut left = inner;
+    for (line, key) in rows {
+        let row = Rect { height: 1, ..left }.intersection(left);
+        frame.render_widget(Paragraph::new(line), row);
+        buttons.extend(key.map(|code| (row, plain_key(code))));
+        left.y += row.height;
+        left.height -= row.height;
+    }
+
+    let bar = Rect {
+        y: left.bottom().saturating_sub(1),
+        height: left.height.min(1),
+        ..left
+    };
+    buttons.extend(render_key_bar(
+        frame,
+        bar,
+        &[
+            ("Enter", "copy", Some(plain_key(KeyCode::Enter))),
+            ("Esc", "cancel", Some(plain_key(KeyCode::Esc))),
+        ],
+    ));
+    buttons
+}
+
+fn render_sync_confirm_modal(
+    frame: &mut Frame,
+    job: &RsyncJob,
+    host_is_protected: bool,
+) -> Vec<Button> {
+    let area = centered_rect(76, 20, frame.area());
+    frame.render_widget(Clear, area);
+
+    let title = if job.is_local() {
+        " Rsync Directory Sync (Local) ".to_string()
+    } else {
+        format!(" Rsync Directory Sync ({}) ", job.host_alias)
+    };
+    let block = Block::default()
+        .title(title)
+        .title_style(theme::title_style())
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::accent_teal()))
+        .style(Style::default().bg(theme::bg_surface()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let right = if job.is_local() {
+        job.remote_dir.clone()
+    } else {
+        format!("{}:{}", job.ssh_target, job.remote_dir)
+    };
+    let (src, dst) = match job.direction {
+        SyncDirection::LocalToRemote => (job.local_dir.clone(), right),
+        SyncDirection::RemoteToLocal => (right, job.local_dir.clone()),
+    };
+    let path = |path: &str| {
+        let room = (inner.width as usize).saturating_sub(13);
+        truncate_middle(path, room).into_owned()
+    };
+    let choice = |on: bool, key: char, what: &'static str, style: Style| {
+        Line::from(vec![
+            Span::styled(
+                if on { " [x] " } else { " [ ] " },
+                if on { style } else { theme::muted_style() },
+            ),
+            Span::styled(key.to_string(), theme::key_badge_style()),
+            Span::styled(
+                format!("  {what}"),
+                if on { style } else { theme::muted_style() },
+            ),
+        ])
+    };
+    let on = Style::default().fg(theme::accent_yellow());
+    let danger = Style::default()
+        .fg(theme::accent_red())
+        .add_modifier(Modifier::BOLD);
+
+    let rows = [
+        (
+            Line::from(vec![
+                Span::styled(" Direction: ", theme::muted_style()),
+                Span::styled(
+                    format!("◀ {} ▶", job.direction.label_for(job.is_local())),
+                    Style::default()
+                        .fg(theme::accent_mauve())
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Some(KeyCode::Tab),
+        ),
+        (
+            Line::from(vec![
+                Span::styled(" Source:    ", theme::muted_style()),
+                Span::styled(path(&src), Style::default().fg(theme::accent_teal())),
+            ]),
+            None,
+        ),
+        (
+            Line::from(vec![
+                Span::styled(" Dest:      ", theme::muted_style()),
+                Span::styled(path(&dst), Style::default().fg(theme::accent_green())),
+            ]),
+            None,
+        ),
+        (
+            if host_is_protected && job.direction == SyncDirection::LocalToRemote {
+                Line::from(Span::styled(
+                    format!(" ⚠ Writes to '{}', a protected host", job.host_alias),
+                    danger,
+                ))
+            } else {
+                Line::raw("")
+            },
+            None,
+        ),
+        (
+            choice(job.dry_run, 'n', "Dry run: only show what would change", on),
+            Some(KeyCode::Char('n')),
+        ),
+        (
+            choice(
+                job.keep_newer,
+                'u',
+                "Keep the files that are newer at the destination",
+                Style::default().fg(theme::accent_green()),
+            ),
+            Some(KeyCode::Char('u')),
+        ),
+        (
+            choice(
+                job.delete_extra,
+                'x',
+                "Delete everything the source does not have",
+                danger,
+            ),
+            Some(KeyCode::Char('x')),
+        ),
+        (
+            choice(
+                job.preserve_permissions,
+                'p',
+                "Preserve permissions (chmod)",
+                Style::default().fg(theme::accent_green()),
+            ),
+            Some(KeyCode::Char('p')),
+        ),
+        (
+            choice(
+                job.preserve_timestamps,
+                't',
+                "Preserve timestamps (modified time)",
+                Style::default().fg(theme::accent_green()),
+            ),
+            Some(KeyCode::Char('t')),
+        ),
+        (
+            choice(job.watch, 'w', "Watch: sync again after every change", on),
+            Some(KeyCode::Char('w')),
+        ),
+    ];
+
+    let mut buttons = Vec::new();
+    let mut left = inner;
+    for (line, key) in rows {
+        let row = Rect { height: 1, ..left }.intersection(left);
+        frame.render_widget(Paragraph::new(line), row);
+        buttons.extend(key.map(|code| (row, plain_key(code))));
+        left.y += row.height;
+        left.height -= row.height;
+    }
+
+    let bar = Rect {
+        y: left.bottom().saturating_sub(1),
+        height: left.height.min(1),
+        ..left
+    };
+    let command = Rect {
+        y: left.y + left.height.min(1),
+        height: left.height.saturating_sub(3),
+        ..left
+    };
+    let text = Span::styled(format!(" $ {}", job.short_command()), theme::muted_style());
+    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), command);
+    buttons.extend(render_key_bar(
+        frame,
+        bar,
+        &[
+            ("Enter", "start", Some(plain_key(KeyCode::Enter))),
+            ("Tab", "flip", Some(plain_key(KeyCode::Tab))),
+            ("Esc", "cancel", Some(plain_key(KeyCode::Esc))),
+        ],
+    ));
+    buttons
 }
 
 fn render_remote_tmux_modal(frame: &mut Frame, state: &RemoteTmuxModalState) {
@@ -768,8 +1424,62 @@ fn render_remote_tmux_modal(frame: &mut Frame, state: &RemoteTmuxModalState) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_confirm_modal(frame: &mut Frame, title: &str, message: &str) {
-    let area = centered_rect(54, 9, frame.area());
+/// "Type the alias" line shared by every confirmation concerning a protected host.
+fn typed_alias_lines(expected: &str, typed: &str) -> Vec<Line<'static>> {
+    let matches = typed.trim() == expected;
+    vec![
+        Line::from(vec![
+            Span::styled("Type ", theme::muted_style()),
+            Span::styled(
+                expected.to_string(),
+                Style::default()
+                    .fg(theme::accent_yellow())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" to confirm:", theme::muted_style()),
+        ]),
+        Line::from(Span::styled(
+            format!(" {typed}▌"),
+            Style::default()
+                .fg(if matches {
+                    theme::accent_green()
+                } else {
+                    theme::text_primary()
+                })
+                .bg(theme::bg_highlight()),
+        )),
+    ]
+}
+
+fn render_confirm_modal(
+    frame: &mut Frame,
+    title: &str,
+    message: &str,
+    guard: &ConfirmGuard,
+) -> Vec<Button> {
+    let mut lines: Vec<Line> = message
+        .lines()
+        .map(|l| Line::from(Span::styled(l, Style::default().fg(theme::text_primary()))))
+        .collect();
+    lines.push(Line::raw(""));
+    let (accept_label, accept, refuse_label) = match guard {
+        ConfirmGuard::EnterOrY => ("y / Enter", KeyCode::Enter, "n / Esc"),
+        ConfirmGuard::YOnly => ("y", KeyCode::Char('y'), "n / Esc"),
+        ConfirmGuard::TypeAlias { expected, typed } => {
+            lines.extend(typed_alias_lines(expected, typed));
+            lines.push(Line::raw(""));
+            ("Enter", KeyCode::Enter, "Esc")
+        }
+    };
+
+    let width = (frame.area().width * 54 / 100).max(64);
+    let inner_width = width.min(frame.area().width).saturating_sub(2);
+    let rows: usize = lines
+        .iter()
+        .map(|line| wrapped_rows(&line.to_string(), inner_width as usize))
+        .sum();
+    let height = (rows as u16 + 3).max(8);
+    let area = centered_box(width, height, frame.area());
     frame.render_widget(Clear, area);
 
     let block = Block::default()
@@ -784,28 +1494,37 @@ fn render_confirm_modal(frame: &mut Frame, title: &str, message: &str) {
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    let mut lines: Vec<Line> = message
-        .lines()
-        .map(|l| Line::from(Span::styled(l, Style::default().fg(theme::text_primary()))))
-        .collect();
-    lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
-        Span::styled("y / Enter", theme::key_badge_style()),
-        Span::styled(" confirm    ", theme::muted_style()),
-        Span::styled("n / Esc", theme::key_badge_style()),
-        Span::styled(" cancel", theme::muted_style()),
-    ]));
-
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let bar = Rect {
+        y: inner.y + (rows as u16).min(inner.height.saturating_sub(1)),
+        height: inner.height.min(1),
+        ..inner
+    };
+    render_key_bar(
+        frame,
+        bar,
+        &[
+            (accept_label, "confirm  ", Some(plain_key(accept))),
+            (refuse_label, "cancel", Some(plain_key(KeyCode::Esc))),
+        ],
+    )
 }
 
-fn render_input_modal(frame: &mut Frame, title: &str, prompt: &str, value: &str) {
-    let area = centered_rect(52, 8, frame.area());
+fn render_input_modal(frame: &mut Frame, state: &InputModalState) {
+    let is_local_goto = matches!(state.action, InputAction::GoToLocalPath(_));
+    let width_pct = if matches!(
+        state.action,
+        InputAction::GoToLocalPath(_) | InputAction::GoToRemotePath
+    ) {
+        64
+    } else {
+        54
+    };
+    let area = centered_rect(width_pct, 8, frame.area());
     frame.render_widget(Clear, area);
 
     let block = Block::default()
-        .title(format!(" {title} "))
+        .title(format!(" {} ", state.title))
         .title_style(theme::title_style())
         .borders(Borders::ALL)
         .border_style(theme::border_style(true))
@@ -813,22 +1532,65 @@ fn render_input_modal(frame: &mut Frame, title: &str, prompt: &str, value: &str)
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let lines = vec![
-        Line::from(Span::styled(prompt, theme::muted_style())),
-        Line::raw(""),
-        Line::from(Span::styled(
-            format!(" {value}▌"),
-            Style::default()
-                .fg(theme::text_primary())
-                .bg(theme::bg_highlight()),
-        )),
-        Line::raw(""),
+    let input_line = if state.selected_all && !state.value.is_empty() {
         Line::from(vec![
-            Span::styled("Enter", theme::key_badge_style()),
-            Span::styled(" confirm   ", theme::muted_style()),
-            Span::styled("Esc", theme::key_badge_style()),
-            Span::styled(" cancel", theme::muted_style()),
-        ]),
+            Span::styled(" ", Style::default().bg(theme::bg_highlight())),
+            Span::styled(
+                state.value.as_str(),
+                Style::default()
+                    .fg(theme::bg_surface())
+                    .bg(theme::accent_teal())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", Style::default().bg(theme::bg_highlight())),
+        ])
+    } else {
+        let chars: Vec<char> = state.value.chars().collect();
+        let cur = state.cursor.min(chars.len());
+        let before: String = chars[..cur].iter().collect();
+        let after: String = chars[cur..].iter().collect();
+        let bg = Style::default()
+            .fg(theme::text_primary())
+            .bg(theme::bg_highlight());
+        Line::from(vec![
+            Span::styled(format!(" {before}"), bg),
+            Span::styled(
+                "▌",
+                Style::default()
+                    .fg(theme::accent_teal())
+                    .bg(theme::bg_highlight()),
+            ),
+            Span::styled(format!("{after} "), bg),
+        ])
+    };
+
+    let mut hints = Vec::new();
+    if state.selected_all && !state.value.is_empty() {
+        hints.push(Span::styled("Type/Bksp", theme::key_badge_style()));
+        hints.push(Span::styled(" clear  ", theme::muted_style()));
+        hints.push(Span::styled("→/End", theme::key_badge_style()));
+        hints.push(Span::styled(" edit  ", theme::muted_style()));
+    } else {
+        hints.push(Span::styled("←/→", theme::key_badge_style()));
+        hints.push(Span::styled(" move  ", theme::muted_style()));
+        hints.push(Span::styled("Ctrl+U", theme::key_badge_style()));
+        hints.push(Span::styled(" clear  ", theme::muted_style()));
+    }
+    if is_local_goto {
+        hints.push(Span::styled("Tab", theme::key_badge_style()));
+        hints.push(Span::styled(" complete  ", theme::muted_style()));
+    }
+    hints.push(Span::styled("Enter", theme::key_badge_style()));
+    hints.push(Span::styled(" ok  ", theme::muted_style()));
+    hints.push(Span::styled("Esc", theme::key_badge_style()));
+    hints.push(Span::styled(" cancel", theme::muted_style()));
+
+    let lines = vec![
+        Line::from(Span::styled(state.prompt.as_str(), theme::muted_style())),
+        Line::raw(""),
+        input_line,
+        Line::raw(""),
+        Line::from(hints),
     ];
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -836,18 +1598,20 @@ fn render_input_modal(frame: &mut Frame, title: &str, prompt: &str, value: &str)
 
 fn render_overwrite_guard_modal(frame: &mut Frame, state: &OverwriteGuardState) {
     let preview_count = state.conflicts.len().min(5);
-    let extra_prod = if state.is_prod_host { 2 } else { 0 };
-    let height = (10 + preview_count + extra_prod).min(20) as u16;
-    let area = centered_rect(68, height, frame.area());
+    let is_protected = state.protected_alias.is_some();
+    let extra = if is_protected { 5 } else { 0 };
+    let height = (8 + preview_count + extra).min(20) as u16;
+    let width = (frame.area().width * 68 / 100).max(74);
+    let area = centered_box(width, height, frame.area());
     frame.render_widget(Clear, area);
 
-    let border_color = if state.is_prod_host {
+    let border_color = if is_protected {
         theme::accent_red()
     } else {
         theme::accent_yellow()
     };
-    let title = if state.is_prod_host {
-        " ⚠ PROD — Destination Already Exists "
+    let title = if is_protected {
+        " ⚠ Protected Host — Destination Already Exists "
     } else {
         " Destination Already Exists "
     };
@@ -866,9 +1630,9 @@ fn render_overwrite_guard_modal(frame: &mut Frame, state: &OverwriteGuardState) 
     frame.render_widget(block, area);
 
     let mut lines = Vec::new();
-    if state.is_prod_host {
+    if let Some(alias) = &state.protected_alias {
         lines.push(Line::from(Span::styled(
-            " ⚠ WARNING: Uploading to a host tagged 'prod'!",
+            format!(" ⚠ '{alias}' is a protected host"),
             Style::default()
                 .fg(theme::accent_red())
                 .add_modifier(Modifier::BOLD),
@@ -878,7 +1642,7 @@ fn render_overwrite_guard_modal(frame: &mut Frame, state: &OverwriteGuardState) 
 
     lines.push(Line::from(vec![
         Span::styled(
-            format!(" {} ", state.direction.arrow()),
+            format!(" {} ", state.direction.arrow_for(state.op)),
             Style::default()
                 .fg(theme::accent_teal())
                 .add_modifier(Modifier::BOLD),
@@ -914,10 +1678,17 @@ fn render_overwrite_guard_modal(frame: &mut Frame, state: &OverwriteGuardState) 
         " skip all   ".to_string()
     };
 
+    let (overwrite_key, skip_key) = if let Some(alias) = &state.protected_alias {
+        lines.extend(typed_alias_lines(alias, &state.typed));
+        lines.push(Line::raw(""));
+        (" Enter", "Tab")
+    } else {
+        (" o", "s")
+    };
     lines.push(Line::from(vec![
-        Span::styled(" o/Enter", theme::key_badge_style()),
-        Span::styled(" overwrite (atomic)   ", theme::muted_style()),
-        Span::styled("s", theme::key_badge_style()),
+        Span::styled(overwrite_key, theme::key_badge_style()),
+        Span::styled(" overwrite   ", theme::muted_style()),
+        Span::styled(skip_key, theme::key_badge_style()),
         Span::styled(skip_label, theme::muted_style()),
         Span::styled("Esc", theme::key_badge_style()),
         Span::styled(" cancel", theme::muted_style()),
@@ -1090,229 +1861,4 @@ fn render_host_key_diag_modal(frame: &mut Frame, state: &HostKeyDiagModalState) 
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-}
-
-fn render_help_modal(frame: &mut Frame, scroll: usize, kb: &KeyBindingMap) {
-    let height = frame.area().height.saturating_sub(2).clamp(10, 34);
-    let area = centered_rect(82, height, frame.area());
-    frame.render_widget(Clear, area);
-
-    let entry = |k: String, desc: &'static str| {
-        Line::from(vec![
-            Span::styled(format!("  {k:<17}"), theme::key_badge_style()),
-            Span::styled(desc, Style::default().fg(theme::text_primary())),
-        ])
-    };
-    let section = |title: &'static str| {
-        Line::from(Span::styled(
-            format!(" {title}"),
-            Style::default()
-                .fg(theme::accent_mauve())
-                .add_modifier(Modifier::BOLD),
-        ))
-    };
-
-    let k = |id: ActionId| kb.label_for(id);
-
-    let lines = vec![
-        section("Global"),
-        entry(
-            format!(
-                "{} / {} / {}",
-                k(ActionId::CommandPalette),
-                k(ActionId::History),
-                k(ActionId::EditEthyrConfig)
-            ),
-            "Command Palette  |  Connection History  |  Settings",
-        ),
-        entry(
-            format!(
-                "{} / {} / {} / {}",
-                k(ActionId::TabHosts),
-                k(ActionId::TabFiles),
-                k(ActionId::TabTunnels),
-                k(ActionId::TabSnippets)
-            ),
-            "Switch tabs: Hosts / Files / Tunnels / Snippets",
-        ),
-        entry(
-            format!(
-                "{} / {} / {}",
-                k(ActionId::CycleTheme),
-                k(ActionId::Help),
-                k(ActionId::Quit)
-            ),
-            "Cycle theme  |  Toggle help  |  Quit ethyr",
-        ),
-        Line::raw(""),
-        section("Hosts [1]"),
-        entry(
-            format!(
-                "{} / {} / {}",
-                k(ActionId::HostConnect),
-                k(ActionId::HostAttach),
-                k(ActionId::HostSftp)
-            ),
-            "SSH  |  Attach (1 host or marked/tag panes)  |  Files (SFTP)",
-        ),
-        entry(
-            format!(
-                "{} / {} / {} / {}",
-                k(ActionId::HostSessions),
-                k(ActionId::ToggleInspector),
-                k(ActionId::HostTmuxWindow),
-                k(ActionId::HostTmuxSplit)
-            ),
-            "Remote sessions | Inspector | Local window / vertical split",
-        ),
-        entry(
-            format!(
-                "{} / {} / {} / {} / {}",
-                k(ActionId::HostTelemetry),
-                k(ActionId::HostUserOverride),
-                k(ActionId::HostCopyKey),
-                k(ActionId::HostMark),
-                k(ActionId::HostOpenSnippets)
-            ),
-            "Telemetry | User override | Copy Key | Mark | Snippets",
-        ),
-        entry(
-            format!(
-                "{} / {} / {} / {}",
-                k(ActionId::HostSearch),
-                k(ActionId::HostTagFilter),
-                k(ActionId::HostGroupToggle),
-                k(ActionId::HostSort)
-            ),
-            "Search (tag:,user:,host:,ts:) | Tag | Group | Sort",
-        ),
-        entry(
-            format!(
-                "{} / {} / {} / {}",
-                k(ActionId::HostAdd),
-                k(ActionId::HostEdit),
-                k(ActionId::HostEditRawConfig),
-                k(ActionId::HostDelete)
-            ),
-            "Add / Edit (Import TS) / Raw ssh_config / Delete host",
-        ),
-        entry(
-            format!(
-                "{}/{}/{}/{}/{}/{}/{}/{}",
-                k(ActionId::HostPing),
-                k(ActionId::HostPingAll),
-                k(ActionId::HostPin),
-                k(ActionId::HostToggleTailscaleAll),
-                k(ActionId::HostToggleGit),
-                k(ActionId::HostGlobalRoute),
-                k(ActionId::HostPerHostRoute),
-                k(ActionId::HostKeyPolicy)
-            ),
-            "Ping|All|Pin|TS-All|HideGit|Route|HostKey",
-        ),
-        Line::raw(""),
-        section("Files [2] (Local / Dual-Pane SFTP)"),
-        entry(
-            format!(
-                "{} / {} / {}",
-                k(ActionId::OpenBookmarks),
-                k(ActionId::AddBookmark),
-                k(ActionId::FilesDisconnect)
-            ),
-            "Open Bookmarks  |  Add current dir bookmark  |  Disconnect",
-        ),
-        entry(
-            "Tab / h / l".to_string(),
-            "Switch Local/Remote panes (when connected)",
-        ),
-        entry(
-            "Enter / Bksp".to_string(),
-            "Open directory / Go to parent directory",
-        ),
-        entry(
-            "m / a".to_string(),
-            "Mark/unmark item  |  Select/deselect all in pane",
-        ),
-        entry(
-            format!(
-                "{} / {} / {}",
-                k(ActionId::FilesFilter),
-                k(ActionId::FilesGotoPath),
-                k(ActionId::FilesSort)
-            ),
-            "Filter pane  |  Jump to path (cd)  |  Cycle sort",
-        ),
-        entry(
-            format!(
-                "{} / {} / {}",
-                k(ActionId::FilesToggleDiff),
-                k(ActionId::FilesRsyncSync),
-                k(ActionId::FilesSplit)
-            ),
-            "Toggle Diff  |  Rsync sync  |  SSH tmux split",
-        ),
-        entry(
-            format!("{} / Space", k(ActionId::FilesTransfer)),
-            "Upload/Download (overwrite guard, atomic, Ctrl+x cancel)",
-        ),
-        entry(
-            format!(
-                "{} / {} / {} / {}",
-                k(ActionId::FilesPreview),
-                k(ActionId::FilesMiniEdit),
-                k(ActionId::FilesExternalEdit),
-                k(ActionId::FilesChmod)
-            ),
-            "Preview  |  Mini-editor  |  $EDITOR  |  chmod (octal)",
-        ),
-        entry(
-            format!(
-                "{} / {} / {} / {}",
-                k(ActionId::FilesNewFile),
-                k(ActionId::FilesMkdir),
-                k(ActionId::FilesRename),
-                k(ActionId::FilesDelete)
-            ),
-            "New file  |  Mkdir  |  Rename  |  Delete",
-        ),
-        entry(k(ActionId::FilesToggleHidden), "Toggle dotfiles"),
-        Line::raw(""),
-        section("Tunnels [3] & Snippets [4]"),
-        entry(
-            "Tunnels".to_string(),
-            "Enter/Space: Toggle  |  a: New  |  d: Del  |  X: Stop all",
-        ),
-        entry(
-            "Snippets".to_string(),
-            "Enter: Run multi-host  |  t: Target scope  |  a/e/d: CRUD  |  Tab: Scroll",
-        ),
-    ];
-
-    let inner_height = area.height.saturating_sub(2) as usize;
-    let max_scroll = lines.len().saturating_sub(inner_height);
-    let effective_scroll = scroll.min(max_scroll);
-
-    let title = if max_scroll > 0 {
-        format!(
-            " ethyr — Keybindings ({}/{}) • ↑↓/j/k scroll • Esc close ",
-            effective_scroll + 1,
-            max_scroll + 1
-        )
-    } else {
-        " ethyr — Keybindings (Esc/? close) ".to_string()
-    };
-
-    let block = Block::default()
-        .title(title)
-        .title_style(theme::title_style())
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(true))
-        .style(Style::default().bg(theme::bg_surface()));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    frame.render_widget(
-        Paragraph::new(lines).scroll((effective_scroll as u16, 0)),
-        inner,
-    );
 }

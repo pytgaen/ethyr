@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 
 use crate::app::App;
 use crate::ssh::tunnel::TunnelStatus;
+use crate::ui::text::{column_widths, truncate_middle};
 use crate::ui::theme;
 
 pub fn render_tunnels(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -59,6 +60,21 @@ pub fn render_tunnels(frame: &mut Frame, area: Rect, app: &mut App) {
             .add_modifier(Modifier::BOLD),
     );
 
+    const HIGHLIGHT: &str = "▸ ";
+    let columns = column_widths(
+        &[
+            Constraint::Length(8),
+            Constraint::Percentage(22),
+            Constraint::Length(12),
+            Constraint::Percentage(28),
+            Constraint::Length(13),
+            Constraint::Fill(1),
+        ],
+        area.width.saturating_sub(2),
+        HIGHLIGHT,
+    );
+    let [host_width, spec_width] = [1, 3].map(|i| columns[i] as usize);
+
     let rows: Vec<Row> = entries
         .iter()
         .map(|entry| {
@@ -81,11 +97,11 @@ pub fn render_tunnels(frame: &mut Frame, area: Rect, app: &mut App) {
 
             Row::new([
                 Cell::from(dot).style(state_style),
-                Cell::from(entry.key.host_alias.clone())
+                Cell::from(truncate_middle(&entry.key.host_alias, host_width).into_owned())
                     .style(Style::default().fg(theme::accent_teal())),
                 Cell::from(entry.key.rule.kind.label())
                     .style(Style::default().fg(theme::accent_mauve())),
-                Cell::from(entry.key.rule.spec.clone())
+                Cell::from(truncate_middle(&entry.key.rule.spec, spec_width).into_owned())
                     .style(Style::default().fg(theme::text_primary())),
                 Cell::from(src).style(theme::muted_style()),
                 Cell::from(entry.status.label()).style(state_style),
@@ -93,21 +109,11 @@ pub fn render_tunnels(frame: &mut Frame, area: Rect, app: &mut App) {
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(8),
-            Constraint::Percentage(18),
-            Constraint::Length(12),
-            Constraint::Percentage(26),
-            Constraint::Length(14),
-            Constraint::Fill(1),
-        ],
-    )
-    .header(header)
-    .block(block)
-    .row_highlight_style(theme::selected_row_style(true))
-    .highlight_symbol("▸ ");
+    let table = Table::new(rows, columns.iter().map(|w| Constraint::Length(*w)))
+        .header(header)
+        .block(block)
+        .row_highlight_style(theme::selected_row_style(true))
+        .highlight_symbol(HIGHLIGHT);
 
     let mut state = TableState::default();
     state.select(Some(app.tunnel_selected.min(entries.len() - 1)));

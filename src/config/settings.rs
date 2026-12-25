@@ -8,6 +8,7 @@ use serde::Deserialize;
 use crate::actions::{ActionId, ActionScope, KeyBindingMap, all_actions};
 use crate::config::SshHost;
 use crate::config::state::{LocalState, StatePresence};
+use crate::fsutil::{WriteMode, atomic_write, parent_dir};
 use crate::ssh::options::HostKeyPolicy;
 use crate::ssh::route::RoutePolicy;
 use crate::ui::theme::ThemeName;
@@ -55,6 +56,7 @@ pub struct SshConfigSection {
     pub host_key_policy: Option<String>,
     pub route: Option<String>,
     pub default_session: Option<String>,
+    pub return_to_tui: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -68,6 +70,9 @@ pub struct TailscaleConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct SftpConfig {
     pub show_hidden: Option<bool>,
+    pub local_dual_pane: Option<bool>,
+    pub preserve_permissions: Option<bool>,
+    pub preserve_timestamps: Option<bool>,
     pub confirm_overwrite: Option<bool>,
     pub default_local_dir: Option<String>,
     pub interactive_auth: Option<bool>,
@@ -242,6 +247,7 @@ pub struct EffectiveSettings {
     pub host_key_policy: Sourced<HostKeyPolicy>,
     pub route: Sourced<RoutePolicy>,
     pub default_session: Sourced<String>,
+    pub return_to_tui: Sourced<bool>,
 
     // [tailscale]
     pub tailscale_enabled: Sourced<bool>,
@@ -249,6 +255,9 @@ pub struct EffectiveSettings {
 
     // [sftp]
     pub sftp_show_hidden: Sourced<bool>,
+    pub sftp_local_dual_pane: Sourced<bool>,
+    pub sftp_preserve_permissions: Sourced<bool>,
+    pub sftp_preserve_timestamps: Sourced<bool>,
     pub sftp_confirm_overwrite: Sourced<bool>,
     pub sftp_default_local_dir: Sourced<Option<PathBuf>>,
     pub sftp_interactive_auth: Sourced<bool>,
@@ -286,6 +295,13 @@ impl EffectiveSettings {
             return true;
         }
         self.sftp_confirm_overwrite.value
+    }
+
+    pub fn default_preserve_attrs(&self) -> crate::sftp::PreserveAttrs {
+        crate::sftp::PreserveAttrs {
+            permissions: self.sftp_preserve_permissions.value,
+            timestamps: self.sftp_preserve_timestamps.value,
+        }
     }
 
     pub fn format_show_table(&self) -> String {
@@ -365,6 +381,11 @@ impl EffectiveSettings {
                 self.default_session.source,
             ),
             (
+                "ssh.return_to_tui",
+                self.return_to_tui.value.to_string(),
+                self.return_to_tui.source,
+            ),
+            (
                 "tailscale.enabled",
                 self.tailscale_enabled.value.to_string(),
                 self.tailscale_enabled.source,
@@ -378,6 +399,21 @@ impl EffectiveSettings {
                 "sftp.show_hidden",
                 self.sftp_show_hidden.value.to_string(),
                 self.sftp_show_hidden.source,
+            ),
+            (
+                "sftp.local_dual_pane",
+                self.sftp_local_dual_pane.value.to_string(),
+                self.sftp_local_dual_pane.source,
+            ),
+            (
+                "sftp.preserve_permissions",
+                self.sftp_preserve_permissions.value.to_string(),
+                self.sftp_preserve_permissions.source,
+            ),
+            (
+                "sftp.preserve_timestamps",
+                self.sftp_preserve_timestamps.value.to_string(),
+                self.sftp_preserve_timestamps.source,
             ),
             (
                 "sftp.confirm_overwrite",
@@ -516,6 +552,9 @@ impl ConfigFile {
         if let Some(v) = &self.ssh.default_session {
             ssh.push(format!("default_session = {}", q(v)));
         }
+        if let Some(v) = self.ssh.return_to_tui {
+            ssh.push(format!("return_to_tui = {v}"));
+        }
         push_section(&mut out, "ssh", &ssh);
 
         let mut tailscale = Vec::new();
@@ -530,6 +569,15 @@ impl ConfigFile {
         let mut sftp = Vec::new();
         if let Some(v) = self.sftp.show_hidden {
             sftp.push(format!("show_hidden = {v}"));
+        }
+        if let Some(v) = self.sftp.local_dual_pane {
+            sftp.push(format!("local_dual_pane = {v}"));
+        }
+        if let Some(v) = self.sftp.preserve_permissions {
+            sftp.push(format!("preserve_permissions = {v}"));
+        }
+        if let Some(v) = self.sftp.preserve_timestamps {
+            sftp.push(format!("preserve_timestamps = {v}"));
         }
         if let Some(v) = self.sftp.confirm_overwrite {
             sftp.push(format!("confirm_overwrite = {v}"));
@@ -606,25 +654,11 @@ pub fn save_config_atomic(path: &Path, cfg: &ConfigFile) -> Result<ValidatedConf
             .join("; ")
     })?;
 
-    use std::io::Write;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_dir(path);
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".ethyr-cfg-")
-        .suffix(".tmp")
-        .tempfile_in(parent)
-        .map_err(|e| format!("Failed to stage config.toml: {e}"))?;
-    tmp.write_all(toml_text.as_bytes())
-        .map_err(|e| format!("Failed to write config.toml: {e}"))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| format!("Failed to sync config.toml: {e}"))?;
-    tmp.persist(path)
-        .map_err(|e| format!("Failed to replace {}: {}", path.display(), e.error))?;
+    atomic_write(path, toml_text.as_bytes(), WriteMode::Keep { new: 0o600 })
+        .map_err(|e| format!("{e:#}"))?;
     Ok(validated)
 }
 
@@ -651,9 +685,13 @@ pub enum SettingId {
     HostKeyPolicy,
     RoutePolicy,
     DefaultSession,
+    ReturnToTui,
     TailscaleEnabled,
     TailscaleShowOffline,
     SftpShowHidden,
+    SftpLocalDualPane,
+    SftpPreservePermissions,
+    SftpPreserveTimestamps,
     SftpConfirmOverwrite,
     SftpDefaultLocalDir,
     SftpInteractiveAuth,
@@ -796,6 +834,16 @@ pub fn all_setting_descriptors() -> Vec<SettingDescriptor> {
             kind: SettingKind::Text,
         },
         SettingDescriptor {
+            id: SettingId::ReturnToTui,
+            category: "SSH",
+            key: "ssh.return_to_tui".into(),
+            label: "Return After SSH".into(),
+            description: "Come back to ethyr when an SSH or tmux session ends (always done while tunnels run).",
+            default_display: "false".into(),
+            possible_values: "true | false",
+            kind: SettingKind::Bool,
+        },
+        SettingDescriptor {
             id: SettingId::TailscaleEnabled,
             category: "Tailscale",
             key: "tailscale.enabled".into(),
@@ -822,6 +870,36 @@ pub fn all_setting_descriptors() -> Vec<SettingDescriptor> {
             label: "Show Dotfiles".into(),
             description: "Show hidden files starting with '.' by default in Files/SFTP panes.",
             default_display: "false".into(),
+            possible_values: "true | false",
+            kind: SettingKind::Bool,
+        },
+        SettingDescriptor {
+            id: SettingId::SftpLocalDualPane,
+            category: "Files / SFTP",
+            key: "sftp.local_dual_pane".into(),
+            label: "Local Dual-Pane".into(),
+            description: "Open [2] Files with two side-by-side local panes by default (toggle anytime with 'p').",
+            default_display: "false".into(),
+            possible_values: "true | false",
+            kind: SettingKind::Bool,
+        },
+        SettingDescriptor {
+            id: SettingId::SftpPreservePermissions,
+            category: "Files / SFTP",
+            key: "sftp.preserve_permissions".into(),
+            label: "Preserve Permissions (chmod)".into(),
+            description: "Preserve file & directory permissions on Copy & Rsync (local & remote) by default.",
+            default_display: "true".into(),
+            possible_values: "true | false",
+            kind: SettingKind::Bool,
+        },
+        SettingDescriptor {
+            id: SettingId::SftpPreserveTimestamps,
+            category: "Files / SFTP",
+            key: "sftp.preserve_timestamps".into(),
+            label: "Preserve Timestamps".into(),
+            description: "Preserve modified timestamps on Copy & Rsync (local & remote) by default.",
+            default_display: "true".into(),
             possible_values: "true | false",
             kind: SettingKind::Bool,
         },
@@ -914,9 +992,6 @@ pub fn all_setting_descriptors() -> Vec<SettingDescriptor> {
     ];
 
     for spec in all_actions() {
-        if spec.default_key.is_empty() {
-            continue;
-        }
         let cat = match spec.scope {
             ActionScope::Global => "Keybindings · Global",
             ActionScope::Hosts => "Keybindings · Hosts",
@@ -934,7 +1009,11 @@ pub fn all_setting_descriptors() -> Vec<SettingDescriptor> {
             ),
             label: spec.label.to_string(),
             description: "Custom keybinding (case-sensitive; collisions across active scopes are blocked).",
-            default_display: spec.default_key.to_string(),
+            default_display: if spec.default_key.is_empty() {
+                "(none)".to_string()
+            } else {
+                spec.default_key.to_string()
+            },
             possible_values: "key combo e.g. ctrl+p, alt+z, enter, tab, I, f",
             kind: SettingKind::Keybinding(spec.scope, spec.id),
         });
@@ -984,6 +1063,10 @@ impl EffectiveSettings {
                 self.default_session.value.clone(),
                 self.default_session.source,
             ),
+            SettingId::ReturnToTui => (
+                self.return_to_tui.value.to_string(),
+                self.return_to_tui.source,
+            ),
             SettingId::TailscaleEnabled => (
                 self.tailscale_enabled.value.to_string(),
                 self.tailscale_enabled.source,
@@ -995,6 +1078,18 @@ impl EffectiveSettings {
             SettingId::SftpShowHidden => (
                 self.sftp_show_hidden.value.to_string(),
                 self.sftp_show_hidden.source,
+            ),
+            SettingId::SftpLocalDualPane => (
+                self.sftp_local_dual_pane.value.to_string(),
+                self.sftp_local_dual_pane.source,
+            ),
+            SettingId::SftpPreservePermissions => (
+                self.sftp_preserve_permissions.value.to_string(),
+                self.sftp_preserve_permissions.source,
+            ),
+            SettingId::SftpPreserveTimestamps => (
+                self.sftp_preserve_timestamps.value.to_string(),
+                self.sftp_preserve_timestamps.source,
             ),
             SettingId::SftpConfirmOverwrite => (
                 self.sftp_confirm_overwrite.value.to_string(),
@@ -1373,6 +1468,11 @@ pub fn resolve_effective(
         Sourced::new(RoutePolicy::default(), SettingSource::Default)
     };
 
+    let return_to_tui = match cfg.raw.ssh.return_to_tui {
+        Some(b) => Sourced::new(b, SettingSource::ConfigToml),
+        None => Sourced::new(false, SettingSource::Default),
+    };
+
     let default_session = match cfg.raw.ssh.default_session.clone() {
         Some(s) => Sourced::new(s.trim().to_string(), SettingSource::ConfigToml),
         None => Sourced::new("main".to_string(), SettingSource::Default),
@@ -1391,6 +1491,21 @@ pub fn resolve_effective(
     let sftp_show_hidden = match cfg.raw.sftp.show_hidden {
         Some(b) => Sourced::new(b, SettingSource::ConfigToml),
         None => Sourced::new(false, SettingSource::Default),
+    };
+
+    let sftp_local_dual_pane = match cfg.raw.sftp.local_dual_pane {
+        Some(b) => Sourced::new(b, SettingSource::ConfigToml),
+        None => Sourced::new(false, SettingSource::Default),
+    };
+
+    let sftp_preserve_permissions = match cfg.raw.sftp.preserve_permissions {
+        Some(b) => Sourced::new(b, SettingSource::ConfigToml),
+        None => Sourced::new(true, SettingSource::Default),
+    };
+
+    let sftp_preserve_timestamps = match cfg.raw.sftp.preserve_timestamps {
+        Some(b) => Sourced::new(b, SettingSource::ConfigToml),
+        None => Sourced::new(true, SettingSource::Default),
     };
 
     let sftp_confirm_overwrite = match cfg.raw.sftp.confirm_overwrite {
@@ -1464,9 +1579,13 @@ pub fn resolve_effective(
         host_key_policy,
         route,
         default_session,
+        return_to_tui,
         tailscale_enabled,
         tailscale_show_offline,
         sftp_show_hidden,
+        sftp_local_dual_pane,
+        sftp_preserve_permissions,
+        sftp_preserve_timestamps,
         sftp_confirm_overwrite,
         sftp_default_local_dir,
         sftp_interactive_auth,
@@ -1592,6 +1711,7 @@ auto_ping = false
 host_key_policy = "ask"
 route = "lan-first"
 default_session = "main"
+return_to_tui = true
 
 [tailscale]
 enabled = true

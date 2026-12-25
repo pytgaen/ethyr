@@ -3,6 +3,7 @@ pub mod history;
 pub mod parser;
 pub mod settings;
 pub mod state;
+pub mod store;
 pub mod writer;
 
 use std::path::{Path, PathBuf};

@@ -5,6 +5,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::editor::{EditorBarMode, MiniEditor, SyntaxKind};
+use crate::text_encoding::TextEncoding;
+use crate::ui::text::{truncate_middle, width};
 use crate::ui::theme;
 
 #[derive(Debug, Default, Clone)]
@@ -62,15 +64,23 @@ fn render_mini_editor_mode(
     } else {
         ""
     };
-    let prod_badge = if is_prod { " ⚠ PROD " } else { "" };
+    let prod_badge = if is_prod { " ⚠ PROTECTED " } else { "" };
     let wrap_badge = if editor.word_wrap { " [WRAP]" } else { "" };
-    let title = format!(
-        " {prod_badge}Edit: {}{dirty_badge}  [{}]{wrap_badge}  Ln {}, Col {} ",
-        editor.target.location_label(),
+    let encoding_badge = match editor.encoding {
+        TextEncoding::Utf8 => String::new(),
+        other => format!(" [{}]", other.label()),
+    };
+    let before = format!(" {prod_badge}Edit: ");
+    let after = format!(
+        "{dirty_badge}  [{}]{encoding_badge}{wrap_badge}  Ln {}, Col {} ",
         editor.syntax.label(),
         editor.cursor_row + 1,
         editor.cursor_col + 1
     );
+    // A long path is shortened rather than hiding what follows it.
+    let room = (area.width as usize).saturating_sub(2 + width(&before) + width(&after));
+    let location = editor.target.location_label();
+    let title = format!("{before}{}{after}", truncate_middle(&location, room));
 
     let block = Block::default()
         .title(title)
@@ -292,7 +302,27 @@ fn render_code_row(
 }
 
 fn render_bottom_bar(frame: &mut Frame, area: Rect, editor: &MiniEditor) {
-    let line = if editor.confirm_close {
+    let line = if let Some(conflict) = &editor.conflict {
+        let mut spans = vec![Span::styled(
+            if conflict.found.is_some() {
+                " ⚠ File changed meanwhile!  "
+            } else {
+                " ⚠ File deleted meanwhile!  "
+            },
+            Style::default()
+                .fg(theme::accent_red())
+                .add_modifier(Modifier::BOLD),
+        )];
+        spans.push(Span::styled("o", theme::key_badge_style()));
+        spans.push(Span::styled(" overwrite  ", theme::muted_style()));
+        if conflict.found.is_some() {
+            spans.push(Span::styled("r", theme::key_badge_style()));
+            spans.push(Span::styled(" load theirs  ", theme::muted_style()));
+        }
+        spans.push(Span::styled("Esc", theme::key_badge_style()));
+        spans.push(Span::styled(" keep editing", theme::muted_style()));
+        Line::from(spans)
+    } else if editor.confirm_close {
         Line::from(vec![
             Span::styled(
                 " ⚠ Unsaved changes!  ",
@@ -432,6 +462,39 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, editor: &MiniEditor) {
         Paragraph::new(line).style(Style::default().bg(theme::bg_surface())),
         area,
     );
+}
+
+/// Highlight a single text line into styled `Span`s using `ethyr`'s syntax highlighter and
+/// optional case-insensitive search highlight.
+pub fn highlight_line_spans(
+    line: &str,
+    syntax: SyntaxKind,
+    search_lower: &str,
+    bg: ratatui::style::Color,
+) -> Vec<Span<'static>> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let styles = style_line_chars(line, syntax, search_lower, bg);
+    let mut spans = Vec::new();
+    let mut run_text = String::new();
+    let mut run_style: Option<Style> = None;
+    for (ch, st) in chars.into_iter().zip(styles) {
+        if run_style == Some(st) {
+            run_text.push(ch);
+        } else {
+            if let Some(prev) = run_style.take() {
+                spans.push(Span::styled(std::mem::take(&mut run_text), prev));
+            }
+            run_text.push(ch);
+            run_style = Some(st);
+        }
+    }
+    if let Some(last) = run_style {
+        spans.push(Span::styled(run_text, last));
+    }
+    spans
 }
 
 /// Lightweight, allocation-minimal per-character syntax highlighter aligned with `ethyr`'s active theme.

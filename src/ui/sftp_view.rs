@@ -6,38 +6,36 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table, TableState};
 
+use crate::actions::ActionId;
 use crate::app::{App, SftpPane};
 use crate::sftp::sync::{DiffStatus, PaneDiffSummary, compute_pane_diff};
-use crate::sftp::{FileEntry, format_size};
-use crate::ui::theme;
+use crate::sftp::sync_run::SyncState;
+use crate::sftp::{FileEntry, FileTotal, TransferOp, TransferProgress, TransferSize, format_size};
+use crate::ui::text::{column_widths, truncate_middle, width};
+use crate::ui::{compact_bar, is_compact, theme};
 
 pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
-    let has_progress = app.sftp.transfer.is_some() || app.sftp.busy_label.is_some();
-    let constraints = if has_progress {
-        vec![
-            Constraint::Length(3),
-            Constraint::Min(6),
-            Constraint::Length(3),
-        ]
-    } else {
-        vec![
-            Constraint::Length(3),
-            Constraint::Min(6),
-            Constraint::Length(1),
-        ]
-    };
+    let has_progress = app.sftp.transfer.is_some()
+        || long_sync_copy(app).is_some()
+        || app.sftp.busy_label.is_some();
+    let constraints = [
+        Constraint::Length(if is_compact(frame) { 1 } else { 3 }),
+        Constraint::Min(6),
+        Constraint::Length(if has_progress { 3 } else { 1 }),
+    ];
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
         .split(area);
 
-    let dual_pane = app.sftp.remote_client.is_some() || app.sftp.connecting;
+    let dual_pane = app.sftp.is_dual_pane();
+    let local_dual = app.sftp.is_local_dual_pane();
     if !dual_pane {
         app.sftp.active_pane = SftpPane::Local;
     }
 
-    let diff_summary = if app.sftp.diff_mode && app.sftp.remote_client.is_some() {
+    let diff_summary = if app.sftp.diff_mode && (app.sftp.remote_client.is_some() || local_dual) {
         Some(compute_pane_diff(
             &app.sftp.local_entries,
             &app.sftp.remote_entries,
@@ -62,21 +60,53 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             format!(" [{} marked]", app.sftp.remote_marked.len())
         };
-        let prod_badge = if app.is_sftp_remote_prod() {
-            " ⚠ PROTECTED"
+        let narrow = chunks[1].width < 80;
+        let pane_width = if narrow {
+            chunks[1].width
         } else {
-            ""
+            chunks[1].width / 2
         };
-        let remote_title = match &app.sftp.remote_alias {
-            Some(alias) if app.sftp.connecting => format!(" Remote ({alias}): connecting... "),
-            Some(alias) if app.sftp.remote_client.is_some() => {
-                format!(
-                    " Remote ({alias}{prod_badge}): {}{remote_sel_badge} ",
-                    app.sftp.remote_dir
-                )
+        let remote_title = if let Some(pv) = &app.sftp.remote_panelized {
+            let prefix = if local_dual {
+                " Local (Right) "
+            } else {
+                " Remote "
+            };
+            panelized_title(prefix, pv, &remote_sel_badge, pane_width)
+        } else if local_dual {
+            pane_title(
+                if narrow {
+                    " [Tab→Left] Local (R): "
+                } else {
+                    " Local (Right): "
+                },
+                &app.sftp.right_local_dir.display().to_string(),
+                &remote_sel_badge,
+                pane_width,
+            )
+        } else {
+            let prod_badge = if app.sftp.connection_lost() {
+                " ✗ connection lost"
+            } else if app.is_sftp_remote_prod() {
+                " ⚠ PROTECTED"
+            } else {
+                ""
+            };
+            match &app.sftp.remote_alias {
+                Some(alias) if app.sftp.connecting => format!(" Remote ({alias}): connecting... "),
+                Some(alias) if app.sftp.remote_client.is_some() => pane_title(
+                    &if narrow {
+                        format!(" [Tab→Local] Remote ({alias}{prod_badge}): ")
+                    } else {
+                        format!(" Remote ({alias}{prod_badge}): ")
+                    },
+                    &app.sftp.remote_dir,
+                    &remote_sel_badge,
+                    pane_width,
+                ),
+                Some(alias) => format!(" Remote ({alias}): disconnected "),
+                None => " Remote: not connected ".to_string(),
             }
-            Some(alias) => format!(" Remote ({alias}): disconnected "),
-            None => " Remote: not connected ".to_string(),
         };
         let empty_hint = if app.sftp.connecting {
             Some("Connecting via `ssh -T <host> -s sftp`...")
@@ -85,21 +115,33 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         };
 
         // Spec §8: below 80 columns, show a single SFTP pane at a time; Tab toggles active pane.
-        if chunks[1].width < 80 {
+        if narrow {
             match app.sftp.active_pane {
                 SftpPane::Local => {
                     app.ui_rects.sftp_local = chunks[1];
                     app.ui_rects.sftp_remote = Rect::default();
-                    let local_title = format!(
-                        " Local [Tab→Remote]: {}{local_sel_badge} ",
-                        app.sftp.local_dir.display()
-                    );
+                    let local_title = if let Some(pv) = &app.sftp.local_panelized {
+                        panelized_title(" Local ", pv, &local_sel_badge, chunks[1].width)
+                    } else {
+                        pane_title(
+                            if local_dual {
+                                " Local (L) [Tab→Right]: "
+                            } else {
+                                " Local [Tab→Remote]: "
+                            },
+                            &app.sftp.local_dir.display().to_string(),
+                            &local_sel_badge,
+                            chunks[1].width,
+                        )
+                    };
                     app.ui_rects.sftp_local_offset = render_pane(
                         frame,
                         chunks[1],
                         &local_title,
                         &local_entries,
                         &app.sftp.local_marked,
+                        &app.sftp.local_dir_sizes,
+                        &app.sftp.dir_size_pending,
                         diff_summary.as_ref().map(|d| &d.local),
                         app.sftp.local_selected,
                         true,
@@ -110,13 +152,14 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 SftpPane::Remote => {
                     app.ui_rects.sftp_local = Rect::default();
                     app.ui_rects.sftp_remote = chunks[1];
-                    let narrow_remote_title = format!(" [Tab→Local]{remote_title}");
                     app.ui_rects.sftp_remote_offset = render_pane(
                         frame,
                         chunks[1],
-                        &narrow_remote_title,
+                        &remote_title,
                         &remote_entries,
                         &app.sftp.remote_marked,
+                        &app.sftp.remote_dir_sizes,
+                        &app.sftp.dir_size_pending,
                         diff_summary.as_ref().map(|d| &d.remote),
                         app.sftp.remote_selected,
                         true,
@@ -134,13 +177,33 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
             app.ui_rects.sftp_local = panes[0];
             app.ui_rects.sftp_remote = panes[1];
 
-            let local_title = format!(" Local: {}{local_sel_badge} ", app.sftp.local_dir.display());
+            let local_title = if let Some(pv) = &app.sftp.local_panelized {
+                let prefix = if local_dual {
+                    " Local (Left) "
+                } else {
+                    " Local "
+                };
+                panelized_title(prefix, pv, &local_sel_badge, panes[0].width)
+            } else {
+                pane_title(
+                    if local_dual {
+                        " Local (Left): "
+                    } else {
+                        " Local: "
+                    },
+                    &app.sftp.local_dir.display().to_string(),
+                    &local_sel_badge,
+                    panes[0].width,
+                )
+            };
             let local_offset = render_pane(
                 frame,
                 panes[0],
                 &local_title,
                 &local_entries,
                 &app.sftp.local_marked,
+                &app.sftp.local_dir_sizes,
+                &app.sftp.dir_size_pending,
                 diff_summary.as_ref().map(|d| &d.local),
                 app.sftp.local_selected,
                 app.sftp.active_pane == SftpPane::Local,
@@ -153,6 +216,8 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 &remote_title,
                 &remote_entries,
                 &app.sftp.remote_marked,
+                &app.sftp.remote_dir_sizes,
+                &app.sftp.dir_size_pending,
                 diff_summary.as_ref().map(|d| &d.remote),
                 app.sftp.remote_selected,
                 app.sftp.active_pane == SftpPane::Remote,
@@ -168,16 +233,24 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         app.ui_rects.sftp_remote = Rect::default();
         app.ui_rects.sftp_remote_offset = 0;
 
-        let local_title = format!(
-            " Local Files: {}{local_sel_badge} ",
-            app.sftp.local_dir.display()
-        );
+        let local_title = if let Some(pv) = &app.sftp.local_panelized {
+            panelized_title(" Local Files ", pv, &local_sel_badge, chunks[1].width)
+        } else {
+            pane_title(
+                " Local Files: ",
+                &app.sftp.local_dir.display().to_string(),
+                &local_sel_badge,
+                chunks[1].width,
+            )
+        };
         let local_offset = render_pane(
             frame,
             chunks[1],
             &local_title,
             &local_entries,
             &app.sftp.local_marked,
+            &app.sftp.local_dir_sizes,
+            &app.sftp.dir_size_pending,
             None,
             app.sftp.local_selected,
             true,
@@ -193,6 +266,26 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+/// Title of a pane, its path shortened in the middle: the end is where the user is.
+fn pane_title(label: &str, path: &str, badge: &str, pane_width: u16) -> String {
+    let room = (pane_width as usize).saturating_sub(width(label) + width(badge) + 3);
+    format!("{label}{}{badge} ", truncate_middle(path, room))
+}
+
+fn panelized_title(
+    prefix: &str,
+    pv: &crate::sftp::find::PanelizedView,
+    badge: &str,
+    pane_width: u16,
+) -> String {
+    let plus = if pv.truncated { "+" } else { "" };
+    let count = format!("({}{plus})", pv.entries.len());
+    let tail = format!(" {count} — Esc:exit]{badge} ");
+    let head = format!("{prefix}[FIND: ");
+    let room = (pane_width as usize).saturating_sub(width(&head) + width(&tail) + 3);
+    format!("{head}{}{tail}", truncate_middle(&pv.label, room))
+}
+
 fn render_sftp_toolbar(
     frame: &mut Frame,
     area: Rect,
@@ -200,34 +293,73 @@ fn render_sftp_toolbar(
     diff: Option<&PaneDiffSummary>,
     dual_pane: bool,
 ) {
+    let local_dual = app.sftp.is_local_dual_pane();
     let pane_name = match app.sftp.active_pane {
+        SftpPane::Local if local_dual => "Local (L)",
         SftpPane::Local => "Local",
+        SftpPane::Remote if local_dual => "Local (R)",
         SftpPane::Remote => "Remote",
     };
     let hidden_label = if app.sftp.show_hidden { "On" } else { "Off" };
-    let title = if dual_pane {
-        let diff_label = match diff {
+    let kb = &app.settings.keybindings;
+    let k = |id: ActionId| kb.label_for(id);
+    let mut settings = vec![
+        format!(
+            "Sort [{}]: {}",
+            k(ActionId::FilesSort),
+            app.sftp.sort.label()
+        ),
+        format!(
+            "Dotfiles [{}]: {hidden_label}",
+            k(ActionId::FilesToggleHidden)
+        ),
+    ];
+    if dual_pane {
+        settings.push(match diff {
             Some(d) => format!(
-                "ON (+{}L / +{}R / ≠{})",
-                d.local_only, d.remote_only, d.changed
+                "Diff [{}]: ON (+{}L / +{}R / ≠{})",
+                k(ActionId::FilesToggleDiff),
+                d.local_only,
+                d.remote_only,
+                d.changed
             ),
-            None => "Off".to_string(),
-        };
-        format!(
-            " Filter {pane_name} (/)  •  Sort [o]: {}  •  Dotfiles [.]: {hidden_label}  •  Diff [D]: {diff_label} ",
-            app.sftp.sort.label()
-        )
-    } else if area.width >= 96 {
-        format!(
-            " Filter (/)  •  Sort [o]: {}  •  Dotfiles [.]: {hidden_label}  •  [1] Hosts → f: connect remote ",
-            app.sftp.sort.label()
-        )
+            None => format!("Diff [{}]: Off", k(ActionId::FilesToggleDiff)),
+        });
     } else {
-        format!(
-            " Filter (/)  •  Sort [o]: {}  •  Dotfiles [.]: {hidden_label} ",
-            app.sftp.sort.label()
-        )
-    };
+        settings.push(format!("Dual [{}]: Off", k(ActionId::FilesToggleDualPane)));
+        settings.push("[1] Hosts → f: connect remote".to_string());
+    }
+    let active_query = app.sftp.active_filter();
+
+    if is_compact(frame) {
+        let lead = if app.sftp.filter_active {
+            vec![
+                Span::styled(" / ", Style::default().fg(theme::accent_yellow())),
+                Span::styled(
+                    format!("{active_query}▌"),
+                    Style::default().fg(theme::text_primary()),
+                ),
+            ]
+        } else if active_query.is_empty() {
+            vec![
+                Span::styled(" /", theme::key_badge_style()),
+                Span::styled(format!(" Filter {pane_name}"), theme::muted_style()),
+            ]
+        } else {
+            vec![
+                Span::styled(
+                    format!(" {pane_name} filter: {active_query}"),
+                    Style::default().fg(theme::accent_teal()),
+                ),
+                Span::styled(" (Esc to clear)", theme::muted_style()),
+            ]
+        };
+        let bar = compact_bar(area.width, lead, &settings);
+        frame.render_widget(Paragraph::new(bar), area);
+        return;
+    }
+
+    let title = format!(" Filter {pane_name} (/)  •  {} ", settings.join("  •  "));
 
     let block = Block::default()
         .title(title)
@@ -245,7 +377,6 @@ fn render_sftp_toolbar(
         .borders(Borders::ALL)
         .border_style(theme::border_style(app.sftp.filter_active));
 
-    let active_query = app.sftp.active_filter();
     let line = if app.sftp.filter_active {
         Line::from(vec![
             Span::styled(" / ", Style::default().fg(theme::accent_yellow())),
@@ -264,42 +395,59 @@ fn render_sftp_toolbar(
             Span::styled("   (Esc to clear)", theme::muted_style()),
         ])
     } else if dual_pane {
-        Line::from(vec![
-            Span::styled(" b", theme::key_badge_style()),
+        let mut spans = vec![
+            Span::styled(
+                format!(" {}", k(ActionId::OpenBookmarks)),
+                theme::key_badge_style(),
+            ),
             Span::styled(" bookmarks  ", theme::muted_style()),
-            Span::styled("v", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesPreview), theme::key_badge_style()),
             Span::styled(" preview  ", theme::muted_style()),
-            Span::styled("e", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesMiniEdit), theme::key_badge_style()),
             Span::styled(" edit  ", theme::muted_style()),
-            Span::styled("E", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesExternalEdit), theme::key_badge_style()),
             Span::styled(" $EDITOR  ", theme::muted_style()),
-            Span::styled("M", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesChmod), theme::key_badge_style()),
             Span::styled(" chmod  ", theme::muted_style()),
-            Span::styled("D", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesToggleDiff), theme::key_badge_style()),
             Span::styled(" diff  ", theme::muted_style()),
-            Span::styled("S", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesRsyncSync), theme::key_badge_style()),
             Span::styled(" rsync", theme::muted_style()),
-        ])
+        ];
+        if local_dual {
+            spans.push(Span::styled("  ", theme::muted_style()));
+            spans.push(Span::styled(
+                k(ActionId::FilesToggleDualPane),
+                theme::key_badge_style(),
+            ));
+            spans.push(Span::styled(" 1-pane", theme::muted_style()));
+        }
+        Line::from(spans)
     } else {
         Line::from(vec![
-            Span::styled(" b", theme::key_badge_style()),
+            Span::styled(
+                format!(" {}", k(ActionId::OpenBookmarks)),
+                theme::key_badge_style(),
+            ),
             Span::styled(" bookmarks  ", theme::muted_style()),
-            Span::styled("v", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesPreview), theme::key_badge_style()),
             Span::styled(" preview  ", theme::muted_style()),
-            Span::styled("e", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesMiniEdit), theme::key_badge_style()),
             Span::styled(" edit  ", theme::muted_style()),
-            Span::styled("E", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesExternalEdit), theme::key_badge_style()),
             Span::styled(" $EDITOR  ", theme::muted_style()),
-            Span::styled("n", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesNewFile), theme::key_badge_style()),
             Span::styled(" file  ", theme::muted_style()),
-            Span::styled("N", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesMkdir), theme::key_badge_style()),
             Span::styled(" dir  ", theme::muted_style()),
-            Span::styled("R", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesRename), theme::key_badge_style()),
             Span::styled(" rename  ", theme::muted_style()),
-            Span::styled("d", theme::key_badge_style()),
+            Span::styled(k(ActionId::FilesDelete), theme::key_badge_style()),
             Span::styled(" del  ", theme::muted_style()),
-            Span::styled("g", theme::key_badge_style()),
-            Span::styled(" cd", theme::muted_style()),
+            Span::styled(k(ActionId::FilesGotoPath), theme::key_badge_style()),
+            Span::styled(" cd  ", theme::muted_style()),
+            Span::styled(k(ActionId::FilesToggleDualPane), theme::key_badge_style()),
+            Span::styled(" dual", theme::muted_style()),
         ])
     };
 
@@ -313,6 +461,8 @@ fn render_pane(
     title: &str,
     entries: &[&FileEntry],
     marked: &HashSet<String>,
+    dir_sizes: &HashMap<String, u64>,
+    dir_size_pending: &HashSet<String>,
     diff_map: Option<&HashMap<String, DiffStatus>>,
     selected: usize,
     active: bool,
@@ -357,6 +507,10 @@ fn render_pane(
         widths.push(Constraint::Length(16));
     }
 
+    let highlight = if active { "▸" } else { " " };
+    let columns = column_widths(&widths, area.width.saturating_sub(2), highlight);
+    let name_width = columns[1] as usize;
+
     let header = Row::new(header_cells).style(
         Style::default()
             .fg(theme::accent_blue())
@@ -395,19 +549,28 @@ fn render_pane(
                 )
             } else if e.is_dir {
                 (
-                    format!("▸ {}/", e.name),
+                    format!(
+                        "▸ {}/",
+                        truncate_middle(&e.name, name_width.saturating_sub(3))
+                    ),
                     Style::default()
                         .fg(theme::accent_blue())
                         .add_modifier(Modifier::BOLD),
                 )
             } else if e.is_symlink {
                 (
-                    format!("↪ {}", e.name),
+                    format!(
+                        "↪ {}",
+                        truncate_middle(&e.name, name_width.saturating_sub(2))
+                    ),
                     Style::default().fg(theme::accent_teal()),
                 )
             } else {
                 (
-                    format!("  {}", e.name),
+                    format!(
+                        "  {}",
+                        truncate_middle(&e.name, name_width.saturating_sub(2))
+                    ),
                     Style::default().fg(theme::text_primary()),
                 )
             };
@@ -425,10 +588,18 @@ fn render_pane(
                 }
             }
 
-            let size_str = if e.is_dir {
-                "<DIR>".to_string()
+            let (size_str, size_style) = if e.is_parent {
+                ("<DIR>".to_string(), theme::muted_style())
+            } else if e.is_dir {
+                if let Some(&sz) = dir_sizes.get(&e.path) {
+                    (format_size(sz), Style::default().fg(theme::accent_teal()))
+                } else if dir_size_pending.contains(&e.path) {
+                    ("…".to_string(), Style::default().fg(theme::accent_yellow()))
+                } else {
+                    ("<DIR>".to_string(), theme::muted_style())
+                }
             } else {
-                format_size(e.size)
+                (format_size(e.size), theme::muted_style())
             };
 
             let mod_str = e
@@ -438,7 +609,7 @@ fn render_pane(
 
             let mut cells = vec![mark_cell, Cell::from(display_name).style(name_style)];
             if show_size {
-                cells.push(Cell::from(size_str).style(theme::muted_style()));
+                cells.push(Cell::from(size_str).style(size_style));
             }
             if show_perms {
                 cells.push(Cell::from(e.permissions.clone()).style(theme::muted_style()));
@@ -450,11 +621,11 @@ fn render_pane(
         })
         .collect();
 
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, columns.iter().map(|w| Constraint::Length(*w)))
         .header(header)
         .block(block)
         .row_highlight_style(theme::selected_row_style(active))
-        .highlight_symbol(if active { "▸" } else { " " });
+        .highlight_symbol(highlight);
 
     let mut state = TableState::default();
     if !entries.is_empty() {
@@ -464,42 +635,102 @@ fn render_pane(
     state.offset()
 }
 
+/// What to say about a transfer: in the gauge, and about the current file when there are several.
+pub fn transfer_labels(prog: &TransferProgress) -> (String, Option<String>) {
+    transfer_labels_for(prog, TransferOp::Copy)
+}
+
+pub fn transfer_labels_for(prog: &TransferProgress, op: TransferOp) -> (String, Option<String>) {
+    let percent = |ratio: f64| (ratio * 100.0) as u16;
+    let copied = format_size(prog.copied.bytes);
+    let speed = prog.speed_label();
+    let files = prog.copied.files;
+    let label = match prog.size {
+        TransferSize::Known(FileTotal { files: 1, bytes }) => {
+            let label = format!(
+                "{} {} — {copied} / {} ({}%)  •  {speed}  •  ETA {}",
+                prog.direction.arrow_for(op),
+                prog.file_name,
+                format_size(bytes),
+                percent(prog.ratio()),
+                prog.eta_label(),
+            );
+            return (label, None);
+        }
+        TransferSize::Known(size) => format!(
+            "{files}/{} files — {copied} / {} ({}%)  •  {speed}  •  ETA {}",
+            size.files,
+            format_size(size.bytes),
+            percent(prog.ratio()),
+            prog.eta_label(),
+        ),
+        TransferSize::Counting => {
+            format!("{files} files — {copied}  •  {speed}  •  counting the rest…")
+        }
+        TransferSize::Unknown => format!("{files} files — {copied}  •  {speed}"),
+    };
+    // rsync does not say how far it is in the current file.
+    let done = match prog.total {
+        0 => String::new(),
+        _ => format!(" ({}%)", percent(prog.file_ratio())),
+    };
+    (label, Some(done))
+}
+
+fn render_gauge(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    prog: &TransferProgress,
+    op: TransferOp,
+) {
+    // The gauge is about everything there is to copy; the current file goes to the title.
+    let (label, file_done) = transfer_labels_for(prog, op);
+    let current = file_done.map_or_else(String::new, |done| {
+        let start = format!(" {} ", prog.direction.arrow_for(op));
+        let taken = width(title) + width(&start) + width(&done) + 4;
+        let room = (area.width as usize).saturating_sub(taken);
+        format!("{start}{}{done} ", truncate_middle(&prog.file_name, room))
+    });
+    let gauge = Gauge::default()
+        .block(
+            Block::default()
+                .title(title)
+                .title(Line::from(current).right_aligned())
+                .title_style(theme::title_style())
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme::accent_teal())),
+        )
+        .gauge_style(
+            Style::default()
+                .fg(theme::accent_teal())
+                .bg(theme::bg_highlight()),
+        )
+        .ratio(prog.ratio())
+        .label(label);
+    frame.render_widget(gauge, area);
+}
+
+fn long_sync_copy(app: &App) -> Option<&SyncState> {
+    app.sync.as_ref().filter(|sync| sync.is_long_copy())
+}
+
 fn render_transfer_bar(frame: &mut Frame, area: Rect, app: &App) {
     if let Some(prog) = &app.sftp.transfer {
-        let pct = (prog.ratio() * 100.0) as u16;
-        let batch_prefix = if prog.item_count > 1 {
-            format!("[{}/{}] ", prog.item_index, prog.item_count)
-        } else {
-            String::new()
-        };
-        let label = format!(
-            "{batch_prefix}{} {} — {} / {} ({pct}%)  •  {}  •  ETA {}",
-            prog.direction.arrow(),
-            prog.file_name,
-            format_size(prog.transferred),
-            format_size(prog.total),
-            prog.speed_label(),
-            prog.eta_label(),
+        render_gauge(
+            frame,
+            area,
+            " Active Transfer (Ctrl+x to cancel) ",
+            prog,
+            app.sftp.transfer_op,
         );
-        let gauge = Gauge::default()
-            .block(
-                Block::default()
-                    .title(" Active Transfer (Ctrl+x to cancel) ")
-                    .title_style(theme::title_style())
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(theme::accent_teal())),
-            )
-            .gauge_style(
-                Style::default()
-                    .fg(theme::accent_teal())
-                    .bg(theme::bg_highlight()),
-            )
-            .ratio(prog.ratio())
-            .label(label);
-        frame.render_widget(gauge, area);
+    } else if let Some(prog) = long_sync_copy(app).and_then(SyncState::transfer) {
+        let sync_key = app.settings.keybindings.label_for(ActionId::FilesRsyncSync);
+        let title = format!(" Sync ({sync_key} shows it, Ctrl+x stops it) ");
+        render_gauge(frame, area, &title, &prog, TransferOp::Copy);
     } else if let Some(busy) = &app.sftp.busy_label {
         let block = Block::default()
-            .title(" SFTP Activity ")
+            .title(" File Activity ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme::accent_yellow()));
         let p = Paragraph::new(Span::styled(
@@ -512,8 +743,11 @@ fn render_transfer_bar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_selected_entry_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let local_dual = app.sftp.is_local_dual_pane();
     let (pane_label, entry) = match app.sftp.active_pane {
+        SftpPane::Local if local_dual => ("Local (L)", app.sftp.selected_local()),
         SftpPane::Local => ("Local", app.sftp.selected_local()),
+        SftpPane::Remote if local_dual => ("Local (R)", app.sftp.selected_remote()),
         SftpPane::Remote => ("Remote", app.sftp.selected_remote()),
     };
 
@@ -527,18 +761,21 @@ fn render_selected_entry_bar(frame: &mut Frame, area: Rect, app: &App) {
             .modified
             .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "—".to_string());
+        let label = format!(" {pane_label}: ");
+        let details = format!("  •  {size}  •  {}  •  {modified}", e.permissions);
+        let room = (area.width as usize).saturating_sub(width(&label) + width(&details));
         Line::from(vec![
             Span::styled(
-                format!(" {pane_label}: "),
+                label,
                 Style::default()
                     .fg(theme::accent_blue())
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(&e.path, Style::default().fg(theme::text_primary())),
             Span::styled(
-                format!("  •  {size}  •  {}  •  {modified}", e.permissions),
-                theme::muted_style(),
+                truncate_middle(&e.path, room.max(12)),
+                Style::default().fg(theme::text_primary()),
             ),
+            Span::styled(details, theme::muted_style()),
         ])
     } else {
         Line::from(Span::styled(

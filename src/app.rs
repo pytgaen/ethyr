@@ -1,11 +1,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use ratatui::layout::Rect;
@@ -21,13 +24,22 @@ use crate::config::settings::{
 };
 use crate::config::state::{LocalState, StatePresence};
 use crate::config::{self, ForwardKind, ForwardRule, HostDraft, SshHost, writer};
-use crate::editor::{EditorCommand, EditorTarget, MAX_EDITOR_BYTES, MiniEditor};
-use crate::sftp::client::{BatchTransferContext, PREVIEW_MAX_BYTES, RemoteSftpClient};
+use crate::editor::{
+    EditConflict, EditorCommand, EditorTarget, MAX_EDITOR_BYTES, MiniEditor, SyntaxKind,
+};
+use crate::fsutil::{WriteMode, atomic_write, parent_dir};
+use crate::sftp::client::{
+    EditSave, PREVIEW_MAX_BYTES, RemoteSftpClient, TransferBatch, remote_dir_sizes,
+};
+use crate::sftp::diff::{FileDiffState, MAX_DIFF_BYTES};
 use crate::sftp::editor::RemoteEditTemp;
+use crate::sftp::find::{FindQuery, PanelizedView, local_find, remote_find};
 use crate::sftp::sync::{RsyncJob, SyncDirection};
+use crate::sftp::sync_run::{self, SshLink, SyncEnd, SyncEvent, SyncPhase, SyncState};
 use crate::sftp::{
-    FileEntry, SftpSort, TransferDirection, TransferProgress, join_remote_path, local,
-    parent_remote_path, parse_octal_mode, sort_entries,
+    FileEntry, FollowDelta, PreserveAttrs, SftpSort, TransferDirection, TransferOp,
+    TransferProgress, glob_match, join_remote_path, local, parent_remote_path, parse_octal_mode,
+    sort_entries,
 };
 use crate::ssh::control_master::{self, ControlMasterManager};
 use crate::ssh::keys::{self, SshPublicKey};
@@ -40,6 +52,7 @@ use crate::ssh::tailscale::{self, TailscaleDiscovery};
 use crate::ssh::telemetry::{self, HostTelemetry, TelemetryState};
 use crate::ssh::tmux::{self, RemoteTmuxSession};
 use crate::ssh::tunnel::{TunnelEntry, TunnelKey, TunnelManager};
+use crate::text_encoding::TextEncoding;
 use crate::ui::editor_view::EditorLayoutRect;
 use crate::ui::theme::ThemeName;
 
@@ -156,9 +169,6 @@ pub enum PendingSuspend {
     EditRemote {
         temp: RemoteEditTemp,
     },
-    Rsync {
-        job: RsyncJob,
-    },
     RemoteTmuxAttach {
         alias: String,
         target: String,
@@ -224,6 +234,11 @@ pub enum AppEvent {
         allow_interactive_retry: bool,
         result: Result<Box<SftpConnectPayload>, String>,
     },
+    /// New content of a directory reloaded without the user asking.
+    RemoteDirRefreshed {
+        path: String,
+        entries: Vec<FileEntry>,
+    },
     RemoteDirLoaded {
         path: String,
         result: Result<Vec<FileEntry>, String>,
@@ -233,9 +248,26 @@ pub enum AppEvent {
         error: String,
     },
     TransferProgress(TransferProgress),
+    Sync {
+        id: u64,
+        event: SyncEvent,
+    },
     TransferFinished {
+        /// Connection the transfer used, and the host behind it.
+        connection: u64,
+        alias: String,
         direction: TransferDirection,
         result: Result<String, String>,
+    },
+    /// Result of an operation on a host: ignored when the user has moved to another one, so that
+    /// nothing from the first is shown, edited or deleted on the second.
+    FromHost {
+        connection: u64,
+        alias: String,
+        event: Box<AppEvent>,
+    },
+    SftpLost {
+        reason: String,
     },
     RemoteOpFinished {
         result: Result<String, String>,
@@ -250,10 +282,38 @@ pub enum AppEvent {
         result: Result<Box<MiniEditor>, String>,
     },
     RemoteMiniEditorSaved {
-        result: Result<String, String>,
+        target: EditorTarget,
+        data: Vec<u8>,
+        result: Result<EditSave, String>,
     },
     PreviewLoaded {
         result: Result<FilePreviewState, String>,
+    },
+    PreviewFollowInit {
+        path: String,
+        result: Result<(Vec<u8>, u64, bool), String>,
+    },
+    PreviewFollowUpdate {
+        path: String,
+        result: Result<FollowDelta, String>,
+    },
+    DirSizeComputed {
+        pane: SftpPane,
+        path: String,
+        size: Option<u64>,
+    },
+    DirSizeBatchFinished {
+        pane: SftpPane,
+        paths: Vec<String>,
+        result: Result<Vec<(String, u64)>, String>,
+    },
+    FileDiffLoaded {
+        result: Result<FileDiffState, String>,
+    },
+    FindFinished {
+        pane: SftpPane,
+        label: String,
+        result: Result<(Vec<FileEntry>, bool), String>,
     },
 }
 
@@ -406,9 +466,21 @@ pub struct FilePreviewState {
     pub is_remote: bool,
     pub size: u64,
     pub truncated: bool,
-    pub is_binary: bool,
+    pub from_tail: bool,
+    pub hex_mode: bool,
+    pub syntax: SyntaxKind,
+    pub raw_bytes: Vec<u8>,
     pub lines: Vec<String>,
     pub scroll: usize,
+    pub search_active: bool,
+    pub search_query: String,
+    pub matches: Vec<usize>,
+    pub match_cursor: usize,
+    pub follow: bool,
+    pub follow_paused: bool,
+    pub offset: u64,
+    pub last_poll: Instant,
+    pub poll_in_flight: bool,
 }
 
 impl FilePreviewState {
@@ -422,34 +494,159 @@ impl FilePreviewState {
     ) -> Self {
         let sample_len = bytes.len().min(8192);
         let is_binary = bytes[..sample_len].contains(&0);
+        let syntax = SyntaxKind::detect_for_path(&name, &path);
+        let mut st = Self {
+            name,
+            path,
+            is_remote,
+            size,
+            truncated,
+            from_tail: false,
+            hex_mode: is_binary,
+            syntax,
+            raw_bytes: bytes.to_vec(),
+            lines: Vec::new(),
+            scroll: 0,
+            search_active: false,
+            search_query: String::new(),
+            matches: Vec::new(),
+            match_cursor: 0,
+            follow: false,
+            follow_paused: false,
+            offset: bytes.len() as u64,
+            last_poll: Instant::now(),
+            poll_in_flight: false,
+        };
+        st.rebuild_lines();
+        st
+    }
 
-        let lines = if is_binary {
-            format_hex_preview(&bytes[..bytes.len().min(512)])
+    pub fn syntax_badge(&self) -> &'static str {
+        match self.syntax {
+            SyntaxKind::SshConfig => " [SSH]",
+            SyntaxKind::Yaml => " [YAML]",
+            SyntaxKind::Toml => " [TOML]",
+            SyntaxKind::Json => " [JSON]",
+            SyntaxKind::Ini => " [INI]",
+            SyntaxKind::Shell => " [SH]",
+            SyntaxKind::Nginx => " [CONF]",
+            SyntaxKind::Plain => " [TEXT]",
+        }
+    }
+
+    pub fn rebuild_lines(&mut self) {
+        self.lines = if self.hex_mode {
+            format_hex_preview(&self.raw_bytes[..self.raw_bytes.len().min(4096)])
         } else {
-            let text = String::from_utf8_lossy(bytes);
+            let text = String::from_utf8_lossy(&self.raw_bytes);
             let mut out: Vec<String> = text.lines().map(|l| l.replace('\t', "    ")).collect();
             if out.is_empty() {
                 out.push("(empty file)".to_string());
             }
             out
         };
+        self.recompute_matches();
+        let max_scroll = self.lines.len().saturating_sub(1);
+        self.scroll = self.scroll.min(max_scroll);
+    }
 
-        Self {
-            name,
-            path,
-            is_remote,
-            size,
-            truncated,
-            is_binary,
-            lines,
-            scroll: 0,
+    pub fn toggle_hex(&mut self) {
+        self.hex_mode = !self.hex_mode;
+        self.rebuild_lines();
+    }
+
+    pub fn recompute_matches(&mut self) {
+        let q = self.search_query.to_lowercase();
+        if q.is_empty() {
+            self.matches.clear();
+            self.match_cursor = 0;
+            return;
+        }
+        self.matches = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| line.to_lowercase().contains(&q).then_some(idx))
+            .collect();
+        if self.match_cursor >= self.matches.len() {
+            self.match_cursor = 0;
+        }
+    }
+
+    pub fn jump_to_current_match(&mut self) {
+        if let Some(&line_idx) = self.matches.get(self.match_cursor) {
+            self.scroll = line_idx;
+            if self.follow {
+                self.follow_paused = true;
+            }
+        }
+    }
+
+    pub fn jump_next_match(&mut self) {
+        if self.matches.is_empty() {
+            return;
+        }
+        self.match_cursor = (self.match_cursor + 1) % self.matches.len();
+        self.jump_to_current_match();
+    }
+
+    pub fn jump_prev_match(&mut self) {
+        if self.matches.is_empty() {
+            return;
+        }
+        self.match_cursor = (self.match_cursor + self.matches.len() - 1) % self.matches.len();
+        self.jump_to_current_match();
+    }
+
+    pub fn apply_tail_snapshot(&mut self, bytes: Vec<u8>, new_offset: u64, from_tail: bool) {
+        self.raw_bytes = bytes;
+        self.offset = new_offset;
+        self.size = new_offset;
+        self.from_tail = from_tail;
+        self.truncated = from_tail;
+        self.rebuild_lines();
+        self.scroll = self.lines.len().saturating_sub(1);
+    }
+
+    pub fn apply_follow_delta(&mut self, delta: FollowDelta) {
+        const MAX_FOLLOW_BUFFER: usize = PREVIEW_MAX_BYTES * 2;
+        match delta {
+            FollowDelta::Unchanged => {}
+            FollowDelta::Appended { bytes, new_offset } => {
+                self.raw_bytes.extend_from_slice(&bytes);
+                if self.raw_bytes.len() > MAX_FOLLOW_BUFFER {
+                    let drop_n = self.raw_bytes.len() - MAX_FOLLOW_BUFFER;
+                    self.raw_bytes.drain(..drop_n);
+                    if let Some(nl) = self.raw_bytes.iter().position(|&b| b == b'\n') {
+                        self.raw_bytes.drain(..=nl);
+                    }
+                    self.from_tail = true;
+                }
+                self.offset = new_offset;
+                self.size = new_offset;
+                self.rebuild_lines();
+                if !self.follow_paused {
+                    self.scroll = self.lines.len().saturating_sub(1);
+                }
+            }
+            FollowDelta::Truncated { bytes, new_offset } => {
+                self.raw_bytes = bytes;
+                self.offset = new_offset;
+                self.size = new_offset;
+                self.from_tail = false;
+                self.truncated = false;
+                self.rebuild_lines();
+                if !self.follow_paused {
+                    self.scroll = self.lines.len().saturating_sub(1);
+                }
+            }
         }
     }
 }
 
 fn format_hex_preview(bytes: &[u8]) -> Vec<String> {
     let mut lines = vec![
-        "Binary file detected — showing hex dump of first bytes:".to_string(),
+        format!("Hex dump (showing {} bytes):", bytes.len()),
         String::new(),
     ];
     for (row, chunk) in bytes.chunks(16).enumerate() {
@@ -534,7 +731,7 @@ pub enum DeleteAction {
         entries: Vec<(PathBuf, String, bool)>,
     },
     RemoteEntries {
-        entries: Vec<(String, String, bool)>,
+        entries: Vec<(String, String)>,
     },
     Tunnel {
         entry: TunnelEntry,
@@ -552,14 +749,46 @@ pub enum DeleteAction {
         index: usize,
         name: String,
     },
+    Rsync {
+        job: RsyncJob,
+    },
+    RunSnippet {
+        snippet: Snippet,
+        targets: Vec<SshHost>,
+    },
+    ProtectedMove {
+        direction: TransferDirection,
+        items: Vec<FileEntry>,
+        preserve: PreserveAttrs,
+    },
     QuitApp,
+}
+
+/// What it takes to accept a confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmGuard {
+    /// `y` or Enter: nothing is lost.
+    EnterOrY,
+    /// `y` only, so that pressing Enter once too often never destroys anything.
+    YOnly,
+    /// The alias of the protected host, then Enter.
+    TypeAlias { expected: String, typed: String },
+}
+
+impl ConfirmGuard {
+    pub fn type_alias(expected: &str) -> Self {
+        Self::TypeAlias {
+            expected: expected.to_string(),
+            typed: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum InputAction {
-    MkdirLocal,
+    MkdirLocal(SftpPane),
     MkdirRemote,
-    NewFileLocal,
+    NewFileLocal(SftpPane),
     NewFileRemote,
     RenameLocal {
         old_path: PathBuf,
@@ -567,7 +796,7 @@ pub enum InputAction {
     RenameRemote {
         old_path: String,
     },
-    GoToLocalPath,
+    GoToLocalPath(SftpPane),
     GoToRemotePath,
     ChmodLocal {
         path: PathBuf,
@@ -592,15 +821,69 @@ pub enum InputAction {
     OverrideHostUser {
         alias: String,
     },
+    SelectPattern,
+    UnselectPattern,
+}
+
+#[derive(Debug, Clone)]
+pub struct InputModalState {
+    pub title: String,
+    pub prompt: String,
+    pub value: String,
+    pub cursor: usize,
+    pub selected_all: bool,
+    pub action: InputAction,
+}
+
+impl InputModalState {
+    pub fn new(title: String, prompt: String, value: String, action: InputAction) -> Self {
+        let cursor = value.chars().count();
+        Self {
+            title,
+            prompt,
+            value,
+            cursor,
+            selected_all: false,
+            action,
+        }
+    }
+
+    pub fn preselected(title: String, prompt: String, value: String, action: InputAction) -> Self {
+        let cursor = value.chars().count();
+        let selected_all = !value.is_empty();
+        Self {
+            title,
+            prompt,
+            value,
+            cursor,
+            selected_all,
+            action,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CopyOptionsState {
+    pub direction: TransferDirection,
+    pub op: TransferOp,
+    pub items: Vec<FileEntry>,
+    pub conflicts: Vec<String>,
+    pub destination_label: String,
+    pub protected_alias: Option<String>,
+    pub preserve: PreserveAttrs,
 }
 
 #[derive(Debug, Clone)]
 pub struct OverwriteGuardState {
     pub direction: TransferDirection,
+    pub op: TransferOp,
     pub items: Vec<FileEntry>,
     pub conflicts: Vec<String>,
     pub destination_label: String,
-    pub is_prod_host: bool,
+    /// Set when uploading to or moving from a protected host: its alias must be typed.
+    pub protected_alias: Option<String>,
+    pub typed: String,
+    pub preserve: PreserveAttrs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -678,6 +961,20 @@ pub struct SettingsModalState {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct FindModalState {
+    pub pane: SftpPane,
+    pub is_remote: bool,
+    pub root_label: String,
+    pub query: FindQuery,
+    pub field_idx: usize,
+    pub error: Option<String>,
+}
+
+impl FindModalState {
+    pub const FIELD_COUNT: usize = 5;
+}
+
 pub enum Modal {
     None,
     Help(usize),
@@ -692,27 +989,59 @@ pub enum Modal {
     TunnelForm(TunnelFormState),
     CopyKey(CopyKeyModalState),
     FilePreview(FilePreviewState),
+    FileDiff(FileDiffState),
+    Find(FindModalState),
     SnippetForm(SnippetFormState),
     SyncConfirm(RsyncJob),
+    /// Shows `App::sync`.
+    SyncRun,
+    CopyOptions(CopyOptionsState),
     OverwriteGuard(OverwriteGuardState),
     MiniEditor(Box<MiniEditor>),
     RemoteTmux(RemoteTmuxModalState),
     Confirm {
         title: String,
         message: String,
+        guard: ConfirmGuard,
         action: DeleteAction,
     },
-    Input {
-        title: String,
-        prompt: String,
-        value: String,
+    Input(InputModalState),
+}
+
+impl Modal {
+    pub fn input(
+        title: impl Into<String>,
+        prompt: impl Into<String>,
+        value: impl Into<String>,
         action: InputAction,
-    },
+    ) -> Self {
+        Self::Input(InputModalState::new(
+            title.into(),
+            prompt.into(),
+            value.into(),
+            action,
+        ))
+    }
+
+    pub fn input_selected(
+        title: impl Into<String>,
+        prompt: impl Into<String>,
+        value: impl Into<String>,
+        action: InputAction,
+    ) -> Self {
+        Self::Input(InputModalState::preselected(
+            title.into(),
+            prompt.into(),
+            value.into(),
+            action,
+        ))
+    }
 }
 
 pub struct SftpState {
     pub active_pane: SftpPane,
     pub show_hidden: bool,
+    pub local_dual_pane: bool,
     pub diff_mode: bool,
     pub sort: SftpSort,
     pub filter_active: bool,
@@ -720,7 +1049,15 @@ pub struct SftpState {
     pub remote_filter: String,
     pub local_marked: HashSet<String>,
     pub remote_marked: HashSet<String>,
+    pub local_dir_sizes: HashMap<String, u64>,
+    pub remote_dir_sizes: HashMap<String, u64>,
+    pub dir_size_pending: HashSet<String>,
+    pub dir_size_cancel: Option<Arc<AtomicBool>>,
+    pub local_panelized: Option<PanelizedView>,
+    pub remote_panelized: Option<PanelizedView>,
+    pub find_cancel: Option<Arc<AtomicBool>>,
     pub local_dir: PathBuf,
+    pub right_local_dir: PathBuf,
     pub local_entries: Vec<FileEntry>,
     pub local_selected: usize,
     pub remote_alias: Option<String>,
@@ -730,9 +1067,19 @@ pub struct SftpState {
     pub remote_entries: Vec<FileEntry>,
     pub remote_selected: usize,
     pub connecting: bool,
+    /// The user acted in the Files tab since the connection started: leave the focus alone.
+    pub used_while_connecting: bool,
     pub busy_label: Option<String>,
     pub transfer: Option<TransferProgress>,
+    pub transfer_op: TransferOp,
     pub transfer_cancel: Option<Arc<AtomicBool>>,
+    /// Where the running transfer writes, which may no longer be a directory on screen.
+    pub transfer_destination: String,
+}
+
+fn position_of(path: Option<String>, entries: &[&FileEntry]) -> Option<usize> {
+    let path = path?;
+    entries.iter().position(|e| e.path == path)
 }
 
 impl SftpState {
@@ -745,6 +1092,7 @@ impl SftpState {
         Self {
             active_pane: SftpPane::Local,
             show_hidden: false,
+            local_dual_pane: false,
             diff_mode: false,
             sort,
             filter_active: false,
@@ -752,6 +1100,14 @@ impl SftpState {
             remote_filter: String::new(),
             local_marked: HashSet::new(),
             remote_marked: HashSet::new(),
+            local_dir_sizes: HashMap::new(),
+            remote_dir_sizes: HashMap::new(),
+            dir_size_pending: HashSet::new(),
+            dir_size_cancel: None,
+            local_panelized: None,
+            remote_panelized: None,
+            find_cancel: None,
+            right_local_dir: local_dir.clone(),
             local_dir,
             local_entries,
             local_selected: 0,
@@ -762,9 +1118,12 @@ impl SftpState {
             remote_entries: Vec::new(),
             remote_selected: 0,
             connecting: false,
+            used_while_connecting: false,
             busy_label: None,
             transfer: None,
+            transfer_op: TransferOp::Copy,
             transfer_cancel: None,
+            transfer_destination: String::new(),
         }
     }
 
@@ -783,24 +1142,114 @@ impl SftpState {
     }
 
     pub fn visible_local_entries(&self) -> Vec<&FileEntry> {
-        filter_entries(&self.local_entries, &self.local_filter)
+        let src = self
+            .local_panelized
+            .as_ref()
+            .map(|p| p.entries.as_slice())
+            .unwrap_or(&self.local_entries);
+        filter_entries(src, &self.local_filter)
     }
 
     pub fn visible_remote_entries(&self) -> Vec<&FileEntry> {
-        filter_entries(&self.remote_entries, &self.remote_filter)
+        let src = self
+            .remote_panelized
+            .as_ref()
+            .map(|p| p.entries.as_slice())
+            .unwrap_or(&self.remote_entries);
+        filter_entries(src, &self.remote_filter)
+    }
+
+    pub fn has_remote(&self) -> bool {
+        self.remote_client.is_some() || self.connecting
+    }
+
+    pub fn is_local_dual_pane(&self) -> bool {
+        !self.has_remote() && self.local_dual_pane
+    }
+
+    pub fn is_dual_pane(&self) -> bool {
+        self.has_remote() || self.local_dual_pane
     }
 
     pub fn refresh_local(&mut self) -> anyhow::Result<()> {
         let entries = local::list_dir(&self.local_dir, self.show_hidden, self.sort)?;
+        let selected = self.selected_local().map(|e| e.path.clone());
         self.local_entries = entries;
         // Retain only marks that still exist
         let existing: HashSet<&str> = self.local_entries.iter().map(|e| e.path.as_str()).collect();
         self.local_marked.retain(|p| existing.contains(p.as_str()));
-        let vis_len = self.visible_local_entries().len();
-        if self.local_selected >= vis_len {
-            self.local_selected = vis_len.saturating_sub(1);
+        self.local_selected =
+            position_of(selected, &self.visible_local_entries()).unwrap_or(self.local_selected);
+        self.clamp_selections();
+        Ok(())
+    }
+
+    pub fn refresh_right_local(&mut self) -> anyhow::Result<()> {
+        let entries = local::list_dir(&self.right_local_dir, self.show_hidden, self.sort)?;
+        let selected = self.selected_remote().map(|e| e.path.clone());
+        self.remote_dir = self.right_local_dir.display().to_string();
+        self.remote_entries = entries;
+        let existing: HashSet<&str> = self
+            .remote_entries
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
+        self.remote_marked.retain(|p| existing.contains(p.as_str()));
+        self.remote_selected =
+            position_of(selected, &self.visible_remote_entries()).unwrap_or(self.remote_selected);
+        self.clamp_selections();
+        Ok(())
+    }
+
+    pub fn refresh_all_local(&mut self) -> anyhow::Result<()> {
+        let left_res = self.refresh_local();
+        if self.is_local_dual_pane() {
+            let right_res = self.refresh_right_local();
+            left_res?;
+            right_res
+        } else {
+            left_res
+        }
+    }
+
+    pub fn enable_local_dual_pane(&mut self) -> anyhow::Result<()> {
+        self.local_dual_pane = true;
+        self.right_local_dir = self.local_dir.clone();
+        self.remote_filter.clear();
+        self.remote_marked.clear();
+        self.remote_selected = 0;
+        if !self.has_remote() {
+            self.refresh_right_local()?;
         }
         Ok(())
+    }
+
+    pub fn disable_local_dual_pane(&mut self) {
+        self.local_dual_pane = false;
+        if !self.has_remote() {
+            self.diff_mode = false;
+            self.active_pane = SftpPane::Local;
+            self.remote_entries.clear();
+            self.remote_marked.clear();
+            self.remote_filter.clear();
+            self.remote_dir.clear();
+            self.remote_selected = 0;
+        }
+    }
+
+    /// Same directory, new content: the marks and the cursor stay on their entries.
+    fn update_remote_entries(&mut self, entries: Vec<FileEntry>) {
+        let selected = self.selected_remote().map(|e| e.path.clone());
+        self.remote_entries = entries;
+        let existing: HashSet<&str> = self
+            .remote_entries
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
+        self.remote_marked.retain(|p| existing.contains(p.as_str()));
+        self.remote_selected =
+            position_of(selected, &self.visible_remote_entries()).unwrap_or(self.remote_selected);
+        self.clamp_selections();
     }
 
     pub fn apply_sort(&mut self) {
@@ -830,6 +1279,12 @@ impl SftpState {
         self.visible_remote_entries()
             .get(self.remote_selected)
             .copied()
+    }
+
+    /// Whether the pane shows a host that no longer answers.
+    pub fn connection_lost(&self) -> bool {
+        let client = self.remote_client.as_ref();
+        client.is_some_and(|client| !client.is_connected())
     }
 
     pub fn marked_or_selected_local(&self) -> Vec<FileEntry> {
@@ -879,7 +1334,10 @@ fn filter_entries<'a>(entries: &'a [FileEntry], query: &str) -> Vec<&'a FileEntr
 
 #[derive(Debug, Default, Clone)]
 pub struct UiRects {
+    /// Text line of the tab bar.
     pub header: Rect,
+    pub help_max_scroll: usize,
+    pub sync_max_scroll: usize,
     pub hosts_table: Rect,
     /// Maps each visual row (0-indexed from first body row) to index in `filtered_host_indices()`.
     /// `None` represents a non-selectable group header row.
@@ -895,7 +1353,11 @@ pub struct UiRects {
     pub snippets_list_offset: usize,
     pub snippets_output: Rect,
     pub editor: EditorLayoutRect,
+    /// Parts of the open dialog that do the same as a key when clicked.
+    pub buttons: Vec<Button>,
 }
+
+pub type Button = (Rect, KeyEvent);
 
 impl UiRects {
     pub fn contains(rect: Rect, col: u16, row: u16) -> bool {
@@ -940,6 +1402,9 @@ pub struct App {
     pub bookmarks: BookmarkStore,
     pub history: HistoryStore,
     pub control_masters: ControlMasterManager,
+    /// Goes on when its window is closed.
+    pub sync: Option<SyncState>,
+    next_sync: u64,
     pub recent_palette_actions: Vec<ActionId>,
     pub pings: HashMap<String, PingStatus>,
     pub telemetry: HashMap<String, TelemetryState>,
@@ -984,14 +1449,34 @@ pub struct App {
     pub modal: Modal,
     pub status: StatusMessage,
     pub pending_suspend: Option<PendingSuspend>,
+    /// Edited files currently being written to a host.
+    pub remote_writes: usize,
 
     // Mouse hit-testing & double-click tracking
     pub ui_rects: UiRects,
     pub last_click: Option<(Instant, u16, u16)>,
+    last_button_click: Option<(Instant, u16, u16)>,
+
+    // Live Shift modifier state (populated when Kitty keyboard protocol is active)
+    pub keyboard_enhanced: bool,
+    pub shift_held: bool,
+    left_shift_held: bool,
+    right_shift_held: bool,
 
     // Async event plumbing
     pub event_tx: UnboundedSender<AppEvent>,
     pub event_rx: UnboundedReceiver<AppEvent>,
+}
+
+impl RemoteSftpClient {
+    /// Mark `event` as coming from this connection.
+    fn tag(&self, event: AppEvent) -> AppEvent {
+        AppEvent::FromHost {
+            connection: self.id,
+            alias: self.alias.clone(),
+            event: Box::new(event),
+        }
+    }
 }
 
 impl App {
@@ -1047,6 +1532,8 @@ impl App {
             bookmarks,
             history,
             control_masters: ControlMasterManager::default(),
+            sync: None,
+            next_sync: 1,
             recent_palette_actions: Vec::new(),
             pings: HashMap::new(),
             telemetry: HashMap::new(),
@@ -1084,8 +1571,14 @@ impl App {
                 text: status_text,
             },
             pending_suspend: None,
+            remote_writes: 0,
             ui_rects: UiRects::default(),
             last_click: None,
+            last_button_click: None,
+            keyboard_enhanced: false,
+            shift_held: false,
+            left_shift_held: false,
+            right_shift_held: false,
             event_tx,
             event_rx,
         };
@@ -1114,7 +1607,14 @@ impl App {
         {
             self.sftp.local_dir = dir.clone();
         }
-        let _ = self.sftp.refresh_local();
+        if eff.sftp_local_dual_pane.value {
+            if !self.sftp.local_dual_pane {
+                let _ = self.sftp.enable_local_dual_pane();
+            }
+        } else if self.sftp.local_dual_pane {
+            self.sftp.disable_local_dual_pane();
+        }
+        let _ = self.sftp.refresh_all_local();
         self.settings = eff;
         self.rebuild_merged_hosts();
     }
@@ -1518,6 +2018,58 @@ impl App {
                 key.host_alias, key.rule.spec
             ));
         }
+        self.poll_preview_follow();
+    }
+
+    fn poll_preview_follow(&mut self) {
+        let (is_remote, path, offset) = match &mut self.modal {
+            Modal::FilePreview(p) if p.follow && !p.poll_in_flight => {
+                let interval = if p.is_remote {
+                    Duration::from_millis(1000)
+                } else {
+                    Duration::from_millis(400)
+                };
+                if p.last_poll.elapsed() < interval {
+                    return;
+                }
+                p.last_poll = Instant::now();
+                if !p.is_remote {
+                    match local::read_follow_delta(
+                        &PathBuf::from(&p.path),
+                        p.offset,
+                        PREVIEW_MAX_BYTES,
+                    ) {
+                        Ok(delta) => p.apply_follow_delta(delta),
+                        Err(_) => {
+                            p.follow = false;
+                            p.follow_paused = false;
+                        }
+                    }
+                    return;
+                }
+                p.poll_in_flight = true;
+                (true, p.path.clone(), p.offset)
+            }
+            _ => return,
+        };
+        if !is_remote {
+            return;
+        }
+        let Some(client) = self.sftp.remote_client.clone() else {
+            if let Modal::FilePreview(p) = &mut self.modal {
+                p.poll_in_flight = false;
+                p.follow = false;
+            }
+            return;
+        };
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .read_follow_delta(&path, offset, PREVIEW_MAX_BYTES)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(client.tag(AppEvent::PreviewFollowUpdate { path, result }));
+        });
     }
 
     pub fn handle_async_event(&mut self, event: AppEvent) {
@@ -1608,7 +2160,9 @@ impl App {
             } => match result {
                 Ok(msg) => {
                     self.set_success(msg);
-                    self.open_remote_tmux_modal_raw(alias, target);
+                    if matches!(self.modal, Modal::None) {
+                        self.open_remote_tmux_modal_raw(alias, target);
+                    }
                 }
                 Err(err) => self.set_error(err),
             },
@@ -1633,6 +2187,17 @@ impl App {
                         } = *payload;
                         self.sftp.remote_alias = Some(alias.clone());
                         self.sftp.remote_target = Some(target);
+                        let link = client.link();
+                        let (connection, lost_tx) = (client.id, self.event_tx.clone());
+                        let lost_alias = alias.clone();
+                        tokio::spawn(async move {
+                            let reason = link.lost().await;
+                            let _ = lost_tx.send(AppEvent::FromHost {
+                                connection,
+                                alias: lost_alias,
+                                event: Box::new(AppEvent::SftpLost { reason }),
+                            });
+                        });
                         self.sftp.remote_client = Some(client);
                         self.sftp.remote_dir = start_dir.clone();
                         self.sftp.remote_entries = entries;
@@ -1652,7 +2217,14 @@ impl App {
                                     .position(|e| e.name == name)
                             })
                             .unwrap_or(0);
-                        self.sftp.active_pane = SftpPane::Remote;
+                        let focus_note = if self.sftp.active_pane == SftpPane::Remote {
+                            ""
+                        } else if self.sftp.used_while_connecting {
+                            " — Tab: remote pane"
+                        } else {
+                            self.sftp.active_pane = SftpPane::Remote;
+                            ""
+                        };
                         self.local_state.record_connection(&alias);
                         self.record_history(&alias, user.as_deref(), ConnectionKind::Sftp, None);
                         if let Some(warn) = warning {
@@ -1660,17 +2232,19 @@ impl App {
                                 "SFTP connected to {alias} ({start_dir}) — ⚠ {warn}"
                             ));
                         } else {
-                            self.set_success(format!("SFTP connected to {alias} ({start_dir})"));
+                            self.set_success(format!(
+                                "SFTP connected to {alias} ({start_dir}){focus_note}"
+                            ));
                         }
                     }
                     Err(err) => {
                         if let Some(diag) =
                             known_hosts::parse_changed_host_key(&err, &alias, &target, port)
                         {
-                            self.modal = Modal::HostKeyDiag(HostKeyDiagModalState {
+                            self.open_from_background(Modal::HostKeyDiag(HostKeyDiagModalState {
                                 diagnostic: diag,
                                 verified_out_of_band: false,
-                            });
+                            }));
                             self.set_error(format!(
                                 "Host key changed for '{alias}' — connection aborted"
                             ));
@@ -1680,15 +2254,23 @@ impl App {
                             && control_master::is_interactive_auth_error(&err)
                         {
                             let summary = err.lines().next().unwrap_or(&err).trim().to_string();
-                            self.modal = Modal::InteractiveAuthRetry(InteractiveAuthModalState {
-                                alias: alias.clone(),
-                                target,
-                                initial_path,
-                                error_summary: summary,
-                            });
-                            self.set_info(format!(
-                                "SFTP auth refused for '{alias}' — interactive OpenSSH retry available"
+                            let opened = self.open_from_background(Modal::InteractiveAuthRetry(
+                                InteractiveAuthModalState {
+                                    alias: alias.clone(),
+                                    target,
+                                    initial_path,
+                                    error_summary: summary,
+                                },
                             ));
+                            self.set_info(if opened {
+                                format!(
+                                    "SFTP auth refused for '{alias}' — interactive OpenSSH retry available"
+                                )
+                            } else {
+                                format!(
+                                    "SFTP auth refused for '{alias}' — connect again to authenticate interactively"
+                                )
+                            });
                         } else {
                             self.set_error(err);
                         }
@@ -1704,7 +2286,7 @@ impl App {
                     "Bookmark path inaccessible ({error}) — edit bookmark below"
                 ));
                 if let Some(bm) = self.bookmarks.bookmarks.get(bookmark_index).cloned() {
-                    self.modal = Modal::BookmarkForm(BookmarkFormState {
+                    self.open_from_background(Modal::BookmarkForm(BookmarkFormState {
                         edit_index: Some(bookmark_index),
                         name: bm.name,
                         path: bm.path,
@@ -1712,55 +2294,114 @@ impl App {
                         remote_alias: self.sftp.remote_alias.clone(),
                         field_idx: 1,
                         error: Some(error),
-                    });
+                    }));
                 }
             }
             AppEvent::RemoteDirLoaded { path, result } => {
                 self.sftp.busy_label = None;
                 match result {
                     Ok(entries) => {
-                        let changed_dir = self.sftp.remote_dir != path;
-                        self.sftp.remote_dir = path;
-                        self.sftp.remote_entries = entries;
-                        if changed_dir {
+                        if self.sftp.remote_dir == path {
+                            self.sftp.update_remote_entries(entries);
+                        } else {
+                            self.sftp.remote_dir = path;
+                            self.sftp.remote_entries = entries;
                             self.sftp.remote_filter.clear();
                             self.sftp.remote_marked.clear();
                             self.sftp.remote_selected = 0;
-                        } else {
-                            let existing: HashSet<&str> = self
-                                .sftp
-                                .remote_entries
-                                .iter()
-                                .map(|e| e.path.as_str())
-                                .collect();
-                            self.sftp
-                                .remote_marked
-                                .retain(|p| existing.contains(p.as_str()));
-                            self.sftp.clamp_selections();
                         }
                     }
                     Err(err) => self.set_error(err),
                 }
             }
+            // The user may have gone elsewhere meanwhile.
+            AppEvent::RemoteDirRefreshed { path, entries } => {
+                if self.sftp.remote_dir == path {
+                    self.sftp.update_remote_entries(entries);
+                }
+            }
             AppEvent::TransferProgress(progress) => {
                 self.sftp.transfer = Some(progress);
             }
-            AppEvent::TransferFinished { direction, result } => {
+            AppEvent::Sync { id, event } => self.on_sync_event(id, event),
+            AppEvent::FromHost {
+                connection,
+                alias,
+                event,
+            } => {
+                if self.is_current_connection(connection) {
+                    self.handle_async_event(*event);
+                } else if let AppEvent::RemoteOpFinished { result } = *event {
+                    // Already done on that host: say it, but leave the panes alone.
+                    match result {
+                        Ok(msg) => self.set_success(format!("{alias}: {msg}")),
+                        Err(err) => self.set_error(format!("{alias}: {err}")),
+                    }
+                }
+            }
+            AppEvent::SftpLost { reason } => {
+                self.sftp.busy_label = None;
+                self.set_error(reason);
+            }
+            AppEvent::TransferFinished {
+                connection,
+                alias,
+                direction,
+                result,
+            } => {
                 self.sftp.transfer = None;
+                let was_move = self.sftp.transfer_op == TransferOp::Move;
+                self.sftp.transfer_op = TransferOp::Copy;
                 self.sftp.transfer_cancel = None;
                 self.sftp.busy_label = None;
+                if direction.is_local() {
+                    match result {
+                        Ok(msg) => {
+                            self.set_success(msg);
+                            match direction {
+                                TransferDirection::LocalLeftToRight => {
+                                    self.sftp.local_marked.clear();
+                                }
+                                TransferDirection::LocalRightToLeft => {
+                                    self.sftp.remote_marked.clear();
+                                }
+                                _ => {}
+                            }
+                        }
+                        Err(err) => self.set_error(err),
+                    }
+                    let _ = self.sftp.refresh_all_local();
+                    return;
+                }
+                if !self.is_current_connection(connection) {
+                    if direction == TransferDirection::Download || was_move {
+                        let _ = self.sftp.refresh_all_local();
+                    }
+                    match result {
+                        Ok(msg) => self.set_success(format!("{alias}: {msg}")),
+                        Err(err) => self.set_error(format!("{alias}: {err}")),
+                    }
+                    return;
+                }
                 match result {
                     Ok(msg) => {
                         self.set_success(msg);
                         match direction {
                             TransferDirection::Upload => {
                                 self.sftp.local_marked.clear();
+                                if was_move {
+                                    let _ = self.sftp.refresh_all_local();
+                                }
                                 self.trigger_remote_refresh();
                             }
                             TransferDirection::Download => {
                                 self.sftp.remote_marked.clear();
-                                let _ = self.sftp.refresh_local();
+                                let _ = self.sftp.refresh_all_local();
+                                if was_move {
+                                    self.trigger_remote_refresh();
+                                }
                             }
+                            _ => {}
                         }
                     }
                     Err(err) => {
@@ -1768,8 +2409,9 @@ impl App {
                         match direction {
                             TransferDirection::Upload => self.trigger_remote_refresh(),
                             TransferDirection::Download => {
-                                let _ = self.sftp.refresh_local();
+                                let _ = self.sftp.refresh_all_local();
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -1795,7 +2437,7 @@ impl App {
                 }
             }
             AppEvent::RemoteEditUploaded { result } => {
-                self.sftp.busy_label = None;
+                self.finish_remote_write();
                 match result {
                     Ok(msg) => {
                         self.set_success(msg);
@@ -1808,29 +2450,49 @@ impl App {
                 self.sftp.busy_label = None;
                 match result {
                     Ok(ed) => {
-                        self.modal = Modal::MiniEditor(ed);
+                        let title = ed.title.clone();
+                        if !self.open_from_background(Modal::MiniEditor(ed)) {
+                            self.set_info(format!(
+                                "'{title}' was loaded but not opened over this dialog"
+                            ));
+                        }
                     }
                     Err(err) => self.set_error(err),
                 }
             }
-            AppEvent::RemoteMiniEditorSaved { result } => {
-                self.sftp.busy_label = None;
+            AppEvent::RemoteMiniEditorSaved {
+                target,
+                data,
+                result,
+            } => {
+                self.finish_remote_write();
+                // The editor may have been closed, or show another file by now.
+                let editor = match &mut self.modal {
+                    Modal::MiniEditor(ed) if ed.target == target => Some(ed),
+                    _ => None,
+                };
+                let label = target.location_label();
                 match result {
-                    Ok(msg) => {
-                        if let Modal::MiniEditor(ed) = &mut self.modal {
-                            ed.saving = false;
-                            ed.dirty = false;
+                    Ok(EditSave::Saved) => {
+                        if let Some(ed) = editor {
+                            ed.mark_saved(data);
                             ed.status_hint = Some("Saved ✓".to_string());
                         }
-                        self.set_success(msg);
+                        self.set_success(format!("Saved {label}"));
                         self.trigger_remote_refresh();
                     }
+                    Ok(EditSave::Conflict(found)) => {
+                        if let Some(ed) = editor {
+                            ed.enter_conflict(found);
+                        }
+                        self.set_error(format!("Not saved: {label} was changed meanwhile"));
+                    }
                     Err(err) => {
-                        if let Modal::MiniEditor(ed) = &mut self.modal {
+                        if let Some(ed) = editor {
                             ed.saving = false;
                             ed.status_hint = Some(format!("Save failed: {err}"));
                         }
-                        self.set_error(err);
+                        self.set_error(format!("Failed to save {label}: {err}"));
                     }
                 }
             }
@@ -1838,33 +2500,180 @@ impl App {
                 self.sftp.busy_label = None;
                 match result {
                     Ok(preview) => {
-                        self.modal = Modal::FilePreview(preview);
+                        self.open_from_background(Modal::FilePreview(preview));
                     }
                     Err(err) => self.set_error(err),
+                }
+            }
+            AppEvent::PreviewFollowInit { path, result } => {
+                if let Modal::FilePreview(p) = &mut self.modal
+                    && p.path == path
+                {
+                    p.poll_in_flight = false;
+                    match result {
+                        Ok((bytes, new_offset, from_tail)) => {
+                            p.apply_tail_snapshot(bytes, new_offset, from_tail);
+                            p.follow = true;
+                            p.follow_paused = false;
+                            p.last_poll = Instant::now();
+                        }
+                        Err(err) => {
+                            p.follow = false;
+                            self.set_error(err);
+                        }
+                    }
+                }
+            }
+            AppEvent::PreviewFollowUpdate { path, result } => {
+                if let Modal::FilePreview(p) = &mut self.modal
+                    && p.path == path
+                {
+                    p.poll_in_flight = false;
+                    match result {
+                        Ok(delta) => p.apply_follow_delta(delta),
+                        Err(err) => {
+                            p.follow = false;
+                            p.follow_paused = false;
+                            self.set_error(format!("Follow stopped: {err}"));
+                        }
+                    }
+                }
+            }
+            AppEvent::DirSizeComputed { pane, path, size } => {
+                self.sftp.dir_size_pending.remove(&path);
+                if let Some(sz) = size {
+                    match pane {
+                        SftpPane::Local => {
+                            self.sftp.local_dir_sizes.insert(path, sz);
+                        }
+                        SftpPane::Remote => {
+                            self.sftp.remote_dir_sizes.insert(path, sz);
+                        }
+                    }
+                }
+                if self.sftp.dir_size_pending.is_empty() {
+                    self.sftp.dir_size_cancel = None;
+                }
+            }
+            AppEvent::DirSizeBatchFinished {
+                pane,
+                paths,
+                result,
+            } => {
+                for p in &paths {
+                    self.sftp.dir_size_pending.remove(p);
+                }
+                if self.sftp.dir_size_pending.is_empty() {
+                    self.sftp.dir_size_cancel = None;
+                }
+                match result {
+                    Ok(entries) => {
+                        let map = match pane {
+                            SftpPane::Local => &mut self.sftp.local_dir_sizes,
+                            SftpPane::Remote => &mut self.sftp.remote_dir_sizes,
+                        };
+                        let count = entries.len();
+                        for (path, sz) in entries {
+                            map.insert(path, sz);
+                        }
+                        if count > 0 {
+                            self.set_success(format!("Computed size for {count} directory(ies)"));
+                        }
+                    }
+                    Err(err) => self.set_error(format!("Dir size failed: {err}")),
+                }
+            }
+            AppEvent::FileDiffLoaded { result } => {
+                self.sftp.busy_label = None;
+                match result {
+                    Ok(diff) => {
+                        self.open_from_background(Modal::FileDiff(diff));
+                    }
+                    Err(err) => self.set_error(err),
+                }
+            }
+            AppEvent::FindFinished {
+                pane,
+                label,
+                result,
+            } => {
+                self.sftp.busy_label = None;
+                self.sftp.find_cancel = None;
+                match result {
+                    Ok((entries, truncated)) => {
+                        if entries.is_empty() {
+                            self.set_info(format!("No files matched '{label}'"));
+                            return;
+                        }
+                        let count = entries.len();
+                        let view = PanelizedView {
+                            label: label.clone(),
+                            entries,
+                            truncated,
+                        };
+                        match pane {
+                            SftpPane::Local => {
+                                self.sftp.local_panelized = Some(view);
+                                self.sftp.local_filter.clear();
+                                self.sftp.local_marked.clear();
+                                self.sftp.local_selected = 0;
+                            }
+                            SftpPane::Remote => {
+                                self.sftp.remote_panelized = Some(view);
+                                self.sftp.remote_filter.clear();
+                                self.sftp.remote_marked.clear();
+                                self.sftp.remote_selected = 0;
+                            }
+                        }
+                        let trunc_note = if truncated { " (limit reached)" } else { "" };
+                        self.set_success(format!(
+                            "Found {count} match(es) for '{label}'{trunc_note} — Esc exits Find view"
+                        ));
+                    }
+                    Err(err) => self.set_error(format!("Find failed: {err}")),
                 }
             }
         }
     }
 
-    pub fn finish_remote_edit(&mut self, temp: RemoteEditTemp) {
+    pub fn finish_remote_edit(&mut self, mut temp: RemoteEditTemp) {
         match temp.read_if_modified() {
             Ok(Some(new_bytes)) => {
+                // Only an upload known to have succeeded makes the local copy redundant.
+                temp.keep_on_disk(true);
+                let file_name = temp.file_name.clone();
+                let local_copy = temp.local_path.display().to_string();
                 let Some(client) = self.sftp.remote_client.clone() else {
-                    self.set_error("SFTP session closed; could not re-upload edited file");
+                    self.set_error(format!(
+                        "SFTP session closed: '{file_name}' was not uploaded, your version is in {local_copy}"
+                    ));
                     return;
                 };
-                let remote_path = temp.remote_path.clone();
-                let file_name = temp.file_name.clone();
                 let tx = self.event_tx.clone();
+                self.remote_writes += 1;
                 self.sftp.busy_label = Some(format!("Uploading {file_name}..."));
                 self.set_info(format!("Uploading changes to {file_name}..."));
                 tokio::spawn(async move {
-                    let _keep_temp_alive = temp;
-                    let result = client
-                        .write_bytes(&remote_path, &new_bytes)
-                        .await
-                        .map(|()| format!("Saved & uploaded '{file_name}'"))
-                        .map_err(|e| format!("Upload failed: {e}"));
+                    let saved = client
+                        .save_edit(
+                            &temp.remote_path,
+                            &new_bytes,
+                            Some(&temp.original_bytes),
+                            usize::MAX,
+                        )
+                        .await;
+                    let result = match saved {
+                        Ok(EditSave::Saved) => {
+                            temp.keep_on_disk(false);
+                            Ok(format!("Saved & uploaded '{file_name}'"))
+                        }
+                        Ok(EditSave::Conflict(_)) => Err(format!(
+                            "'{file_name}' was changed on the host meanwhile: not uploaded, your version is in {local_copy}"
+                        )),
+                        Err(err) => Err(format!(
+                            "Upload of '{file_name}' failed ({err}): your version is in {local_copy}"
+                        )),
+                    };
                     let _ = tx.send(AppEvent::RemoteEditUploaded { result });
                 });
             }
@@ -1877,12 +2686,182 @@ impl App {
         }
     }
 
+    fn finish_remote_write(&mut self) {
+        self.remote_writes = self.remote_writes.saturating_sub(1);
+        self.sftp.busy_label = None;
+    }
+
+    /// Work that quitting now would cut short.
+    pub fn interrupted_by_quitting(&self) -> Option<&'static str> {
+        if self.sftp.transfer_cancel.is_some() {
+            Some("A file transfer is still running: quitting cancels it.")
+        } else if self.remote_writes > 0 {
+            Some("An edited file is still being saved to the host.")
+        } else if self.sync_is_active() {
+            Some("A directory sync is still running: quitting stops it.")
+        } else {
+            None
+        }
+    }
+
+    /// Whether an SSH or tmux session opened from the TUI comes back to it, rather than
+    /// replacing ethyr: on request, or because tunnels, transfers and syncs live in this process.
+    pub fn returns_after_ssh(&self) -> bool {
+        self.settings.return_to_tui.value
+            || self.tunnels.active_count() > 0
+            || self.interrupted_by_quitting().is_some()
+    }
+
+    fn quit_unless_busy(&mut self) {
+        let mut stops: Vec<String> = Vec::new();
+        stops.extend(self.interrupted_by_quitting().map(String::from));
+        let tunnels = self.tunnels.active_labels();
+        if !tunnels.is_empty() {
+            stops.push(format!(
+                "Quitting stops {} active tunnel(s): {}",
+                tunnels.len(),
+                name_list(tunnels.iter().map(String::as_str), 4)
+            ));
+        }
+        if stops.is_empty() {
+            self.should_quit = true;
+            return;
+        }
+        self.modal = Modal::Confirm {
+            title: "Quit ethyr".to_string(),
+            message: format!("{}\nQuit anyway?", stops.join("\n")),
+            guard: ConfirmGuard::YOnly,
+            action: DeleteAction::QuitApp,
+        };
+    }
+
+    /// Before exiting: cancel the running transfer and let it remove its partial file, and let
+    /// a remote save finish. Returns what the user must know once the TUI is gone.
+    pub async fn finish_background_work(&mut self) -> Vec<String> {
+        const TRANSFER_CLEANUP: Duration = Duration::from_secs(3);
+        const REMOTE_SAVE: Duration = Duration::from_secs(10);
+
+        let mut notes = Vec::new();
+        let saving = self.remote_writes > 0;
+        if let Some(cancel) = &self.sftp.transfer_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(sync) = &self.sync {
+            sync.stop();
+        }
+        let deadline = tokio::time::Instant::now()
+            + if saving {
+                REMOTE_SAVE
+            } else {
+                TRANSFER_CLEANUP
+            };
+        while self.interrupted_by_quitting().is_some() {
+            let Ok(Some(event)) = tokio::time::timeout_at(deadline, self.event_rx.recv()).await
+            else {
+                break;
+            };
+            let outcome = matches!(
+                event,
+                AppEvent::RemoteEditUploaded { .. }
+                    | AppEvent::RemoteMiniEditorSaved { .. }
+                    | AppEvent::TransferFinished { .. }
+                    | AppEvent::Sync {
+                        event: SyncEvent::Ended(_),
+                        ..
+                    }
+            );
+            self.handle_async_event(event);
+            if outcome {
+                notes.push(self.status.text.clone());
+            }
+        }
+
+        if self.sftp.transfer_cancel.is_some() {
+            notes.push(format!(
+                "the transfer did not stop in time: a partial '.ethyr-*.tmp' file may remain in {}",
+                self.sftp.transfer_destination
+            ));
+        }
+        if self.remote_writes > 0 {
+            notes.push("the host did not confirm the last save: check the file".to_string());
+        }
+        notes
+    }
+
+    fn is_current_connection(&self, connection: u64) -> bool {
+        let current = self.sftp.remote_client.as_ref();
+        current.is_some_and(|client| client.id == connection)
+    }
+
+    /// Show the outcome of a background task, unless the user has a dialog open: replacing it
+    /// would lose what they are typing. Returns whether it is shown.
+    fn open_from_background(&mut self, modal: Modal) -> bool {
+        let free = matches!(self.modal, Modal::None);
+        if free {
+            self.modal = modal;
+        }
+        free
+    }
+
+    fn note_use_while_connecting(&mut self) {
+        if self.active_tab == ActiveTab::Sftp && self.sftp.connecting {
+            self.sftp.used_while_connecting = true;
+        }
+    }
+
+    /// Handle a raw terminal key event, updating live Shift state on standalone modifier
+    /// press/release events (Kitty keyboard protocol) and forwarding normal key presses/repeats.
+    pub fn handle_key_event(&mut self, key: KeyEvent) {
+        if let KeyCode::Modifier(modifier) = key.code {
+            match modifier {
+                ModifierKeyCode::LeftShift => {
+                    self.left_shift_held = key.kind != KeyEventKind::Release;
+                    self.shift_held = self.left_shift_held || self.right_shift_held;
+                }
+                ModifierKeyCode::RightShift => {
+                    self.right_shift_held = key.kind != KeyEventKind::Release;
+                    self.shift_held = self.left_shift_held || self.right_shift_held;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            self.handle_key(key);
+        }
+    }
+
+    /// Clear tracked modifier state (e.g. on focus loss or before/after suspending the TUI).
+    pub fn clear_modifier_state(&mut self) {
+        self.left_shift_held = false;
+        self.right_shift_held = false;
+        self.shift_held = false;
+    }
+
+    /// Whether an inline text input (host search or SFTP filter) is currently focused.
+    pub fn is_inline_text_input(&self) -> bool {
+        (self.active_tab == ActiveTab::Hosts && self.search_active)
+            || (self.active_tab == ActiveTab::Sftp && self.sftp.filter_active)
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.note_use_while_connecting();
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && key.code == KeyCode::Char('c')
             && !matches!(self.modal, Modal::MiniEditor(_))
         {
-            self.should_quit = true;
+            let already_asked = matches!(
+                self.modal,
+                Modal::Confirm {
+                    action: DeleteAction::QuitApp,
+                    ..
+                }
+            );
+            if already_asked {
+                self.should_quit = true;
+            } else {
+                self.quit_unless_busy();
+            }
             return;
         }
 
@@ -1931,9 +2910,10 @@ impl App {
         let col = mouse.column;
         let row = mouse.row;
 
-        // If a modal is open, only handle scroll wheel inside scrollable modals
         if !matches!(self.modal, Modal::None) {
-            self.handle_modal_mouse(mouse);
+            if !self.click_button(mouse) {
+                self.handle_modal_mouse(mouse);
+            }
             return;
         }
 
@@ -1941,6 +2921,7 @@ impl App {
             MouseEventKind::ScrollUp => self.handle_mouse_scroll(col, row, true),
             MouseEventKind::ScrollDown => self.handle_mouse_scroll(col, row, false),
             MouseEventKind::Down(MouseButton::Left) => {
+                self.note_use_while_connecting();
                 let now = Instant::now();
                 let is_double = self.last_click.is_some_and(|(t, c, r)| {
                     c == col && r == row && now.duration_since(t) <= Duration::from_millis(400)
@@ -1956,6 +2937,31 @@ impl App {
         }
     }
 
+    /// Returns whether `mouse` was a click on a button of the open dialog.
+    fn click_button(&mut self, mouse: MouseEvent) -> bool {
+        let (col, row) = (mouse.column, mouse.row);
+        let hit = self
+            .ui_rects
+            .buttons
+            .iter()
+            .find(|(area, _)| UiRects::contains(*area, col, row));
+        let (Some(&(_, key)), MouseEventKind::Down(MouseButton::Left)) = (hit, mouse.kind) else {
+            return false;
+        };
+        let now = Instant::now();
+        let again = self.last_button_click.is_some_and(|(t, c, r)| {
+            (c, r) == (col, row) && now.duration_since(t) <= Duration::from_millis(400)
+        });
+        self.last_button_click = Some((now, col, row));
+        // A double click must not also confirm the dialog that the first click has opened.
+        if !(again && matches!(key.code, KeyCode::Enter | KeyCode::Char('y'))) {
+            // They belong to the dialog as it was: the next frame says where they are now.
+            self.ui_rects.buttons.clear();
+            self.handle_key(key);
+        }
+        true
+    }
+
     fn handle_modal_mouse(&mut self, mouse: MouseEvent) {
         let modal = std::mem::replace(&mut self.modal, Modal::None);
         match modal {
@@ -1964,13 +2970,32 @@ impl App {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => {
                         preview.scroll = preview.scroll.saturating_sub(3);
+                        if preview.follow {
+                            preview.follow_paused = true;
+                        }
                     }
                     MouseEventKind::ScrollDown => {
                         preview.scroll = (preview.scroll + 3).min(max_scroll);
+                        if preview.follow && preview.scroll >= max_scroll {
+                            preview.follow_paused = false;
+                        }
                     }
                     _ => {}
                 }
                 self.modal = Modal::FilePreview(preview);
+            }
+            Modal::FileDiff(mut diff) => {
+                let max_scroll = diff.display_len().saturating_sub(1);
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        diff.scroll = diff.scroll.saturating_sub(3);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        diff.scroll = (diff.scroll + 3).min(max_scroll);
+                    }
+                    _ => {}
+                }
+                self.modal = Modal::FileDiff(diff);
             }
             Modal::CopyKey(mut state) => {
                 let len = state.keys.len();
@@ -1990,10 +3015,22 @@ impl App {
             Modal::Help(mut scroll) => {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => scroll = scroll.saturating_sub(3),
-                    MouseEventKind::ScrollDown => scroll = scroll.saturating_add(3),
+                    MouseEventKind::ScrollDown => {
+                        scroll = (scroll + 3).min(self.ui_rects.help_max_scroll);
+                    }
                     _ => {}
                 }
                 self.modal = Modal::Help(scroll);
+            }
+            Modal::SyncRun => {
+                let code = match mouse.kind {
+                    MouseEventKind::ScrollUp => KeyCode::Up,
+                    MouseEventKind::ScrollDown => KeyCode::Down,
+                    _ => KeyCode::Null,
+                };
+                for _ in 0..3 {
+                    self.handle_sync_run_key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
             }
             Modal::Settings(mut state) => {
                 let len = self.filtered_settings(&state).len();
@@ -2126,26 +3163,37 @@ impl App {
         }
     }
 
+    /// Text of the tabs, which are three columns apart.
+    pub fn tab_labels(&self) -> [String; 4] {
+        let syncing = if self.sync_is_active() { "⟳ " } else { "" };
+        let files = match &self.sftp.remote_alias {
+            Some(alias) if self.sftp.remote_client.is_some() => {
+                format!(" [2] Files ({alias}) {syncing}")
+            }
+            _ => format!(" [2] Files {syncing}"),
+        };
+        let tunnels = match self.tunnels.active_count() {
+            0 => " [3] Tunnels ".to_string(),
+            count => format!(" [3] Tunnels ({count} active) "),
+        };
+        [
+            " [1] Hosts ".to_string(),
+            files,
+            tunnels,
+            " [4] Snippets ".to_string(),
+        ]
+    }
+
     fn handle_mouse_left_click(&mut self, col: u16, row: u16, is_double: bool) {
         // 1. Header tab bar clicks
         if UiRects::contains(self.ui_rects.header, col, row) {
-            let rel_x = col.saturating_sub(self.ui_rects.header.x + 1);
-            let files_label_len = match &self.sftp.remote_alias {
-                Some(alias) if self.sftp.remote_client.is_some() => {
-                    format!(" [2] Files ({alias}) ").len() as u16
-                }
-                _ => " [2] Files ".len() as u16,
-            };
-            let tunnel_count = self.tunnels.active_count();
-            let tunnels_label_len = if tunnel_count > 0 {
-                format!(" [3] Tunnels ({tunnel_count} active) ").len() as u16
-            } else {
-                " [3] Tunnels ".len() as u16
-            };
-            let t0_end = " [1] Hosts ".len() as u16;
-            let t1_end = t0_end + 3 + files_label_len;
-            let t2_end = t1_end + 3 + tunnels_label_len;
-            let t3_end = t2_end + 3 + " [4] Snippets ".len() as u16;
+            let rel_x = col.saturating_sub(self.ui_rects.header.x);
+            let mut end = 0;
+            let [t0_end, t1_end, t2_end, t3_end] = self.tab_labels().map(|label| {
+                let start = if end == 0 { 0 } else { end + 3 };
+                end = start + crate::ui::text::width(&label) as u16;
+                end
+            });
 
             if rel_x < t0_end {
                 self.active_tab = ActiveTab::Hosts;
@@ -2219,7 +3267,17 @@ impl App {
                                 && let Some(entry) = self.sftp.selected_remote().cloned()
                                 && entry.is_dir
                             {
-                                self.load_remote_dir(entry.path);
+                                if self.sftp.is_local_dual_pane() {
+                                    self.sftp.right_local_dir = PathBuf::from(&entry.path);
+                                    self.sftp.remote_filter.clear();
+                                    self.sftp.remote_marked.clear();
+                                    self.sftp.remote_selected = 0;
+                                    if let Err(err) = self.sftp.refresh_right_local() {
+                                        self.set_error(err.to_string());
+                                    }
+                                } else {
+                                    self.load_remote_dir(entry.path);
+                                }
                             }
                         }
                     }
@@ -2409,7 +3467,7 @@ impl App {
                     self.set_info("Cleared marked hosts");
                 }
             }
-            KeyCode::Char('m') => {
+            KeyCode::Char('m') | KeyCode::Char(' ') => {
                 if let Some(host) = self.selected_host().cloned() {
                     if !self.marked_hosts.remove(&host.alias) {
                         self.marked_hosts.insert(host.alias);
@@ -2428,19 +3486,12 @@ impl App {
                     self.trigger_telemetry(host);
                 }
             }
-            KeyCode::Char('x') => {
-                self.active_tab = ActiveTab::Snippets;
-                if !self.marked_hosts.is_empty() {
-                    self.snippet_scope = SnippetScope::MarkedHosts;
-                }
-                self.clamp_selections();
-            }
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Char('s') => {
                 if let Some(host) = self.selected_host().cloned() {
                     self.launch_ssh_for_host(&host);
                 }
             }
-            KeyCode::Char('f') | KeyCode::Char('s') => {
+            KeyCode::Char('f') => {
                 if let Some(host) = self.selected_host().cloned() {
                     self.connect_sftp(&host);
                 }
@@ -2448,14 +3499,15 @@ impl App {
             KeyCode::Char('u') => {
                 if let Some(host) = self.selected_host().cloned() {
                     let local_user = current_os_user().unwrap_or_else(|| "local".to_string());
-                    self.modal = Modal::Input {
-                        title: format!("Session User Override — {}", host.alias),
-                        prompt: format!(
+                    let current_user = host.effective_user().unwrap_or("").to_string();
+                    self.modal = Modal::input_selected(
+                        format!("Session User Override — {}", host.alias),
+                        format!(
                             "Username for this session (Ctrl+d: '{local_user}', Ctrl+u/empty: reset):"
                         ),
-                        value: host.effective_user().unwrap_or("").to_string(),
-                        action: InputAction::OverrideHostUser { alias: host.alias },
-                    };
+                        current_user,
+                        InputAction::OverrideHostUser { alias: host.alias },
+                    );
                 }
             }
             KeyCode::Char('c') => {
@@ -2558,6 +3610,7 @@ impl App {
                                 host.alias,
                                 self.config_path.display()
                             ),
+                            guard: ConfirmGuard::YOnly,
                             action: DeleteAction::Host { alias: host.alias },
                         };
                     }
@@ -2580,7 +3633,7 @@ impl App {
                 }
                 self.set_info(format!("Pinging {n} host(s)..."));
             }
-            KeyCode::Char('*') | KeyCode::Char(' ') => {
+            KeyCode::Char('*') => {
                 if let Some(host) = self.selected_host().cloned() {
                     let pinned = self.local_state.toggle_pin(&host.alias);
                     let verb = if pinned { "Pinned" } else { "Unpinned" };
@@ -2634,12 +3687,6 @@ impl App {
                     self.set_info(format!("Showing Git hosts ({git_count})"));
                 }
             }
-            KeyCode::Char('K') => {
-                let next = self.host_key_policy().toggle();
-                self.cli_host_key_override = None;
-                self.local_state.set_host_key_checking(next);
-                self.set_info(format!("Host key checking: {} (saved)", next.long_label()));
-            }
             KeyCode::Char('L') => {
                 let next = self.global_route_policy().next();
                 self.cli_route_override = None;
@@ -2690,21 +3737,50 @@ impl App {
     }
 
     fn handle_sftp_key(&mut self, key: KeyEvent) {
-        // Cancel active transfer with Ctrl+x
+        // Cancel active transfer / dir-size / find / sync with Ctrl+x
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
             if let Some(cancel) = &self.sftp.transfer_cancel {
                 cancel.store(true, Ordering::Relaxed);
                 self.set_info("Cancelling active transfer...");
+            } else if let Some(cancel) = self.sftp.find_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+                self.sftp.busy_label = None;
+                self.set_info("Cancelled recursive search");
+            } else if let Some(cancel) = self.sftp.dir_size_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+                self.sftp.dir_size_pending.clear();
+                self.set_info("Cancelled directory size calculation");
+            } else {
+                self.stop_sync();
             }
             return;
         }
+        // Swap left and right local panes with Ctrl+u (Commander convention)
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+            self.swap_local_panes();
+            return;
+        }
 
-        let dual_pane = self.sftp.remote_client.is_some() || self.sftp.connecting;
+        let dual_pane = self.sftp.is_dual_pane();
+        let right_local = self.sftp.is_local_dual_pane();
         if !dual_pane {
             self.sftp.active_pane = SftpPane::Local;
         }
 
         match key.code {
+            KeyCode::Char('p') => {
+                if self.sftp.has_remote() {
+                    self.set_error("Disconnect SFTP ('x') before toggling local dual-pane");
+                } else if self.sftp.local_dual_pane {
+                    self.sftp.disable_local_dual_pane();
+                    self.set_info("Closed second local pane");
+                } else {
+                    match self.sftp.enable_local_dual_pane() {
+                        Ok(()) => self.set_info("Opened local dual-pane (Tab/h/l to switch panes)"),
+                        Err(err) => self.set_error(err.to_string()),
+                    }
+                }
+            }
             KeyCode::Tab => {
                 if dual_pane {
                     self.sftp.active_pane = match self.sftp.active_pane {
@@ -2752,26 +3828,64 @@ impl App {
             KeyCode::Char('/') => {
                 self.sftp.filter_active = true;
             }
+            KeyCode::Char('f') => {
+                self.open_find_modal();
+            }
             KeyCode::Char('o') => {
                 self.sftp.sort = self.sftp.sort.next();
                 self.sftp.apply_sort();
-                self.set_info(format!("SFTP sort: {}", self.sftp.sort.label()));
+                self.set_info(format!("Files sort: {}", self.sftp.sort.label()));
             }
             KeyCode::Char('D') => {
-                if self.sftp.remote_client.is_none() {
-                    self.set_error("Connect SFTP first to compare Local vs Remote");
+                if self.sftp.remote_client.is_none() && !right_local {
+                    self.set_error("Connect SFTP or open local dual-pane ('p') to compare panes");
                 } else {
                     self.sftp.diff_mode = !self.sftp.diff_mode;
                     self.set_info(if self.sftp.diff_mode {
-                        "SFTP Diff mode ON (+ only here, ▲ newer, ▼ older, ≠ diff size)"
+                        "Diff mode ON (+ only here, ▲ newer, ▼ older, ≠ diff size)"
                     } else {
-                        "SFTP Diff mode OFF"
+                        "Diff mode OFF"
                     });
                 }
             }
+            KeyCode::Char('F') => {
+                self.trigger_file_diff();
+            }
             KeyCode::Char('S') => {
+                self.trigger_dir_size();
+            }
+            KeyCode::Char('y') if self.sync.is_some() => self.modal = Modal::SyncRun,
+            KeyCode::Char('y') if right_local => {
+                let left = self.sftp.local_dir.clone();
+                let right = self.sftp.right_local_dir.clone();
+                if std::fs::canonicalize(&left).ok() == std::fs::canonicalize(&right).ok() {
+                    self.set_error("Left and right panes point to the same directory");
+                    return;
+                }
+                let direction = match self.sftp.active_pane {
+                    SftpPane::Local => SyncDirection::LocalToRemote,
+                    SftpPane::Remote => SyncDirection::RemoteToLocal,
+                };
+                let preserve = self.settings.default_preserve_attrs();
+                self.modal = Modal::SyncConfirm(RsyncJob {
+                    direction,
+                    host_alias: "Local".to_string(),
+                    ssh_target: String::new(),
+                    local_dir: left.display().to_string(),
+                    remote_dir: right.display().to_string(),
+                    dry_run: false,
+                    delete_extra: false,
+                    keep_newer: true,
+                    preserve_permissions: preserve.permissions,
+                    preserve_timestamps: preserve.timestamps,
+                    watch: false,
+                });
+            }
+            KeyCode::Char('y') => {
                 let Some(alias) = self.sftp.remote_alias.clone() else {
-                    self.set_error("Connect SFTP first before running rsync sync");
+                    self.set_error(
+                        "Connect SFTP or open local dual-pane ('p') before running rsync sync",
+                    );
                     return;
                 };
                 if self.sftp.remote_client.is_none() || self.sftp.remote_dir.is_empty() {
@@ -2787,6 +3901,7 @@ impl App {
                     SftpPane::Local => SyncDirection::LocalToRemote,
                     SftpPane::Remote => SyncDirection::RemoteToLocal,
                 };
+                let preserve = self.settings.default_preserve_attrs();
                 self.modal = Modal::SyncConfirm(RsyncJob {
                     direction,
                     host_alias: alias,
@@ -2795,31 +3910,71 @@ impl App {
                     remote_dir: self.sftp.remote_dir.clone(),
                     dry_run: false,
                     delete_extra: false,
+                    keep_newer: true,
+                    preserve_permissions: preserve.permissions,
+                    preserve_timestamps: preserve.timestamps,
+                    watch: false,
                 });
             }
             KeyCode::Char('g') => match self.sftp.active_pane {
                 SftpPane::Local => {
-                    self.modal = Modal::Input {
-                        title: "Go to Local Directory".to_string(),
-                        prompt: "Path (supports ~ and relative paths):".to_string(),
-                        value: self.sftp.local_dir.display().to_string(),
-                        action: InputAction::GoToLocalPath,
-                    };
+                    self.modal = Modal::input_selected(
+                        "Go to Local Directory",
+                        "Path (supports ~ and relative paths):",
+                        self.sftp.local_dir.display().to_string(),
+                        InputAction::GoToLocalPath(SftpPane::Local),
+                    );
+                }
+                SftpPane::Remote if right_local => {
+                    self.modal = Modal::input_selected(
+                        "Go to Local Directory (Right)",
+                        "Path (supports ~ and relative paths):",
+                        self.sftp.right_local_dir.display().to_string(),
+                        InputAction::GoToLocalPath(SftpPane::Remote),
+                    );
                 }
                 SftpPane::Remote => {
                     if self.sftp.remote_client.is_none() {
                         self.set_error("Not connected to a remote host");
                         return;
                     }
-                    self.modal = Modal::Input {
-                        title: "Go to Remote Directory".to_string(),
-                        prompt: "Remote path (supports ~ and relative paths):".to_string(),
-                        value: self.sftp.remote_dir.clone(),
-                        action: InputAction::GoToRemotePath,
-                    };
+                    self.modal = Modal::input_selected(
+                        "Go to Remote Directory",
+                        "Remote path (supports ~ and relative paths):",
+                        self.sftp.remote_dir.clone(),
+                        InputAction::GoToRemotePath,
+                    );
                 }
             },
-            KeyCode::Char('m') => match self.sftp.active_pane {
+            KeyCode::Char('=') => {
+                self.equalize_panes();
+            }
+            KeyCode::Char('Y') => {
+                self.copy_selected_paths_to_clipboard();
+            }
+            KeyCode::Char('+') => {
+                self.modal = Modal::input(
+                    "Select by Pattern",
+                    "Glob pattern (e.g. *.log, *.{yml,yaml}, test_*):",
+                    "",
+                    InputAction::SelectPattern,
+                );
+            }
+            KeyCode::Char('-') => {
+                self.modal = Modal::input(
+                    "Unselect by Pattern",
+                    "Glob pattern to unmark (e.g. *.tmp, *.bak):",
+                    "",
+                    InputAction::UnselectPattern,
+                );
+            }
+            KeyCode::Char('*') => {
+                self.invert_active_selection();
+            }
+            KeyCode::Char('m') => {
+                self.trigger_move();
+            }
+            KeyCode::Char(' ') => match self.sftp.active_pane {
                 SftpPane::Local => {
                     let vis_len = self.sftp.visible_local_entries().len();
                     if let Some(entry) = self.sftp.selected_local().cloned()
@@ -2895,29 +4050,91 @@ impl App {
             },
             KeyCode::Enter => match self.sftp.active_pane {
                 SftpPane::Local => {
-                    if let Some(entry) = self.sftp.selected_local().cloned()
-                        && entry.is_dir
-                    {
-                        self.sftp.local_dir = PathBuf::from(&entry.path);
-                        self.sftp.local_filter.clear();
-                        self.sftp.local_marked.clear();
-                        self.sftp.local_selected = 0;
-                        if let Err(err) = self.sftp.refresh_local() {
-                            self.set_error(err.to_string());
+                    if let Some(entry) = self.sftp.selected_local().cloned() {
+                        if entry.is_dir {
+                            self.sftp.local_panelized = None;
+                            self.sftp.local_dir = PathBuf::from(&entry.path);
+                            self.sftp.local_filter.clear();
+                            self.sftp.local_marked.clear();
+                            self.sftp.local_selected = 0;
+                            if let Err(err) = self.sftp.refresh_local() {
+                                self.set_error(err.to_string());
+                            }
+                        } else if self.sftp.local_panelized.is_some() {
+                            let target_path = PathBuf::from(&entry.path);
+                            if let Some(parent) = target_path.parent() {
+                                self.sftp.local_panelized = None;
+                                self.sftp.local_dir = parent.to_path_buf();
+                                self.sftp.local_filter.clear();
+                                self.sftp.local_marked.clear();
+                                if let Err(err) = self.sftp.refresh_local() {
+                                    self.set_error(err.to_string());
+                                } else if let Some(idx) = self
+                                    .sftp
+                                    .visible_local_entries()
+                                    .iter()
+                                    .position(|e| e.path == entry.path)
+                                {
+                                    self.sftp.local_selected = idx;
+                                }
+                                self.set_info(format!("Jumped to {}", parent.display()));
+                            }
+                        }
+                    }
+                }
+                SftpPane::Remote if right_local => {
+                    if let Some(entry) = self.sftp.selected_remote().cloned() {
+                        if entry.is_dir {
+                            self.sftp.remote_panelized = None;
+                            self.sftp.right_local_dir = PathBuf::from(&entry.path);
+                            self.sftp.remote_filter.clear();
+                            self.sftp.remote_marked.clear();
+                            self.sftp.remote_selected = 0;
+                            if let Err(err) = self.sftp.refresh_right_local() {
+                                self.set_error(err.to_string());
+                            }
+                        } else if self.sftp.remote_panelized.is_some() {
+                            let target_path = PathBuf::from(&entry.path);
+                            if let Some(parent) = target_path.parent() {
+                                self.sftp.remote_panelized = None;
+                                self.sftp.right_local_dir = parent.to_path_buf();
+                                self.sftp.remote_filter.clear();
+                                self.sftp.remote_marked.clear();
+                                if let Err(err) = self.sftp.refresh_right_local() {
+                                    self.set_error(err.to_string());
+                                } else if let Some(idx) = self
+                                    .sftp
+                                    .visible_remote_entries()
+                                    .iter()
+                                    .position(|e| e.path == entry.path)
+                                {
+                                    self.sftp.remote_selected = idx;
+                                }
+                                self.set_info(format!("Jumped to {}", parent.display()));
+                            }
                         }
                     }
                 }
                 SftpPane::Remote => {
-                    if let Some(entry) = self.sftp.selected_remote().cloned()
-                        && entry.is_dir
-                    {
-                        self.load_remote_dir(entry.path);
+                    if let Some(entry) = self.sftp.selected_remote().cloned() {
+                        if entry.is_dir {
+                            self.sftp.remote_panelized = None;
+                            self.load_remote_dir(entry.path);
+                        } else if self.sftp.remote_panelized.is_some() {
+                            let parent = parent_remote_path(&entry.path);
+                            self.sftp.remote_panelized = None;
+                            self.load_remote_dir(parent.clone());
+                            self.set_info(format!("Jumped to remote {parent}"));
+                        }
                     }
                 }
             },
             KeyCode::Backspace => match self.sftp.active_pane {
                 SftpPane::Local => {
-                    if let Some(parent) = self.sftp.local_dir.parent() {
+                    if self.sftp.local_panelized.take().is_some() {
+                        self.sftp.local_selected = 0;
+                        self.set_info("Exited Find view");
+                    } else if let Some(parent) = self.sftp.local_dir.parent() {
                         self.sftp.local_dir = parent.to_path_buf();
                         self.sftp.local_filter.clear();
                         self.sftp.local_marked.clear();
@@ -2925,15 +4142,33 @@ impl App {
                         let _ = self.sftp.refresh_local();
                     }
                 }
+                SftpPane::Remote if right_local => {
+                    if self.sftp.remote_panelized.take().is_some() {
+                        self.sftp.remote_selected = 0;
+                        self.set_info("Exited Find view");
+                    } else if let Some(parent) = self.sftp.right_local_dir.parent() {
+                        self.sftp.right_local_dir = parent.to_path_buf();
+                        self.sftp.remote_filter.clear();
+                        self.sftp.remote_marked.clear();
+                        self.sftp.remote_selected = 0;
+                        let _ = self.sftp.refresh_right_local();
+                    }
+                }
                 SftpPane::Remote => {
-                    if self.sftp.remote_client.is_some() && self.sftp.remote_dir != "/" {
+                    if self.sftp.remote_panelized.take().is_some() {
+                        self.sftp.remote_selected = 0;
+                        self.set_info("Exited Find view");
+                    } else if self.sftp.remote_client.is_some() && self.sftp.remote_dir != "/" {
                         let parent = parent_remote_path(&self.sftp.remote_dir);
                         self.load_remote_dir(parent);
                     }
                 }
             },
-            KeyCode::Char('u') | KeyCode::Char('c') | KeyCode::Char(' ') => {
+            KeyCode::Char('u') | KeyCode::Char('c') => {
                 self.trigger_transfer();
+            }
+            KeyCode::Char('C') => {
+                self.trigger_transfer_with_options();
             }
             KeyCode::Char('v') => {
                 self.trigger_preview_selected();
@@ -2949,75 +4184,106 @@ impl App {
                     if let Some(entry) = self.sftp.selected_local().cloned()
                         && !entry.is_parent
                     {
-                        self.modal = Modal::Input {
-                            title: format!("chmod (Local): {}", entry.name),
-                            prompt: "Octal permissions (e.g. 0644, 0755):".to_string(),
-                            value: entry.octal_mode(),
-                            action: InputAction::ChmodLocal {
+                        self.modal = Modal::input_selected(
+                            format!("chmod (Local): {}", entry.name),
+                            "Octal permissions (e.g. 0644, 0755):",
+                            entry.octal_mode(),
+                            InputAction::ChmodLocal {
                                 path: PathBuf::from(entry.path),
                                 name: entry.name,
                             },
-                        };
+                        );
+                    }
+                }
+                SftpPane::Remote if right_local => {
+                    if let Some(entry) = self.sftp.selected_remote().cloned()
+                        && !entry.is_parent
+                    {
+                        self.modal = Modal::input_selected(
+                            format!("chmod (Local): {}", entry.name),
+                            "Octal permissions (e.g. 0644, 0755):",
+                            entry.octal_mode(),
+                            InputAction::ChmodLocal {
+                                path: PathBuf::from(entry.path),
+                                name: entry.name,
+                            },
+                        );
                     }
                 }
                 SftpPane::Remote => {
                     if let Some(entry) = self.sftp.selected_remote().cloned()
                         && !entry.is_parent
                     {
-                        self.modal = Modal::Input {
-                            title: format!("chmod (Remote): {}", entry.name),
-                            prompt: "Octal permissions (e.g. 0644, 0755):".to_string(),
-                            value: entry.octal_mode(),
-                            action: InputAction::ChmodRemote {
+                        self.modal = Modal::input_selected(
+                            format!("chmod (Remote): {}", entry.name),
+                            "Octal permissions (e.g. 0644, 0755):",
+                            entry.octal_mode(),
+                            InputAction::ChmodRemote {
                                 path: entry.path,
                                 name: entry.name,
                             },
-                        };
+                        );
                     }
                 }
             },
             KeyCode::Char('n') => match self.sftp.active_pane {
                 SftpPane::Local => {
-                    self.modal = Modal::Input {
-                        title: "New Local File".to_string(),
-                        prompt: "File name:".to_string(),
-                        value: String::new(),
-                        action: InputAction::NewFileLocal,
-                    };
+                    self.modal = Modal::input(
+                        "New Local File",
+                        "File name:",
+                        "",
+                        InputAction::NewFileLocal(SftpPane::Local),
+                    );
+                }
+                SftpPane::Remote if right_local => {
+                    self.modal = Modal::input(
+                        "New Local File (Right)",
+                        "File name:",
+                        "",
+                        InputAction::NewFileLocal(SftpPane::Remote),
+                    );
                 }
                 SftpPane::Remote => {
                     if self.sftp.remote_client.is_none() {
                         self.set_error("Not connected to a remote host");
                         return;
                     }
-                    self.modal = Modal::Input {
-                        title: "New Remote File".to_string(),
-                        prompt: "File name:".to_string(),
-                        value: String::new(),
-                        action: InputAction::NewFileRemote,
-                    };
+                    self.modal = Modal::input(
+                        "New Remote File",
+                        "File name:",
+                        "",
+                        InputAction::NewFileRemote,
+                    );
                 }
             },
             KeyCode::Char('N') => match self.sftp.active_pane {
                 SftpPane::Local => {
-                    self.modal = Modal::Input {
-                        title: "New Local Directory".to_string(),
-                        prompt: "Directory name:".to_string(),
-                        value: String::new(),
-                        action: InputAction::MkdirLocal,
-                    };
+                    self.modal = Modal::input(
+                        "New Local Directory",
+                        "Directory name:",
+                        "",
+                        InputAction::MkdirLocal(SftpPane::Local),
+                    );
+                }
+                SftpPane::Remote if right_local => {
+                    self.modal = Modal::input(
+                        "New Local Directory (Right)",
+                        "Directory name:",
+                        "",
+                        InputAction::MkdirLocal(SftpPane::Remote),
+                    );
                 }
                 SftpPane::Remote => {
                     if self.sftp.remote_client.is_none() {
                         self.set_error("Not connected to a remote host");
                         return;
                     }
-                    self.modal = Modal::Input {
-                        title: "New Remote Directory".to_string(),
-                        prompt: "Directory name:".to_string(),
-                        value: String::new(),
-                        action: InputAction::MkdirRemote,
-                    };
+                    self.modal = Modal::input(
+                        "New Remote Directory",
+                        "Directory name:",
+                        "",
+                        InputAction::MkdirRemote,
+                    );
                 }
             },
             KeyCode::Char('R') => match self.sftp.active_pane {
@@ -3025,28 +4291,42 @@ impl App {
                     if let Some(entry) = self.sftp.selected_local().cloned()
                         && !entry.is_parent
                     {
-                        self.modal = Modal::Input {
-                            title: "Rename Local Entry".to_string(),
-                            prompt: "New name:".to_string(),
-                            value: entry.name,
-                            action: InputAction::RenameLocal {
+                        self.modal = Modal::input_selected(
+                            "Rename Local Entry",
+                            "New name:",
+                            entry.name,
+                            InputAction::RenameLocal {
                                 old_path: PathBuf::from(entry.path),
                             },
-                        };
+                        );
+                    }
+                }
+                SftpPane::Remote if right_local => {
+                    if let Some(entry) = self.sftp.selected_remote().cloned()
+                        && !entry.is_parent
+                    {
+                        self.modal = Modal::input_selected(
+                            "Rename Local Entry",
+                            "New name:",
+                            entry.name,
+                            InputAction::RenameLocal {
+                                old_path: PathBuf::from(entry.path),
+                            },
+                        );
                     }
                 }
                 SftpPane::Remote => {
                     if let Some(entry) = self.sftp.selected_remote().cloned()
                         && !entry.is_parent
                     {
-                        self.modal = Modal::Input {
-                            title: "Rename Remote Entry".to_string(),
-                            prompt: "New name:".to_string(),
-                            value: entry.name,
-                            action: InputAction::RenameRemote {
+                        self.modal = Modal::input_selected(
+                            "Rename Remote Entry",
+                            "New name:",
+                            entry.name,
+                            InputAction::RenameRemote {
                                 old_path: entry.path,
                             },
-                        };
+                        );
                     }
                 }
             },
@@ -3054,23 +4334,26 @@ impl App {
                 SftpPane::Local => {
                     let targets = self.sftp.marked_or_selected_local();
                     if !targets.is_empty() {
-                        let msg = if targets.len() == 1 {
-                            let e = &targets[0];
-                            let kind = if e.is_dir { "directory" } else { "file" };
-                            format!("Permanently delete local {kind} '{}'?", e.name)
-                        } else {
-                            let names: Vec<&str> =
-                                targets.iter().take(4).map(|e| e.name.as_str()).collect();
-                            let suffix = if targets.len() > 4 { ", ..." } else { "" };
-                            format!(
-                                "Permanently delete {} local items?\n{}{suffix}",
-                                targets.len(),
-                                names.join(", ")
-                            )
-                        };
                         self.modal = Modal::Confirm {
                             title: "Delete Local".to_string(),
-                            message: msg,
+                            message: deletion_question("local", &targets),
+                            guard: ConfirmGuard::YOnly,
+                            action: DeleteAction::LocalEntries {
+                                entries: targets
+                                    .into_iter()
+                                    .map(|e| (PathBuf::from(e.path), e.name, e.is_dir))
+                                    .collect(),
+                            },
+                        };
+                    }
+                }
+                SftpPane::Remote if right_local => {
+                    let targets = self.sftp.marked_or_selected_remote();
+                    if !targets.is_empty() {
+                        self.modal = Modal::Confirm {
+                            title: "Delete Local".to_string(),
+                            message: deletion_question("local", &targets),
+                            guard: ConfirmGuard::YOnly,
                             action: DeleteAction::LocalEntries {
                                 entries: targets
                                     .into_iter()
@@ -3083,44 +4366,23 @@ impl App {
                 SftpPane::Remote => {
                     let targets = self.sftp.marked_or_selected_remote();
                     if !targets.is_empty() {
-                        let is_prod = self.is_sftp_remote_prod();
-                        let prod_prefix = if is_prod {
-                            format!(
-                                "⚠ WARNING: '{}' is tagged PROD!\n",
-                                self.sftp.remote_alias.as_deref().unwrap_or("remote")
-                            )
-                        } else {
-                            String::new()
-                        };
-                        let msg = if targets.len() == 1 {
-                            let e = &targets[0];
-                            let kind = if e.is_dir { "directory" } else { "file" };
-                            format!(
-                                "{prod_prefix}Permanently delete remote {kind} '{}'?",
-                                e.name
-                            )
-                        } else {
-                            let names: Vec<&str> =
-                                targets.iter().take(4).map(|e| e.name.as_str()).collect();
-                            let suffix = if targets.len() > 4 { ", ..." } else { "" };
-                            format!(
-                                "{prod_prefix}Permanently delete {} remote items?\n{}{suffix}",
-                                targets.len(),
-                                names.join(", ")
-                            )
-                        };
+                        let alias = self.sftp.remote_alias.clone().unwrap_or_default();
+                        let question = deletion_question("remote", &targets);
+                        let protected = self.is_protected_alias(&alias);
                         self.modal = Modal::Confirm {
-                            title: if is_prod {
-                                "⚠ PROD — Delete Remote".to_string()
+                            title: if protected {
+                                "⚠ Protected Host — Delete Remote".to_string()
                             } else {
                                 "Delete Remote".to_string()
                             },
-                            message: msg,
+                            message: if protected {
+                                format!("⚠ '{alias}' is a protected host.\n{question}")
+                            } else {
+                                question
+                            },
+                            guard: self.guard_for_host(&alias),
                             action: DeleteAction::RemoteEntries {
-                                entries: targets
-                                    .into_iter()
-                                    .map(|e| (e.path, e.name, e.is_dir))
-                                    .collect(),
+                                entries: targets.into_iter().map(|e| (e.path, e.name)).collect(),
                             },
                         };
                     }
@@ -3128,7 +4390,7 @@ impl App {
             },
             KeyCode::Char('.') => {
                 self.sftp.show_hidden = !self.sftp.show_hidden;
-                let _ = self.sftp.refresh_local();
+                let _ = self.sftp.refresh_all_local();
                 self.trigger_remote_refresh();
                 self.set_info(if self.sftp.show_hidden {
                     "Showing hidden files"
@@ -3136,8 +4398,21 @@ impl App {
                     "Hiding dotfiles"
                 });
             }
+            KeyCode::Char('r') if self.sftp.connection_lost() => {
+                let alias = self.sftp.remote_alias.clone().unwrap_or_default();
+                let Some(host) = self.host_by_alias(&alias).cloned() else {
+                    self.set_error(format!("Host '{alias}' is no longer in the inventory"));
+                    return;
+                };
+                self.connect_sftp(&host);
+                self.sftp.used_while_connecting = true;
+            }
             KeyCode::Char('r') => {
-                let _ = self.sftp.refresh_local();
+                self.sftp.local_dir_sizes.clear();
+                self.sftp.remote_dir_sizes.clear();
+                self.sftp.local_panelized = None;
+                self.sftp.remote_panelized = None;
+                let _ = self.sftp.refresh_all_local();
                 self.trigger_remote_refresh();
                 self.set_info("Refreshed panes");
             }
@@ -3213,25 +4488,56 @@ impl App {
                 }
             }
             KeyCode::Char('x') => {
-                if let Some(client) = self.sftp.remote_client.take() {
+                if self.sftp.remote_client.take().is_some() {
                     let alias = self.sftp.remote_alias.take().unwrap_or_default();
                     self.sftp.remote_target = None;
                     self.sftp.remote_entries.clear();
                     self.sftp.remote_marked.clear();
                     self.sftp.remote_filter.clear();
+                    self.sftp.remote_panelized = None;
+                    self.sftp.remote_dir_sizes.clear();
                     self.sftp.remote_dir.clear();
                     self.sftp.active_pane = SftpPane::Local;
-                    tokio::spawn(async move {
-                        client.close().await;
-                    });
-                    self.set_info(format!("Disconnected SFTP session ({alias})"));
+                    if self.sftp.local_dual_pane {
+                        if !self.sftp.right_local_dir.is_dir() {
+                            self.sftp.right_local_dir = self.sftp.local_dir.clone();
+                        }
+                        let _ = self.sftp.refresh_right_local();
+                    }
+                    if self.sftp.transfer_cancel.is_some() {
+                        self.set_info(format!(
+                            "Left {alias} — its transfer goes on in the background (Ctrl+x cancels it)"
+                        ));
+                    } else {
+                        self.sftp.busy_label = None;
+                        self.set_info(format!("Disconnected SFTP session ({alias})"));
+                    }
                 }
             }
             KeyCode::Esc => {
+                let active_panelized = match self.sftp.active_pane {
+                    SftpPane::Local => self.sftp.local_panelized.is_some(),
+                    SftpPane::Remote => self.sftp.remote_panelized.is_some(),
+                };
                 if !self.sftp.active_filter().is_empty() {
                     self.sftp.active_filter_mut().clear();
                     self.sftp.clamp_selections();
                     self.set_info("Cleared pane filter");
+                } else if active_panelized {
+                    match self.sftp.active_pane {
+                        SftpPane::Local => {
+                            self.sftp.local_panelized = None;
+                            self.sftp.local_marked.clear();
+                            self.sftp.local_selected = 0;
+                        }
+                        SftpPane::Remote => {
+                            self.sftp.remote_panelized = None;
+                            self.sftp.remote_marked.clear();
+                            self.sftp.remote_selected = 0;
+                        }
+                    }
+                    self.sftp.clamp_selections();
+                    self.set_info("Exited Find view");
                 } else {
                     let had_marks = match self.sftp.active_pane {
                         SftpPane::Local => !self.sftp.local_marked.is_empty(),
@@ -3244,7 +4550,7 @@ impl App {
                         }
                         self.set_info("Cleared selection");
                     } else if self.standalone_files {
-                        self.should_quit = true;
+                        self.quit_unless_busy();
                     } else {
                         self.active_tab = ActiveTab::Hosts;
                     }
@@ -3310,6 +4616,7 @@ impl App {
                             entry.key.rule.spec,
                             entry.key.host_alias
                         ),
+                        guard: ConfirmGuard::YOnly,
                         action: DeleteAction::Tunnel { entry },
                     };
                 }
@@ -3364,7 +4671,7 @@ impl App {
             KeyCode::PageUp | KeyCode::Char('K') => {
                 self.snippet_output_scroll = self.snippet_output_scroll.saturating_sub(10);
             }
-            KeyCode::Enter | KeyCode::Char('r') => {
+            KeyCode::Enter => {
                 self.trigger_run_snippet();
             }
             KeyCode::Char('a') => {
@@ -3383,6 +4690,7 @@ impl App {
                     self.modal = Modal::Confirm {
                         title: "Delete Snippet".to_string(),
                         message: format!("Delete snippet '{}'?", snippet.name),
+                        guard: ConfirmGuard::YOnly,
                         action: DeleteAction::Snippet {
                             index: self.snippet_selected,
                             name: snippet.name,
@@ -3454,34 +4762,22 @@ impl App {
                     self.modal = Modal::HostKeyDiag(state);
                 }
             },
-            Modal::Help(mut scroll) => match key.code {
-                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter | KeyCode::Char('q') => {}
-                KeyCode::Down | KeyCode::Char('j') => {
-                    scroll = scroll.saturating_add(1);
-                    self.modal = Modal::Help(scroll);
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    scroll = scroll.saturating_sub(1);
-                    self.modal = Modal::Help(scroll);
-                }
-                KeyCode::PageDown => {
-                    scroll = scroll.saturating_add(8);
-                    self.modal = Modal::Help(scroll);
-                }
-                KeyCode::PageUp => {
-                    scroll = scroll.saturating_sub(8);
-                    self.modal = Modal::Help(scroll);
-                }
-                KeyCode::Home | KeyCode::Char('g') => {
-                    self.modal = Modal::Help(0);
-                }
-                KeyCode::End | KeyCode::Char('G') => {
-                    self.modal = Modal::Help(100);
-                }
-                _ => {
-                    self.modal = Modal::Help(scroll);
-                }
-            },
+            Modal::Help(scroll) => {
+                let last = self.ui_rects.help_max_scroll;
+                let scroll = match key.code {
+                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter | KeyCode::Char('q') => {
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => scroll + 1,
+                    KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => scroll + 15,
+                    KeyCode::PageUp => scroll.saturating_sub(15),
+                    KeyCode::Home | KeyCode::Char('g') => 0,
+                    KeyCode::End | KeyCode::Char('G') => last,
+                    _ => scroll,
+                };
+                self.modal = Modal::Help(scroll.min(last));
+            }
             Modal::MiniEditor(mut editor) => {
                 let page_h = (self.ui_rects.editor.text_area.height as usize).max(12);
                 match editor.handle_key(key, page_h) {
@@ -3499,26 +4795,49 @@ impl App {
                     }
                 }
             }
-            Modal::OverwriteGuard(state) => match key.code {
-                KeyCode::Esc | KeyCode::Char('c') => {
+            Modal::CopyOptions(mut state) => match key.code {
+                KeyCode::Esc => {
                     self.set_info("Transfer cancelled");
                 }
-                KeyCode::Enter | KeyCode::Char('o') | KeyCode::Char('O') => {
-                    self.execute_transfer(state.direction, state.items);
+                KeyCode::Char('p' | 'P') => {
+                    state.preserve.permissions = !state.preserve.permissions;
+                    self.modal = Modal::CopyOptions(state);
                 }
-                KeyCode::Char('s') | KeyCode::Char('S') => {
-                    let conflict_set: HashSet<&str> =
-                        state.conflicts.iter().map(String::as_str).collect();
-                    let remaining: Vec<FileEntry> = state
-                        .items
-                        .into_iter()
-                        .filter(|e| !conflict_set.contains(e.name.as_str()))
-                        .collect();
-                    if remaining.is_empty() {
-                        self.set_info("Skipped all existing destination item(s)");
-                    } else {
-                        self.execute_transfer(state.direction, remaining);
-                    }
+                KeyCode::Char('t' | 'T') => {
+                    state.preserve.timestamps = !state.preserve.timestamps;
+                    self.modal = Modal::CopyOptions(state);
+                }
+                KeyCode::Enter => {
+                    self.start_or_guard_transfer(
+                        state.direction,
+                        state.op,
+                        state.items,
+                        state.destination_label,
+                        state.conflicts,
+                        state.protected_alias,
+                        state.preserve,
+                    );
+                }
+                _ => {
+                    self.modal = Modal::CopyOptions(state);
+                }
+            },
+            Modal::OverwriteGuard(mut state) => match (key.code, &state.protected_alias) {
+                (KeyCode::Esc, _) => {
+                    self.set_info("Transfer cancelled");
+                }
+                (KeyCode::Tab, _) | (KeyCode::Char('s' | 'S'), None) => {
+                    self.transfer_new_items_only(state);
+                }
+                (KeyCode::Char('o' | 'O' | 'y' | 'Y'), None) => {
+                    self.execute_transfer(state.direction, state.op, state.items, state.preserve);
+                }
+                (KeyCode::Enter, Some(alias)) if state.typed.trim() == alias => {
+                    self.execute_transfer(state.direction, state.op, state.items, state.preserve);
+                }
+                (_, Some(_)) => {
+                    edit_typed_text(&mut state.typed, key);
+                    self.modal = Modal::OverwriteGuard(state);
                 }
                 _ => {
                     self.modal = Modal::OverwriteGuard(state);
@@ -3526,68 +4845,320 @@ impl App {
             },
             Modal::FilePreview(mut preview) => {
                 let max_scroll = preview.lines.len().saturating_sub(1);
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') => {}
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        preview.scroll = (preview.scroll + 1).min(max_scroll);
-                        self.modal = Modal::FilePreview(preview);
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        preview.scroll = preview.scroll.saturating_sub(1);
-                        self.modal = Modal::FilePreview(preview);
-                    }
-                    KeyCode::PageDown => {
-                        preview.scroll = (preview.scroll + 15).min(max_scroll);
-                        self.modal = Modal::FilePreview(preview);
-                    }
-                    KeyCode::PageUp => {
-                        preview.scroll = preview.scroll.saturating_sub(15);
-                        self.modal = Modal::FilePreview(preview);
-                    }
-                    KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        preview.scroll = (preview.scroll + 15).min(max_scroll);
-                        self.modal = Modal::FilePreview(preview);
-                    }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        preview.scroll = preview.scroll.saturating_sub(15);
-                        self.modal = Modal::FilePreview(preview);
-                    }
-                    KeyCode::Home | KeyCode::Char('g') => {
-                        preview.scroll = 0;
-                        self.modal = Modal::FilePreview(preview);
-                    }
-                    KeyCode::End | KeyCode::Char('G') => {
-                        preview.scroll = max_scroll;
-                        self.modal = Modal::FilePreview(preview);
-                    }
-                    KeyCode::Char('e') => {
-                        // Jump straight from preview into built-in mini editor
-                        if preview.is_remote {
-                            self.trigger_mini_edit_remote(preview.path, preview.name);
-                        } else if std::path::Path::new(&preview.path) == self.settings.config_path {
-                            self.open_ethyr_config_in_mini_editor();
-                        } else {
-                            self.open_local_file_in_mini_editor(
-                                PathBuf::from(preview.path),
-                                preview.name,
-                            );
+                if preview.search_active {
+                    match key.code {
+                        KeyCode::Esc => {
+                            preview.search_active = false;
+                            preview.search_query.clear();
+                            preview.recompute_matches();
                         }
-                    }
-                    KeyCode::Char('E') => {
-                        // Jump straight from preview into external $EDITOR
-                        if preview.is_remote {
-                            self.trigger_edit_remote(preview.path, preview.name);
-                        } else {
-                            self.pending_suspend = Some(PendingSuspend::EditLocal {
-                                path: PathBuf::from(preview.path),
-                            });
+                        KeyCode::Enter => {
+                            preview.search_active = false;
+                            preview.jump_to_current_match();
                         }
+                        KeyCode::Backspace => {
+                            preview.search_query.pop();
+                            preview.recompute_matches();
+                            preview.jump_to_current_match();
+                        }
+                        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            preview.search_query.clear();
+                            preview.recompute_matches();
+                        }
+                        KeyCode::Char(c)
+                            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                && !key.modifiers.contains(KeyModifiers::ALT) =>
+                        {
+                            preview.search_query.push(c);
+                            preview.recompute_matches();
+                            preview.jump_to_current_match();
+                        }
+                        _ => {}
                     }
-                    _ => {
-                        self.modal = Modal::FilePreview(preview);
+                    self.modal = Modal::FilePreview(preview);
+                } else {
+                    match key.code {
+                        KeyCode::Esc => {
+                            if !preview.search_query.is_empty() {
+                                preview.search_query.clear();
+                                preview.recompute_matches();
+                                self.modal = Modal::FilePreview(preview);
+                            }
+                        }
+                        KeyCode::Char('q') | KeyCode::Char('v') => {}
+                        KeyCode::Char('/') => {
+                            preview.search_active = true;
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::Char('n') => {
+                            preview.jump_next_match();
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::Char('N') => {
+                            preview.jump_prev_match();
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::Char('h') => {
+                            preview.toggle_hex();
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::Char('f') => {
+                            if preview.follow && preview.follow_paused {
+                                preview.follow_paused = false;
+                                preview.scroll = preview.lines.len().saturating_sub(1);
+                                self.modal = Modal::FilePreview(preview);
+                            } else if preview.follow {
+                                preview.follow = false;
+                                preview.follow_paused = false;
+                                self.modal = Modal::FilePreview(preview);
+                            } else if !preview.is_remote {
+                                match local::read_tail_preview(
+                                    &PathBuf::from(&preview.path),
+                                    PREVIEW_MAX_BYTES,
+                                ) {
+                                    Ok((bytes, new_offset, from_tail)) => {
+                                        preview.apply_tail_snapshot(bytes, new_offset, from_tail);
+                                        preview.follow = true;
+                                        preview.follow_paused = false;
+                                        preview.last_poll = Instant::now();
+                                    }
+                                    Err(err) => self.set_error(err.to_string()),
+                                }
+                                self.modal = Modal::FilePreview(preview);
+                            } else if let Some(client) = self.sftp.remote_client.clone() {
+                                let path = preview.path.clone();
+                                preview.poll_in_flight = true;
+                                self.modal = Modal::FilePreview(preview);
+                                let tx = self.event_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = client
+                                        .read_tail_preview(&path, PREVIEW_MAX_BYTES)
+                                        .await
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(
+                                        client.tag(AppEvent::PreviewFollowInit { path, result }),
+                                    );
+                                });
+                            } else {
+                                self.modal = Modal::FilePreview(preview);
+                            }
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            preview.scroll = (preview.scroll + 1).min(max_scroll);
+                            if preview.follow && preview.scroll >= max_scroll {
+                                preview.follow_paused = false;
+                            }
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            preview.scroll = preview.scroll.saturating_sub(1);
+                            if preview.follow {
+                                preview.follow_paused = true;
+                            }
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::PageDown => {
+                            preview.scroll = (preview.scroll + 15).min(max_scroll);
+                            if preview.follow && preview.scroll >= max_scroll {
+                                preview.follow_paused = false;
+                            }
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::PageUp => {
+                            preview.scroll = preview.scroll.saturating_sub(15);
+                            if preview.follow {
+                                preview.follow_paused = true;
+                            }
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            preview.scroll = (preview.scroll + 15).min(max_scroll);
+                            if preview.follow && preview.scroll >= max_scroll {
+                                preview.follow_paused = false;
+                            }
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            preview.scroll = preview.scroll.saturating_sub(15);
+                            if preview.follow {
+                                preview.follow_paused = true;
+                            }
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::Home | KeyCode::Char('g') => {
+                            preview.scroll = 0;
+                            if preview.follow {
+                                preview.follow_paused = true;
+                            }
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::End | KeyCode::Char('G') => {
+                            preview.scroll = max_scroll;
+                            if preview.follow {
+                                preview.follow_paused = false;
+                            }
+                            self.modal = Modal::FilePreview(preview);
+                        }
+                        KeyCode::Char('e') => {
+                            // Jump straight from preview into built-in mini editor
+                            if preview.is_remote {
+                                self.trigger_mini_edit_remote(preview.path, preview.name);
+                            } else if std::path::Path::new(&preview.path)
+                                == self.settings.config_path
+                            {
+                                self.open_ethyr_config_in_mini_editor();
+                            } else {
+                                self.open_local_file_in_mini_editor(
+                                    PathBuf::from(preview.path),
+                                    preview.name,
+                                );
+                            }
+                        }
+                        KeyCode::Char('E') => {
+                            // Jump straight from preview into external $EDITOR
+                            if preview.is_remote {
+                                self.trigger_edit_remote(preview.path, preview.name);
+                            } else {
+                                self.pending_suspend = Some(PendingSuspend::EditLocal {
+                                    path: PathBuf::from(preview.path),
+                                });
+                            }
+                        }
+                        _ => {
+                            self.modal = Modal::FilePreview(preview);
+                        }
                     }
                 }
             }
+            Modal::FileDiff(mut diff) => {
+                let max_scroll = diff.display_len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {}
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        diff.scroll = (diff.scroll + 1).min(max_scroll);
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        diff.scroll = diff.scroll.saturating_sub(1);
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                    KeyCode::PageDown => {
+                        diff.scroll = (diff.scroll + 15).min(max_scroll);
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                    KeyCode::PageUp => {
+                        diff.scroll = diff.scroll.saturating_sub(15);
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        diff.scroll = 0;
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        diff.scroll = max_scroll;
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                    KeyCode::Char('n') => {
+                        diff.jump_next_hunk();
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                    KeyCode::Char('N') => {
+                        diff.jump_prev_hunk();
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                    KeyCode::Char('s') => {
+                        diff.side_by_side = !diff.side_by_side;
+                        let new_max = diff.display_len().saturating_sub(1);
+                        diff.scroll = diff.scroll.min(new_max);
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                    KeyCode::Char('c') => {
+                        diff.compact_context = !diff.compact_context;
+                        let new_max = diff.display_len().saturating_sub(1);
+                        diff.scroll = diff.scroll.min(new_max);
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                    _ => {
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                }
+            }
+            Modal::Find(mut state) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Tab | KeyCode::Down => {
+                    state.field_idx = (state.field_idx + 1) % FindModalState::FIELD_COUNT;
+                    self.modal = Modal::Find(state);
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    state.field_idx = (state.field_idx + FindModalState::FIELD_COUNT - 1)
+                        % FindModalState::FIELD_COUNT;
+                    self.modal = Modal::Find(state);
+                }
+                KeyCode::Left if state.field_idx >= 2 => {
+                    state.field_idx = if state.field_idx == 2 {
+                        4
+                    } else {
+                        state.field_idx - 1
+                    };
+                    self.modal = Modal::Find(state);
+                }
+                KeyCode::Right if state.field_idx >= 2 => {
+                    state.field_idx = if state.field_idx == 4 {
+                        2
+                    } else {
+                        state.field_idx + 1
+                    };
+                    self.modal = Modal::Find(state);
+                }
+                KeyCode::Char(' ') if state.field_idx >= 2 => {
+                    match state.field_idx {
+                        2 => state.query.include_hidden = !state.query.include_hidden,
+                        3 => state.query.case_sensitive = !state.query.case_sensitive,
+                        4 => state.query.skip_ignored = !state.query.skip_ignored,
+                        _ => {}
+                    }
+                    self.modal = Modal::Find(state);
+                }
+                KeyCode::Backspace if state.field_idx < 2 => {
+                    if state.field_idx == 0 {
+                        state.query.name_glob.pop();
+                    } else {
+                        state.query.content_query.pop();
+                    }
+                    state.error = None;
+                    self.modal = Modal::Find(state);
+                }
+                KeyCode::Char('u')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && state.field_idx < 2 =>
+                {
+                    if state.field_idx == 0 {
+                        state.query.name_glob.clear();
+                    } else {
+                        state.query.content_query.clear();
+                    }
+                    state.error = None;
+                    self.modal = Modal::Find(state);
+                }
+                KeyCode::Enter => {
+                    self.start_find(state);
+                }
+                KeyCode::Char(c)
+                    if state.field_idx < 2
+                        && !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    if state.field_idx == 0 {
+                        state.query.name_glob.push(c);
+                    } else {
+                        state.query.content_query.push(c);
+                    }
+                    state.error = None;
+                    self.modal = Modal::Find(state);
+                }
+                _ => {
+                    self.modal = Modal::Find(state);
+                }
+            },
             Modal::HostForm(mut form) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Tab | KeyCode::Down => {
@@ -3795,17 +5366,17 @@ impl App {
                             "_"
                         )
                     );
-                    self.modal = Modal::Input {
-                        title: "Generate New ed25519 SSH Key".to_string(),
-                        prompt: format!(
+                    self.modal = Modal::input_selected(
+                        "Generate New ed25519 SSH Key",
+                        format!(
                             "Key filename inside {} (creates <name> & <name>.pub):",
                             keys::default_ssh_dir().display()
                         ),
-                        value: default_name,
-                        action: InputAction::GenerateSshKey {
+                        default_name,
+                        InputAction::GenerateSshKey {
                             host_alias: state.host_alias,
                         },
-                    };
+                    );
                 }
                 KeyCode::Enter => {
                     if let Some(chosen) = state.keys.get(state.selected).cloned() {
@@ -3890,19 +5461,36 @@ impl App {
                 }
                 KeyCode::Char('n') => {
                     job.dry_run = !job.dry_run;
+                    job.watch &= !job.dry_run;
                     self.modal = Modal::SyncConfirm(job);
                 }
                 KeyCode::Char('x') => {
                     job.delete_extra = !job.delete_extra;
                     self.modal = Modal::SyncConfirm(job);
                 }
-                KeyCode::Enter => {
-                    self.pending_suspend = Some(PendingSuspend::Rsync { job });
+                KeyCode::Char('u') => {
+                    job.keep_newer = !job.keep_newer;
+                    self.modal = Modal::SyncConfirm(job);
                 }
+                KeyCode::Char('p') => {
+                    job.preserve_permissions = !job.preserve_permissions;
+                    self.modal = Modal::SyncConfirm(job);
+                }
+                KeyCode::Char('t') => {
+                    job.preserve_timestamps = !job.preserve_timestamps;
+                    self.modal = Modal::SyncConfirm(job);
+                }
+                KeyCode::Char('w') => {
+                    job.watch = !job.watch;
+                    job.dry_run &= !job.watch;
+                    self.modal = Modal::SyncConfirm(job);
+                }
+                KeyCode::Enter => self.confirm_or_start_sync(job),
                 _ => {
                     self.modal = Modal::SyncConfirm(job);
                 }
             },
+            Modal::SyncRun => self.handle_sync_run_key(key),
             Modal::RemoteTmux(mut state) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Down | KeyCode::Char('j') => {
@@ -3984,28 +5572,28 @@ impl App {
                     }
                 }
                 KeyCode::Char('n') => {
-                    self.modal = Modal::Input {
-                        title: format!("New Remote Tmux Session ({})", state.host_alias),
-                        prompt: "Session name:".to_string(),
-                        value: "main".to_string(),
-                        action: InputAction::NewRemoteTmuxSession {
+                    self.modal = Modal::input_selected(
+                        format!("New Remote Tmux Session ({})", state.host_alias),
+                        "Session name:",
+                        "main",
+                        InputAction::NewRemoteTmuxSession {
                             alias: state.host_alias,
                             target: state.ssh_target,
                         },
-                    };
+                    );
                 }
                 KeyCode::Char('R') => {
                     if let Some(sess) = state.sessions.get(state.selected).cloned() {
-                        self.modal = Modal::Input {
-                            title: format!("Rename Tmux Session ({})", state.host_alias),
-                            prompt: format!("New name for '{}':", sess.name),
-                            value: sess.name.clone(),
-                            action: InputAction::RenameRemoteTmuxSession {
+                        self.modal = Modal::input_selected(
+                            format!("Rename Tmux Session ({})", state.host_alias),
+                            format!("New name for '{}':", sess.name),
+                            sess.name.clone(),
+                            InputAction::RenameRemoteTmuxSession {
                                 alias: state.host_alias,
                                 target: state.ssh_target,
                                 old_name: sess.name,
                             },
-                        };
+                        );
                     } else {
                         self.modal = Modal::RemoteTmux(state);
                     }
@@ -4015,9 +5603,10 @@ impl App {
                         self.modal = Modal::Confirm {
                             title: "Kill Remote Tmux Session".to_string(),
                             message: format!(
-                                "Kill tmux session '{}' on '{}'?",
+                                "Kill tmux session '{}' on '{}'?\nEverything running in it is terminated.",
                                 sess.name, state.host_alias
                             ),
+                            guard: self.guard_for_host(&state.host_alias),
                             action: DeleteAction::RemoteTmuxSession {
                                 alias: state.host_alias,
                                 target: state.ssh_target,
@@ -4038,91 +5627,253 @@ impl App {
             Modal::Confirm {
                 title,
                 message,
+                mut guard,
                 action,
-            } => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    self.execute_confirm_action(action);
+            } => {
+                let accepted = match (&mut guard, key.code) {
+                    (_, KeyCode::Esc) => Some(false),
+                    (ConfirmGuard::TypeAlias { expected, typed }, code) => {
+                        let done = code == KeyCode::Enter && typed.trim() == expected.as_str();
+                        edit_typed_text(typed, key);
+                        done.then_some(true)
+                    }
+                    (_, KeyCode::Char('y' | 'Y')) | (ConfirmGuard::EnterOrY, KeyCode::Enter) => {
+                        Some(true)
+                    }
+                    (_, KeyCode::Char('n' | 'N')) => Some(false),
+                    _ => None,
+                };
+                match (accepted, action) {
+                    (Some(true), action) => self.execute_confirm_action(action),
+                    (Some(false), DeleteAction::Rsync { job }) => {
+                        self.modal = Modal::SyncConfirm(job);
+                    }
+                    (Some(false), _) => self.set_info("Cancelled"),
+                    (None, action) => {
+                        self.modal = Modal::Confirm {
+                            title,
+                            message,
+                            guard,
+                            action,
+                        };
+                    }
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.set_info("Cancelled");
-                }
-                _ => {
-                    self.modal = Modal::Confirm {
-                        title,
-                        message,
-                        action,
-                    };
-                }
-            },
-            Modal::Input {
-                title,
-                prompt,
-                mut value,
-                action,
-            } => match key.code {
+            }
+            Modal::Input(mut state) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Backspace => {
-                    value.pop();
-                    self.modal = Modal::Input {
-                        title,
-                        prompt,
-                        value,
-                        action,
-                    };
+                    if state.selected_all {
+                        state.value.clear();
+                        state.cursor = 0;
+                        state.selected_all = false;
+                    } else if state.cursor > 0 {
+                        let mut chars: Vec<char> = state.value.chars().collect();
+                        let idx = (state.cursor - 1).min(chars.len().saturating_sub(1));
+                        if idx < chars.len() {
+                            chars.remove(idx);
+                            state.value = chars.into_iter().collect();
+                            state.cursor = idx;
+                        }
+                    }
+                    self.modal = Modal::Input(state);
+                }
+                KeyCode::Delete => {
+                    if state.selected_all {
+                        state.value.clear();
+                        state.cursor = 0;
+                        state.selected_all = false;
+                    } else {
+                        let mut chars: Vec<char> = state.value.chars().collect();
+                        if state.cursor < chars.len() {
+                            chars.remove(state.cursor);
+                            state.value = chars.into_iter().collect();
+                        }
+                    }
+                    self.modal = Modal::Input(state);
+                }
+                KeyCode::Right => {
+                    let len = state.value.chars().count();
+                    if state.selected_all {
+                        state.selected_all = false;
+                        state.cursor = len;
+                    } else {
+                        state.cursor = (state.cursor + 1).min(len);
+                    }
+                    self.modal = Modal::Input(state);
+                }
+                KeyCode::End => {
+                    state.selected_all = false;
+                    state.cursor = state.value.chars().count();
+                    self.modal = Modal::Input(state);
+                }
+                KeyCode::Left => {
+                    if state.selected_all {
+                        state.selected_all = false;
+                        state.cursor = 0;
+                    } else {
+                        state.cursor = state.cursor.saturating_sub(1);
+                    }
+                    self.modal = Modal::Input(state);
+                }
+                KeyCode::Home => {
+                    state.selected_all = false;
+                    state.cursor = 0;
+                    self.modal = Modal::Input(state);
+                }
+                KeyCode::Tab => {
+                    if let InputAction::GoToLocalPath(pane) = &state.action {
+                        state.selected_all = false;
+                        let base_dir = match pane {
+                            SftpPane::Local => self.sftp.local_dir.clone(),
+                            SftpPane::Remote => self.sftp.right_local_dir.clone(),
+                        };
+                        if let Some(completed) = local::complete_dir_path(&base_dir, &state.value) {
+                            state.value = completed;
+                            state.cursor = state.value.chars().count();
+                        }
+                    }
+                    self.modal = Modal::Input(state);
+                }
+                KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.selected_all = !state.value.is_empty();
+                    state.cursor = state.value.chars().count();
+                    self.modal = Modal::Input(state);
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    value.clear();
-                    self.modal = Modal::Input {
-                        title,
-                        prompt,
-                        value,
-                        action,
-                    };
+                    state.value.clear();
+                    state.cursor = 0;
+                    state.selected_all = false;
+                    self.modal = Modal::Input(state);
                 }
                 KeyCode::Char('d')
                     if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && matches!(action, InputAction::OverrideHostUser { .. }) =>
+                        && matches!(state.action, InputAction::OverrideHostUser { .. }) =>
                 {
                     if let Some(u) = current_os_user() {
-                        value = u;
+                        state.value = u;
+                        state.cursor = state.value.chars().count();
+                        state.selected_all = false;
                     }
-                    self.modal = Modal::Input {
-                        title,
-                        prompt,
-                        value,
-                        action,
-                    };
+                    self.modal = Modal::Input(state);
                 }
                 KeyCode::Enter => {
-                    let trimmed = value.trim().to_string();
-                    if !trimmed.is_empty() || matches!(action, InputAction::OverrideHostUser { .. })
+                    let trimmed = state.value.trim().to_string();
+                    if !trimmed.is_empty()
+                        || matches!(state.action, InputAction::OverrideHostUser { .. })
                     {
-                        self.execute_input_action(action, trimmed);
+                        self.execute_input_action(state.action, trimmed);
                     }
                 }
-                KeyCode::Char(c) => {
-                    value.push(c);
-                    self.modal = Modal::Input {
-                        title,
-                        prompt,
-                        value,
-                        action,
-                    };
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    if state.selected_all {
+                        state.value.clear();
+                        state.cursor = 0;
+                        state.selected_all = false;
+                    }
+                    let mut chars: Vec<char> = state.value.chars().collect();
+                    let idx = state.cursor.min(chars.len());
+                    chars.insert(idx, c);
+                    state.value = chars.into_iter().collect();
+                    state.cursor = idx + 1;
+                    self.modal = Modal::Input(state);
                 }
                 _ => {
-                    self.modal = Modal::Input {
-                        title,
-                        prompt,
-                        value,
-                        action,
-                    };
+                    self.modal = Modal::Input(state);
                 }
             },
         }
     }
 
+    fn transfer_new_items_only(&mut self, state: OverwriteGuardState) {
+        let conflicts: HashSet<&str> = state.conflicts.iter().map(String::as_str).collect();
+        let remaining: Vec<FileEntry> = state
+            .items
+            .into_iter()
+            .filter(|e| !conflicts.contains(e.name.as_str()))
+            .collect();
+        if remaining.is_empty() {
+            self.set_info("Skipped all existing destination item(s)");
+        } else if state.op == TransferOp::Move
+            && state.direction == TransferDirection::Download
+            && let Some(alias) = state.protected_alias
+        {
+            self.confirm_protected_remote_move(&alias, state.direction, remaining, state.preserve);
+        } else {
+            self.execute_transfer(state.direction, state.op, remaining, state.preserve);
+        }
+    }
+
+    pub fn is_protected_alias(&self, alias: &str) -> bool {
+        self.host_by_alias(alias)
+            .is_some_and(|h| self.is_protected_host(h))
+    }
+
+    /// Guard for an action that destroys something on `alias`.
+    fn guard_for_host(&self, alias: &str) -> ConfirmGuard {
+        if self.is_protected_alias(alias) {
+            ConfirmGuard::type_alias(alias)
+        } else {
+            ConfirmGuard::YOnly
+        }
+    }
+
+    /// Run rsync, asking first when it writes to a protected host or deletes files.
+    fn confirm_or_start_sync(&mut self, job: RsyncJob) {
+        let uploads = job.direction == SyncDirection::LocalToRemote;
+        let destination = if job.is_local() {
+            if uploads {
+                job.remote_dir.clone()
+            } else {
+                job.local_dir.clone()
+            }
+        } else if uploads {
+            format!("{}:{}", job.host_alias, job.remote_dir)
+        } else {
+            job.local_dir.clone()
+        };
+        let protected = !job.is_local() && uploads && self.is_protected_alias(&job.host_alias);
+        if job.dry_run || !(protected || job.delete_extra) {
+            self.start_sync(job);
+            return;
+        }
+
+        let mut message = String::new();
+        if protected {
+            message.push_str(&format!("⚠ '{}' is a protected host.\n", job.host_alias));
+        }
+        message.push_str(&format!("Rsync will overwrite files in\n{destination}"));
+        if !job.keep_newer {
+            message.push_str("\neven those that are newer there.");
+        }
+        if job.delete_extra {
+            message.push_str("\nand DELETE there everything the source does not have (--delete).");
+        }
+        if job.watch {
+            message.push_str("\nIt will do so again after every change, until you stop it.");
+        }
+        self.modal = Modal::Confirm {
+            title: if job.delete_extra {
+                "Rsync with --delete".to_string()
+            } else {
+                "Rsync to a Protected Host".to_string()
+            },
+            message,
+            guard: if protected {
+                ConfirmGuard::type_alias(&job.host_alias)
+            } else {
+                ConfirmGuard::YOnly
+            },
+            action: DeleteAction::Rsync { job },
+        };
+    }
+
     fn execute_confirm_action(&mut self, action: DeleteAction) {
         match action {
+            DeleteAction::Rsync { job } => self.start_sync(job),
+            DeleteAction::RunSnippet { snippet, targets } => self.run_snippet(snippet, targets),
             DeleteAction::Host { alias } => match writer::delete_host(&self.config_path, &alias) {
                 Ok(_) => {
                     self.reload_config();
@@ -4139,7 +5890,10 @@ impl App {
                     }
                 }
                 self.sftp.local_marked.clear();
-                let _ = self.sftp.refresh_local();
+                if self.sftp.is_local_dual_pane() {
+                    self.sftp.remote_marked.clear();
+                }
+                let _ = self.sftp.refresh_all_local();
                 if errors.is_empty() {
                     self.set_success(format!("Deleted {count} local item(s)"));
                 } else {
@@ -4156,14 +5910,14 @@ impl App {
                 self.sftp.busy_label = Some(format!("Deleting {count} remote item(s)..."));
                 tokio::spawn(async move {
                     let result = async {
-                        for (path, _name, is_dir) in entries {
-                            client.remove(&path, is_dir).await?;
+                        for (path, _name) in entries {
+                            client.remove(&path).await?;
                         }
                         Ok::<String, anyhow::Error>(format!("Deleted {count} remote item(s)"))
                     }
                     .await
                     .map_err(|e| e.to_string());
-                    let _ = tx.send(AppEvent::RemoteOpFinished { result });
+                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished { result }));
                 });
             }
             DeleteAction::Tunnel { entry } => {
@@ -4225,6 +5979,13 @@ impl App {
                     self.set_success(format!("Deleted bookmark '{name}'"));
                 }
             }
+            DeleteAction::ProtectedMove {
+                direction,
+                items,
+                preserve,
+            } => {
+                self.execute_transfer(direction, TransferOp::Move, items, preserve);
+            }
             DeleteAction::QuitApp => {
                 self.should_quit = true;
             }
@@ -4233,13 +5994,19 @@ impl App {
 
     fn execute_input_action(&mut self, action: InputAction, value: String) {
         match action {
-            InputAction::MkdirLocal => match local::mkdir(&self.sftp.local_dir, &value) {
-                Ok(_) => {
-                    let _ = self.sftp.refresh_local();
-                    self.set_success(format!("Created local directory '{value}'"));
+            InputAction::MkdirLocal(pane) => {
+                let base_dir = match pane {
+                    SftpPane::Local => self.sftp.local_dir.clone(),
+                    SftpPane::Remote => self.sftp.right_local_dir.clone(),
+                };
+                match local::mkdir(&base_dir, &value) {
+                    Ok(_) => {
+                        let _ = self.sftp.refresh_all_local();
+                        self.set_success(format!("Created local directory '{value}'"));
+                    }
+                    Err(err) => self.set_error(err.to_string()),
                 }
-                Err(err) => self.set_error(err.to_string()),
-            },
+            }
             InputAction::MkdirRemote => {
                 let Some(client) = self.sftp.remote_client.clone() else {
                     self.set_error("Not connected");
@@ -4254,27 +6021,49 @@ impl App {
                         .await
                         .map(|()| format!("Created remote directory '{value}'"))
                         .map_err(|e| e.to_string());
-                    let _ = tx.send(AppEvent::RemoteOpFinished { result });
+                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished { result }));
                 });
             }
-            InputAction::NewFileLocal => match local::create_file(&self.sftp.local_dir, &value) {
-                Ok(_) => {
-                    if value.starts_with('.') {
-                        self.sftp.show_hidden = true;
+            InputAction::NewFileLocal(pane) => {
+                let base_dir = match pane {
+                    SftpPane::Local => self.sftp.local_dir.clone(),
+                    SftpPane::Remote => self.sftp.right_local_dir.clone(),
+                };
+                match local::create_file(&base_dir, &value) {
+                    Ok(_) => {
+                        if value.starts_with('.') {
+                            self.sftp.show_hidden = true;
+                        }
+                        let _ = self.sftp.refresh_all_local();
+                        match pane {
+                            SftpPane::Local => {
+                                if let Some(idx) = self
+                                    .sftp
+                                    .visible_local_entries()
+                                    .iter()
+                                    .position(|e| e.name == value)
+                                {
+                                    self.sftp.local_selected = idx;
+                                }
+                            }
+                            SftpPane::Remote => {
+                                if let Some(idx) = self
+                                    .sftp
+                                    .visible_remote_entries()
+                                    .iter()
+                                    .position(|e| e.name == value)
+                                {
+                                    self.sftp.remote_selected = idx;
+                                }
+                            }
+                        }
+                        self.set_success(format!(
+                            "Created local file '{value}' (press 'e' to edit)"
+                        ));
                     }
-                    let _ = self.sftp.refresh_local();
-                    if let Some(idx) = self
-                        .sftp
-                        .visible_local_entries()
-                        .iter()
-                        .position(|e| e.name == value)
-                    {
-                        self.sftp.local_selected = idx;
-                    }
-                    self.set_success(format!("Created local file '{value}' (press 'e' to edit)"));
+                    Err(err) => self.set_error(err.to_string()),
                 }
-                Err(err) => self.set_error(err.to_string()),
-            },
+            }
             InputAction::NewFileRemote => {
                 if value.is_empty()
                     || value == "."
@@ -4301,12 +6090,12 @@ impl App {
                         .await
                         .map(|()| format!("Created remote file '{value}' (press 'e' to edit)"))
                         .map_err(|e| e.to_string());
-                    let _ = tx.send(AppEvent::RemoteOpFinished { result });
+                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished { result }));
                 });
             }
             InputAction::RenameLocal { old_path } => match local::rename(&old_path, &value) {
                 Ok(_) => {
-                    let _ = self.sftp.refresh_local();
+                    let _ = self.sftp.refresh_all_local();
                     self.set_success(format!("Renamed to '{value}'"));
                 }
                 Err(err) => self.set_error(err.to_string()),
@@ -4326,23 +6115,43 @@ impl App {
                         .await
                         .map(|()| format!("Renamed remote entry to '{value}'"))
                         .map_err(|e| e.to_string());
-                    let _ = tx.send(AppEvent::RemoteOpFinished { result });
+                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished { result }));
                 });
             }
-            InputAction::GoToLocalPath => match local::resolve_dir(&self.sftp.local_dir, &value) {
-                Ok(dir) => {
-                    self.sftp.local_dir = dir.clone();
-                    self.sftp.local_filter.clear();
-                    self.sftp.local_marked.clear();
-                    self.sftp.local_selected = 0;
-                    if let Err(err) = self.sftp.refresh_local() {
-                        self.set_error(err.to_string());
-                    } else {
-                        self.set_info(format!("Local dir: {}", dir.display()));
+            InputAction::GoToLocalPath(pane) => {
+                let current_dir = match pane {
+                    SftpPane::Local => self.sftp.local_dir.clone(),
+                    SftpPane::Remote => self.sftp.right_local_dir.clone(),
+                };
+                match local::resolve_dir(&current_dir, &value) {
+                    Ok(dir) => {
+                        let res = match pane {
+                            SftpPane::Local => {
+                                self.sftp.local_panelized = None;
+                                self.sftp.local_dir = dir.clone();
+                                self.sftp.local_filter.clear();
+                                self.sftp.local_marked.clear();
+                                self.sftp.local_selected = 0;
+                                self.sftp.refresh_local()
+                            }
+                            SftpPane::Remote => {
+                                self.sftp.remote_panelized = None;
+                                self.sftp.right_local_dir = dir.clone();
+                                self.sftp.remote_filter.clear();
+                                self.sftp.remote_marked.clear();
+                                self.sftp.remote_selected = 0;
+                                self.sftp.refresh_right_local()
+                            }
+                        };
+                        if let Err(err) = res {
+                            self.set_error(err.to_string());
+                        } else {
+                            self.set_info(format!("Local dir: {}", dir.display()));
+                        }
                     }
+                    Err(err) => self.set_error(err.to_string()),
                 }
-                Err(err) => self.set_error(err.to_string()),
-            },
+            }
             InputAction::GoToRemotePath => {
                 let Some(client) = self.sftp.remote_client.clone() else {
                     self.set_error("Not connected");
@@ -4360,16 +6169,16 @@ impl App {
                                 .list_dir(&resolved, show_hidden, sort)
                                 .await
                                 .map_err(|e| e.to_string());
-                            let _ = tx.send(AppEvent::RemoteDirLoaded {
+                            let _ = tx.send(client.tag(AppEvent::RemoteDirLoaded {
                                 path: resolved,
                                 result,
-                            });
+                            }));
                         }
                         Err(err) => {
-                            let _ = tx.send(AppEvent::RemoteDirLoaded {
+                            let _ = tx.send(client.tag(AppEvent::RemoteDirLoaded {
                                 path: current_dir,
                                 result: Err(err.to_string()),
-                            });
+                            }));
                         }
                     }
                 });
@@ -4377,7 +6186,7 @@ impl App {
             InputAction::ChmodLocal { path, name } => match parse_octal_mode(&value) {
                 Ok(mode) => match local::chmod(&path, mode) {
                     Ok(()) => {
-                        let _ = self.sftp.refresh_local();
+                        let _ = self.sftp.refresh_all_local();
                         self.set_success(format!("chmod {:04o} on local '{name}'", mode));
                     }
                     Err(err) => self.set_error(err.to_string()),
@@ -4398,7 +6207,7 @@ impl App {
                             .await
                             .map(|()| format!("chmod {:04o} on remote '{name}'", mode))
                             .map_err(|e| e.to_string());
-                        let _ = tx.send(AppEvent::RemoteOpFinished { result });
+                        let _ = tx.send(client.tag(AppEvent::RemoteOpFinished { result }));
                     });
                 }
                 Err(err) => self.set_error(err),
@@ -4478,6 +6287,194 @@ impl App {
                     ));
                 }
             }
+            InputAction::SelectPattern => {
+                let count = self.apply_pattern_selection(&value, true);
+                if count == 0 {
+                    self.set_info(format!("No entries matched '{value}'"));
+                } else {
+                    self.set_success(format!("Selected {count} entry(ies) matching '{value}'"));
+                }
+            }
+            InputAction::UnselectPattern => {
+                let count = self.apply_pattern_selection(&value, false);
+                if count == 0 {
+                    self.set_info(format!("No marked entries matched '{value}'"));
+                } else {
+                    self.set_info(format!("Unselected {count} entry(ies) matching '{value}'"));
+                }
+            }
+        }
+    }
+
+    fn apply_pattern_selection(&mut self, pattern: &str, select: bool) -> usize {
+        let matched: Vec<String> = match self.sftp.active_pane {
+            SftpPane::Local => self
+                .sftp
+                .visible_local_entries()
+                .into_iter()
+                .filter(|e| !e.is_parent && glob_match(pattern, &e.name))
+                .map(|e| e.path.clone())
+                .collect(),
+            SftpPane::Remote => self
+                .sftp
+                .visible_remote_entries()
+                .into_iter()
+                .filter(|e| !e.is_parent && glob_match(pattern, &e.name))
+                .map(|e| e.path.clone())
+                .collect(),
+        };
+        let marked = match self.sftp.active_pane {
+            SftpPane::Local => &mut self.sftp.local_marked,
+            SftpPane::Remote => &mut self.sftp.remote_marked,
+        };
+        let mut changed = 0;
+        for path in matched {
+            if select {
+                if marked.insert(path) {
+                    changed += 1;
+                }
+            } else if marked.remove(&path) {
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    fn invert_active_selection(&mut self) {
+        let visible: Vec<String> = match self.sftp.active_pane {
+            SftpPane::Local => self
+                .sftp
+                .visible_local_entries()
+                .into_iter()
+                .filter(|e| !e.is_parent)
+                .map(|e| e.path.clone())
+                .collect(),
+            SftpPane::Remote => self
+                .sftp
+                .visible_remote_entries()
+                .into_iter()
+                .filter(|e| !e.is_parent)
+                .map(|e| e.path.clone())
+                .collect(),
+        };
+        let marked = match self.sftp.active_pane {
+            SftpPane::Local => &mut self.sftp.local_marked,
+            SftpPane::Remote => &mut self.sftp.remote_marked,
+        };
+        for path in visible {
+            if !marked.remove(&path) {
+                marked.insert(path);
+            }
+        }
+        let total = marked.len();
+        self.set_info(format!("Inverted selection ({total} marked)"));
+    }
+
+    fn equalize_panes(&mut self) {
+        if !self.sftp.is_dual_pane() {
+            self.set_error("Open local dual-pane ('p') or connect SFTP first");
+            return;
+        }
+        if self.sftp.is_local_dual_pane() {
+            match self.sftp.active_pane {
+                SftpPane::Local => {
+                    let dir = self.sftp.local_dir.clone();
+                    self.sftp.remote_panelized = None;
+                    self.sftp.right_local_dir = dir.clone();
+                    self.sftp.remote_filter.clear();
+                    self.sftp.remote_marked.clear();
+                    self.sftp.remote_selected = 0;
+                    if let Err(err) = self.sftp.refresh_right_local() {
+                        self.set_error(err.to_string());
+                    } else {
+                        self.set_info(format!("Right pane -> {}", dir.display()));
+                    }
+                }
+                SftpPane::Remote => {
+                    let dir = self.sftp.right_local_dir.clone();
+                    self.sftp.local_panelized = None;
+                    self.sftp.local_dir = dir.clone();
+                    self.sftp.local_filter.clear();
+                    self.sftp.local_marked.clear();
+                    self.sftp.local_selected = 0;
+                    if let Err(err) = self.sftp.refresh_local() {
+                        self.set_error(err.to_string());
+                    } else {
+                        self.set_info(format!("Left pane -> {}", dir.display()));
+                    }
+                }
+            }
+            return;
+        }
+
+        // Remote SFTP connected: attempt to open the same path in the opposite pane.
+        match self.sftp.active_pane {
+            SftpPane::Local => {
+                let target = self.sftp.local_dir.display().to_string();
+                self.execute_input_action(InputAction::GoToRemotePath, target);
+            }
+            SftpPane::Remote => {
+                let target = self.sftp.remote_dir.clone();
+                if target.is_empty() {
+                    return;
+                }
+                self.execute_input_action(InputAction::GoToLocalPath(SftpPane::Local), target);
+            }
+        }
+    }
+
+    fn swap_local_panes(&mut self) {
+        if !self.sftp.is_local_dual_pane() {
+            self.set_info("Swap panes (Ctrl+u) is available in local dual-pane ('p')");
+            return;
+        }
+        std::mem::swap(&mut self.sftp.local_dir, &mut self.sftp.right_local_dir);
+        std::mem::swap(&mut self.sftp.local_entries, &mut self.sftp.remote_entries);
+        std::mem::swap(
+            &mut self.sftp.local_selected,
+            &mut self.sftp.remote_selected,
+        );
+        std::mem::swap(&mut self.sftp.local_filter, &mut self.sftp.remote_filter);
+        std::mem::swap(&mut self.sftp.local_marked, &mut self.sftp.remote_marked);
+        std::mem::swap(
+            &mut self.sftp.local_dir_sizes,
+            &mut self.sftp.remote_dir_sizes,
+        );
+        std::mem::swap(
+            &mut self.sftp.local_panelized,
+            &mut self.sftp.remote_panelized,
+        );
+        self.sftp.remote_dir = self.sftp.right_local_dir.display().to_string();
+        self.set_info("Swapped left and right panes");
+    }
+
+    fn copy_selected_paths_to_clipboard(&mut self) {
+        let marked = match self.sftp.active_pane {
+            SftpPane::Local => self.sftp.marked_or_selected_local(),
+            SftpPane::Remote => self.sftp.marked_or_selected_remote(),
+        };
+        let paths: Vec<String> = if !marked.is_empty() {
+            marked.into_iter().map(|e| e.path).collect()
+        } else {
+            let dir = match self.sftp.active_pane {
+                SftpPane::Local => self.sftp.local_dir.display().to_string(),
+                SftpPane::Remote if self.sftp.is_local_dual_pane() => {
+                    self.sftp.right_local_dir.display().to_string()
+                }
+                SftpPane::Remote => self.sftp.remote_dir.clone(),
+            };
+            if dir.is_empty() {
+                self.set_info("No path to copy");
+                return;
+            }
+            vec![dir]
+        };
+        let joined = paths.join("\n");
+        crate::editor::write_system_clipboard(&joined);
+        if paths.len() == 1 {
+            self.set_success(format!("Copied path: {}", paths[0]));
+        } else {
+            self.set_success(format!("Copied {} paths to clipboard", paths.len()));
         }
     }
 
@@ -4577,9 +6574,11 @@ impl App {
                 true,
                 hk,
             ) {
-                Ok(()) => {
-                    self.should_quit = true;
-                }
+                Ok(_) if self.returns_after_ssh() => self.set_success(format!(
+                    "Opened {} host(s) in tmux window '{window_name}'",
+                    targets.len()
+                )),
+                Ok(_) => self.should_quit = true,
                 Err(err) => self.set_error(err.to_string()),
             }
         } else {
@@ -4670,6 +6669,47 @@ impl App {
             return;
         }
 
+        let protected: Vec<&str> = targets
+            .iter()
+            .filter(|h| self.is_protected_host(h))
+            .map(|h| h.alias.as_str())
+            .collect();
+        // "All visible" follows the search box: easy to forget what it currently covers.
+        let wide = self.snippet_scope == SnippetScope::AllVisible && targets.len() > 1;
+        if protected.is_empty() && !wide {
+            self.run_snippet(snippet, targets);
+            return;
+        }
+
+        let mut message = format!(
+            "Run '{}' on {} host(s)?\n$ {}\n",
+            snippet.name,
+            targets.len(),
+            snippet.command
+        );
+        if !protected.is_empty() {
+            message.push_str(&format!(
+                "⚠ Protected: {}\n",
+                name_list(protected.iter().copied(), 8)
+            ));
+        }
+        if protected.len() < targets.len() {
+            let others: Vec<&str> = targets
+                .iter()
+                .map(|h| h.alias.as_str())
+                .filter(|alias| !protected.contains(alias))
+                .collect();
+            message.push_str(&format!("Hosts: {}", name_list(others.iter().copied(), 8)));
+        }
+        self.modal = Modal::Confirm {
+            title: "Run Snippet".to_string(),
+            message,
+            guard: ConfirmGuard::YOnly,
+            action: DeleteAction::RunSnippet { snippet, targets },
+        };
+    }
+
+    fn run_snippet(&mut self, snippet: Snippet, targets: Vec<SshHost>) {
         self.snippet_run_id += 1;
         let run_id = self.snippet_run_id;
         self.snippet_last_command = Some(snippet.name.clone());
@@ -4720,9 +6760,163 @@ impl App {
         }
     }
 
-    pub fn refresh_after_rsync(&mut self) {
-        let _ = self.sftp.refresh_local();
-        self.trigger_remote_refresh();
+    fn start_sync(&mut self, job: RsyncJob) {
+        let link = if job.is_local() {
+            SshLink::local()
+        } else {
+            SshLink::new(
+                self.custom_config_arg.as_deref(),
+                &job.ssh_target,
+                self.host_key_policy(),
+                self.control_masters.socket_for(&job.ssh_target),
+            )
+        };
+        let id = self.next_sync;
+        self.next_sync += 1;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        self.sync = Some(SyncState::new(id, job.clone(), stop));
+        self.modal = Modal::SyncRun;
+        let tx = self.event_tx.clone();
+        tokio::spawn(sync_run::run(job, link, stopped, move |event| {
+            let _ = tx.send(AppEvent::Sync { id, event });
+        }));
+    }
+
+    pub fn sync_is_active(&self) -> bool {
+        self.sync.as_ref().is_some_and(SyncState::is_active)
+    }
+
+    fn stop_sync(&mut self) {
+        if let Some(sync) = self.sync.as_ref().filter(|s| s.is_active()) {
+            sync.stop();
+            self.set_info("Stopping the sync...");
+        }
+    }
+
+    fn on_sync_event(&mut self, id: u64, event: SyncEvent) {
+        let Some(sync) = self.sync.as_mut().filter(|s| s.id == id) else {
+            return;
+        };
+        let changed = matches!(&event, SyncEvent::RunDone { counts, .. } if !counts.is_empty())
+            || matches!(&event, SyncEvent::Ended(end) if *end != SyncEnd::Done);
+        let host = sync.job.host_alias.clone();
+        let is_local = sync.job.is_local();
+        let writes = !sync.job.dry_run;
+        sync.apply(event);
+
+        let prefix = if is_local {
+            "Local sync".to_string()
+        } else {
+            format!("Sync with {host}")
+        };
+        match sync.phase.clone() {
+            SyncPhase::Ended(SyncEnd::Failed(reason)) => {
+                self.set_error(format!("{prefix}: {reason}"));
+            }
+            SyncPhase::Retrying { reason, .. } => {
+                self.set_error(format!("{prefix}: {reason}"));
+            }
+            SyncPhase::Ended(end) => {
+                let what = match end {
+                    SyncEnd::Stopped => "stopped",
+                    _ if !writes => "compared, nothing was changed",
+                    _ => "done",
+                };
+                self.set_success(format!("{prefix} {what}"));
+                if !matches!(self.modal, Modal::SyncRun) {
+                    self.sync = None;
+                }
+            }
+            SyncPhase::Comparing | SyncPhase::Copying | SyncPhase::Watching => {}
+        }
+
+        if changed && writes {
+            self.refresh_panes_after_sync(&host);
+        }
+    }
+
+    /// Unlike a refresh the user asked for, says nothing and leaves them where they are.
+    fn refresh_panes_after_sync(&mut self, host: &str) {
+        let _ = self.sftp.refresh_all_local();
+        let Some(client) = self.sftp.remote_client.clone() else {
+            return;
+        };
+        if self.sftp.remote_alias.as_deref() != Some(host) || self.sftp.connection_lost() {
+            return;
+        }
+        let path = self.sftp.remote_dir.clone();
+        let show_hidden = self.sftp.show_hidden;
+        let sort = self.sftp.sort;
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(entries) = client.list_dir(&path, show_hidden, sort).await {
+                let _ = tx.send(client.tag(AppEvent::RemoteDirRefreshed { path, entries }));
+            }
+        });
+    }
+
+    fn handle_sync_run_key(&mut self, key: KeyEvent) {
+        self.modal = Modal::SyncRun;
+        let Some(sync) = &mut self.sync else {
+            self.modal = Modal::None;
+            return;
+        };
+        let last_page = self.ui_rects.sync_max_scroll;
+        let first = sync.scroll.unwrap_or(last_page);
+        let mut scroll_to = |line: usize| {
+            sync.scroll = (line < last_page).then_some(line);
+        };
+        match key.code {
+            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.stop_sync();
+            }
+            KeyCode::Down | KeyCode::Char('j') => scroll_to(first + 1),
+            KeyCode::Up | KeyCode::Char('k') => scroll_to(first.saturating_sub(1)),
+            KeyCode::PageDown => scroll_to(first + 10),
+            KeyCode::PageUp => scroll_to(first.saturating_sub(10)),
+            KeyCode::Home => scroll_to(0),
+            KeyCode::End => scroll_to(last_page),
+            KeyCode::Enter if sync.offers_the_real_run() => {
+                let job = RsyncJob {
+                    dry_run: false,
+                    ..sync.job.clone()
+                };
+                self.sync = None;
+                self.modal = Modal::None;
+                self.confirm_or_start_sync(job);
+            }
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                self.modal = Modal::None;
+                if sync.is_active() {
+                    let sync_key = self
+                        .settings
+                        .keybindings
+                        .label_for(ActionId::FilesRsyncSync);
+                    self.set_info(format!(
+                        "The sync goes on in the background ({sync_key} shows it, Ctrl+x stops it)"
+                    ));
+                } else {
+                    self.sync = None;
+                }
+            }
+            _ if self.settings.keybindings.lookup(ActionScope::Files, key)
+                == Some(ActionId::FilesRsyncSync) =>
+            {
+                self.modal = Modal::None;
+                if sync.is_active() {
+                    let sync_key = self
+                        .settings
+                        .keybindings
+                        .label_for(ActionId::FilesRsyncSync);
+                    self.set_info(format!(
+                        "The sync goes on in the background ({sync_key} shows it, Ctrl+x stops it)"
+                    ));
+                } else {
+                    self.sync = None;
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn open_local_files(&mut self, dir: PathBuf, preselect_name: Option<&str>) {
@@ -4801,10 +6995,9 @@ impl App {
         });
 
         self.active_tab = ActiveTab::Sftp;
-        if self.sftp.remote_alias.as_deref() == Some(alias)
-            && self.sftp.remote_client.is_some()
-            && control_path.is_none()
-        {
+        let same_host = self.sftp.remote_alias.as_deref() == Some(alias);
+        let lost = self.sftp.connection_lost();
+        if same_host && self.sftp.remote_client.is_some() && !lost && control_path.is_none() {
             if let Some(path) = explicit_path.or(landing_dir) {
                 self.load_remote_dir(path);
             } else {
@@ -4812,10 +7005,14 @@ impl App {
             }
             return;
         }
-        if let Some(old_client) = self.sftp.remote_client.take() {
-            tokio::spawn(async move {
-                old_client.close().await;
-            });
+        // Reconnecting brings back the directory that was open.
+        let explicit_path = explicit_path.or_else(|| {
+            (same_host && lost && !self.sftp.remote_dir.is_empty())
+                .then(|| self.sftp.remote_dir.clone())
+        });
+        self.sftp.remote_client = None;
+        if self.interrupted_by_quitting().is_none() {
+            self.sftp.busy_label = None;
         }
         self.sftp.remote_alias = Some(alias.to_string());
         self.sftp.remote_target = Some(initial_target);
@@ -4824,6 +7021,7 @@ impl App {
         self.sftp.remote_filter.clear();
         self.sftp.remote_dir.clear();
         self.sftp.connecting = true;
+        self.sftp.used_while_connecting = false;
         self.set_info(format!("Connecting SFTP to '{alias}' via OpenSSH..."));
 
         let alias_owned = alias.to_string();
@@ -4931,12 +7129,16 @@ impl App {
                 .list_dir(&path, show_hidden, sort)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(AppEvent::RemoteDirLoaded { path, result });
+            let _ = tx.send(client.tag(AppEvent::RemoteDirLoaded { path, result }));
         });
     }
 
     fn trigger_remote_refresh(&mut self) {
-        if self.sftp.remote_client.is_some() && !self.sftp.remote_dir.is_empty() {
+        // The title already shows a lost connection: do not hide the message that led here.
+        if self.sftp.remote_client.is_some()
+            && !self.sftp.connection_lost()
+            && !self.sftp.remote_dir.is_empty()
+        {
             let dir = self.sftp.remote_dir.clone();
             self.load_remote_dir(dir);
         }
@@ -4952,21 +7154,80 @@ impl App {
             .is_some_and(|h| self.is_protected_host(h))
     }
 
-    fn trigger_transfer(&mut self) {
-        if self.sftp.remote_client.is_none() {
-            self.set_error("Connect to a host first (Hosts tab -> press 'f')");
-            return;
+    fn prepare_transfer(&mut self, op: TransferOp) -> Option<CopyOptionsState> {
+        if self.sftp.remote_client.is_none() && !self.sftp.is_local_dual_pane() {
+            self.set_error("Connect to a host ('f') or open local dual-pane ('p') first");
+            return None;
         }
-        if self.sftp.transfer.is_some() {
+        if self.sftp.transfer_cancel.is_some() {
             self.set_info("A transfer is already in progress (Ctrl+x to cancel)");
-            return;
+            return None;
+        }
+
+        let preserve = self.settings.default_preserve_attrs();
+        let verb = if op == TransferOp::Move {
+            "move"
+        } else {
+            "copy"
+        };
+        if self.sftp.is_local_dual_pane() {
+            let (direction, items, dest_dir) = match self.sftp.active_pane {
+                SftpPane::Local => (
+                    TransferDirection::LocalLeftToRight,
+                    self.sftp.marked_or_selected_local(),
+                    self.sftp.right_local_dir.clone(),
+                ),
+                SftpPane::Remote => (
+                    TransferDirection::LocalRightToLeft,
+                    self.sftp.marked_or_selected_remote(),
+                    self.sftp.local_dir.clone(),
+                ),
+            };
+            if items.is_empty() {
+                return None;
+            }
+            if let Ok(dest_canon) = std::fs::canonicalize(&dest_dir) {
+                for item in &items {
+                    let src = PathBuf::from(&item.path);
+                    if let Some(parent) = src.parent()
+                        && std::fs::canonicalize(parent).ok().as_ref() == Some(&dest_canon)
+                    {
+                        self.set_error("Source and destination are the same directory");
+                        return None;
+                    }
+                    if item.is_dir
+                        && let Ok(src_canon) = std::fs::canonicalize(&src)
+                        && dest_canon.starts_with(&src_canon)
+                    {
+                        self.set_error(format!(
+                            "Cannot {verb} directory '{}' into itself",
+                            item.name
+                        ));
+                        return None;
+                    }
+                }
+            }
+            let conflicts: Vec<String> = items
+                .iter()
+                .filter(|e| dest_dir.join(&e.name).exists())
+                .map(|e| e.name.clone())
+                .collect();
+            return Some(CopyOptionsState {
+                direction,
+                op,
+                items,
+                conflicts,
+                destination_label: dest_dir.display().to_string(),
+                protected_alias: None,
+                preserve,
+            });
         }
 
         match self.sftp.active_pane {
             SftpPane::Local => {
                 let items = self.sftp.marked_or_selected_local();
                 if items.is_empty() {
-                    return;
+                    return None;
                 }
                 let existing_remote: HashSet<&str> = self
                     .sftp
@@ -4981,218 +7242,730 @@ impl App {
                     .map(|e| e.name.clone())
                     .collect();
                 let is_prod = self.is_sftp_remote_prod();
-                if !conflicts.is_empty() && self.settings.must_confirm_overwrite(is_prod) {
-                    self.modal = Modal::OverwriteGuard(OverwriteGuardState {
-                        direction: TransferDirection::Upload,
-                        items,
-                        conflicts,
-                        destination_label: format!(
-                            "{}:{}",
-                            self.sftp.remote_alias.as_deref().unwrap_or("remote"),
-                            self.sftp.remote_dir
-                        ),
-                        is_prod_host: is_prod,
-                    });
-                    return;
-                }
-                self.execute_transfer(TransferDirection::Upload, items);
+                let destination_label = format!(
+                    "{}:{}",
+                    self.sftp.remote_alias.as_deref().unwrap_or("remote"),
+                    self.sftp.remote_dir
+                );
+                let protected_alias = self.sftp.remote_alias.clone().filter(|_| is_prod);
+                Some(CopyOptionsState {
+                    direction: TransferDirection::Upload,
+                    op,
+                    items,
+                    conflicts,
+                    destination_label,
+                    protected_alias,
+                    preserve,
+                })
             }
             SftpPane::Remote => {
                 let items = self.sftp.marked_or_selected_remote();
                 if items.is_empty() {
-                    return;
+                    return None;
                 }
                 let conflicts: Vec<String> = items
                     .iter()
                     .filter(|e| self.sftp.local_dir.join(&e.name).exists())
                     .map(|e| e.name.clone())
                     .collect();
-                if !conflicts.is_empty() && self.settings.must_confirm_overwrite(false) {
-                    self.modal = Modal::OverwriteGuard(OverwriteGuardState {
-                        direction: TransferDirection::Download,
-                        items,
-                        conflicts,
-                        destination_label: self.sftp.local_dir.display().to_string(),
-                        is_prod_host: false,
-                    });
-                    return;
-                }
-                self.execute_transfer(TransferDirection::Download, items);
+                let is_prod = self.is_sftp_remote_prod();
+                let protected_alias = if op == TransferOp::Move && is_prod {
+                    self.sftp.remote_alias.clone()
+                } else {
+                    None
+                };
+                Some(CopyOptionsState {
+                    direction: TransferDirection::Download,
+                    op,
+                    items,
+                    conflicts,
+                    destination_label: self.sftp.local_dir.display().to_string(),
+                    protected_alias,
+                    preserve,
+                })
             }
         }
     }
 
-    fn execute_transfer(&mut self, direction: TransferDirection, items: Vec<FileEntry>) {
+    fn confirm_protected_remote_move(
+        &mut self,
+        alias: &str,
+        direction: TransferDirection,
+        items: Vec<FileEntry>,
+        preserve: PreserveAttrs,
+    ) {
+        let what = match items.as_slice() {
+            [item] => format!("'{}'", item.name),
+            _ => format!("{} item(s)", items.len()),
+        };
+        self.modal = Modal::Confirm {
+            title: "⚠ Protected Host — Move from Remote".to_string(),
+            message: format!(
+                "⚠ '{alias}' is a protected host.\nMoving {what} will download it and DELETE the remote source."
+            ),
+            guard: ConfirmGuard::type_alias(alias),
+            action: DeleteAction::ProtectedMove {
+                direction,
+                items,
+                preserve,
+            },
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_or_guard_transfer(
+        &mut self,
+        direction: TransferDirection,
+        op: TransferOp,
+        items: Vec<FileEntry>,
+        destination_label: String,
+        conflicts: Vec<String>,
+        protected_alias: Option<String>,
+        preserve: PreserveAttrs,
+    ) {
+        let is_prod = protected_alias.is_some();
+        if !conflicts.is_empty() && self.settings.must_confirm_overwrite(is_prod) {
+            self.modal = Modal::OverwriteGuard(OverwriteGuardState {
+                direction,
+                op,
+                items,
+                conflicts,
+                destination_label,
+                protected_alias,
+                typed: String::new(),
+                preserve,
+            });
+            return;
+        }
+        if op == TransferOp::Move
+            && direction == TransferDirection::Download
+            && let Some(alias) = protected_alias
+        {
+            self.confirm_protected_remote_move(&alias, direction, items, preserve);
+            return;
+        }
+        self.execute_transfer(direction, op, items, preserve);
+    }
+
+    fn trigger_transfer(&mut self) {
+        let Some(state) = self.prepare_transfer(TransferOp::Copy) else {
+            return;
+        };
+        self.start_or_guard_transfer(
+            state.direction,
+            state.op,
+            state.items,
+            state.destination_label,
+            state.conflicts,
+            state.protected_alias,
+            state.preserve,
+        );
+    }
+
+    fn trigger_transfer_with_options(&mut self) {
+        let Some(state) = self.prepare_transfer(TransferOp::Copy) else {
+            return;
+        };
+        self.modal = Modal::CopyOptions(state);
+    }
+
+    fn trigger_move(&mut self) {
+        let Some(state) = self.prepare_transfer(TransferOp::Move) else {
+            return;
+        };
+        self.start_or_guard_transfer(
+            state.direction,
+            state.op,
+            state.items,
+            state.destination_label,
+            state.conflicts,
+            state.protected_alias,
+            state.preserve,
+        );
+    }
+
+    fn execute_transfer(
+        &mut self,
+        direction: TransferDirection,
+        op: TransferOp,
+        items: Vec<FileEntry>,
+        preserve: PreserveAttrs,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.sftp.transfer_op = op;
+        if direction.is_local() {
+            let dest_dir = match direction {
+                TransferDirection::LocalLeftToRight => self.sftp.right_local_dir.clone(),
+                TransferDirection::LocalRightToLeft => self.sftp.local_dir.clone(),
+                _ => unreachable!(),
+            };
+            let destination = dest_dir.display().to_string();
+            let item_count = items.len();
+            let (doing, done) = match op {
+                TransferOp::Copy => ("Copying", "Copied"),
+                TransferOp::Move => ("Moving", "Moved"),
+            };
+            self.sftp.transfer_destination = destination.clone();
+            self.sftp.busy_label = Some(format!("{doing} {item_count} item(s)..."));
+            self.set_info(format!("{doing} {item_count} item(s) -> {destination}"));
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.sftp.transfer_cancel = Some(Arc::clone(&cancel));
+            let tx = self.event_tx.clone();
+            let progress_tx = tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let res = match op {
+                    TransferOp::Copy => local::copy_items(
+                        &items,
+                        &dest_dir,
+                        direction,
+                        preserve,
+                        &cancel,
+                        move |prog| {
+                            let _ = progress_tx.send(AppEvent::TransferProgress(prog));
+                        },
+                    ),
+                    TransferOp::Move => local::move_items(
+                        &items,
+                        &dest_dir,
+                        direction,
+                        preserve,
+                        &cancel,
+                        move |prog| {
+                            let _ = progress_tx.send(AppEvent::TransferProgress(prog));
+                        },
+                    ),
+                };
+                let what = match items.as_slice() {
+                    [item] => format!("'{}'", item.name),
+                    _ => format!("{item_count} items"),
+                };
+                let result = res
+                    .map(|loops| format!("{done} {what} -> {destination}{}", loops_note(&loops)))
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(AppEvent::TransferFinished {
+                    connection: 0,
+                    alias: "local".to_string(),
+                    direction,
+                    result,
+                });
+            });
+            return;
+        }
+
         let Some(client) = self.sftp.remote_client.clone() else {
             self.set_error("Connect to a host first (Hosts tab -> press 'f')");
             return;
         };
-        if items.is_empty() {
-            return;
-        }
+
+        let connection = client.id;
+        let alias = self.sftp.remote_alias.clone().unwrap_or_default();
+        let (local_dir, remote_dir) = (self.sftp.local_dir.clone(), self.sftp.remote_dir.clone());
+        let (doing, done, destination) = match (direction, op) {
+            (TransferDirection::Upload, TransferOp::Copy) => {
+                self.sftp.transfer_destination = format!("{alias}:{remote_dir}");
+                ("Uploading", "Uploaded", remote_dir.clone())
+            }
+            (TransferDirection::Upload, TransferOp::Move) => {
+                self.sftp.transfer_destination = format!("{alias}:{remote_dir}");
+                ("Moving", "Moved", remote_dir.clone())
+            }
+            (TransferDirection::Download, TransferOp::Copy) => {
+                self.sftp.transfer_destination = local_dir.display().to_string();
+                ("Downloading", "Downloaded", local_dir.display().to_string())
+            }
+            (TransferDirection::Download, TransferOp::Move) => {
+                self.sftp.transfer_destination = local_dir.display().to_string();
+                ("Moving", "Moved", local_dir.display().to_string())
+            }
+            (TransferDirection::LocalLeftToRight | TransferDirection::LocalRightToLeft, _) => {
+                unreachable!()
+            }
+        };
+        let item_count = items.len();
+        self.sftp.busy_label = Some(format!("{doing} {item_count} item(s)..."));
+        self.set_info(format!("{doing} {item_count} item(s) -> {destination}"));
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
-        let app_tx_for_progress = self.event_tx.clone();
-        tokio::spawn(async move {
-            while let Some(prog) = progress_rx.recv().await {
-                let _ = app_tx_for_progress.send(AppEvent::TransferProgress(prog));
-            }
-        });
-
+        self.sftp.transfer_cancel = Some(Arc::clone(&cancel));
         let tx = self.event_tx.clone();
-        let item_count = items.len();
-
-        match direction {
-            TransferDirection::Upload => {
-                let remote_dir = self.sftp.remote_dir.clone();
-                self.sftp.transfer_cancel = Some(Arc::clone(&cancel));
-                self.sftp.busy_label = Some(format!("Uploading {item_count} item(s)..."));
-                self.set_info(format!("Uploading {item_count} item(s) -> {remote_dir}"));
-
-                tokio::spawn(async move {
-                    let result = async {
-                        for (idx, entry) in items.iter().enumerate() {
-                            let ctx = BatchTransferContext {
-                                progress_tx: &progress_tx,
-                                cancel: &cancel,
-                                item_index: idx + 1,
-                                item_count,
+        let progress_tx = tx.clone();
+        let cancel_for_delete = Arc::clone(&cancel);
+        let batch = TransferBatch::new(direction, cancel, move |progress| {
+            let _ = progress_tx.send(AppEvent::TransferProgress(progress));
+        })
+        .with_preserve(preserve);
+        tokio::spawn(async move {
+            let skipped = match direction {
+                TransferDirection::Upload => client.upload(&items, &remote_dir, &batch).await,
+                TransferDirection::Download => client.download(&items, &local_dir, &batch).await,
+                TransferDirection::LocalLeftToRight | TransferDirection::LocalRightToLeft => {
+                    unreachable!()
+                }
+            };
+            let what = match items.as_slice() {
+                [item] => format!("'{}'", item.name),
+                _ => format!("{item_count} items"),
+            };
+            let result = match skipped {
+                Ok(loops) if op == TransferOp::Move => {
+                    if !loops.is_empty() || cancel_for_delete.load(Ordering::Relaxed) {
+                        Ok(format!(
+                            "Copied {what} -> {destination} (kept source: {})",
+                            if !loops.is_empty() {
+                                "symlink loops skipped"
+                            } else {
+                                "cancelled"
+                            }
+                        ))
+                    } else {
+                        let mut del_err: Option<String> = None;
+                        for item in &items {
+                            let r = match direction {
+                                TransferDirection::Upload => {
+                                    let p = PathBuf::from(&item.path);
+                                    let is_real_dir = std::fs::symlink_metadata(&p)
+                                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                                        .unwrap_or(item.is_dir);
+                                    local::remove(&p, is_real_dir).map_err(|e| e.to_string())
+                                }
+                                TransferDirection::Download => {
+                                    client.remove(&item.path).await.map_err(|e| e.to_string())
+                                }
+                                _ => Ok(()),
                             };
-                            client
-                                .upload_path(&PathBuf::from(&entry.path), &remote_dir, &ctx)
-                                .await?;
+                            if let Err(err) = r {
+                                del_err = Some(err);
+                                break;
+                            }
                         }
-                        if item_count == 1 {
-                            Ok::<String, anyhow::Error>(format!(
-                                "Uploaded '{}' -> {remote_dir}",
-                                items[0].name
-                            ))
-                        } else {
-                            Ok(format!("Uploaded {item_count} items -> {remote_dir}"))
+                        match del_err {
+                            None => Ok(format!("{done} {what} -> {destination}")),
+                            Some(err) => {
+                                Err(format!("Copied {what}, but failed to remove source: {err}"))
+                            }
                         }
                     }
-                    .await
-                    .map_err(|e| e.to_string());
-                    let _ = tx.send(AppEvent::TransferFinished {
-                        direction: TransferDirection::Upload,
-                        result,
-                    });
-                });
-            }
-            TransferDirection::Download => {
-                let local_dir = self.sftp.local_dir.clone();
-                self.sftp.transfer_cancel = Some(Arc::clone(&cancel));
-                self.sftp.busy_label = Some(format!("Downloading {item_count} item(s)..."));
-                self.set_info(format!(
-                    "Downloading {item_count} item(s) -> {}",
-                    local_dir.display()
-                ));
-
-                tokio::spawn(async move {
-                    let result = async {
-                        for (idx, entry) in items.iter().enumerate() {
-                            let ctx = BatchTransferContext {
-                                progress_tx: &progress_tx,
-                                cancel: &cancel,
-                                item_index: idx + 1,
-                                item_count,
-                            };
-                            client.download_path(entry, &local_dir, &ctx).await?;
-                        }
-                        if item_count == 1 {
-                            Ok::<String, anyhow::Error>(format!(
-                                "Downloaded '{}' -> {}",
-                                items[0].name,
-                                local_dir.display()
-                            ))
-                        } else {
-                            Ok(format!(
-                                "Downloaded {item_count} items -> {}",
-                                local_dir.display()
-                            ))
-                        }
-                    }
-                    .await
-                    .map_err(|e| e.to_string());
-                    let _ = tx.send(AppEvent::TransferFinished {
-                        direction: TransferDirection::Download,
-                        result,
-                    });
-                });
-            }
-        }
+                }
+                Ok(loops) => Ok(format!(
+                    "{done} {what} -> {destination}{}",
+                    loops_note(&loops)
+                )),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(AppEvent::TransferFinished {
+                connection,
+                alias,
+                direction,
+                result,
+            });
+        });
     }
 
     fn trigger_preview_selected(&mut self) {
-        match self.sftp.active_pane {
-            SftpPane::Local => {
-                let Some(entry) = self.sftp.selected_local().cloned() else {
-                    return;
-                };
-                if entry.is_dir {
-                    self.set_info("Cannot preview a directory");
-                    return;
-                }
-                match local::read_preview(&PathBuf::from(&entry.path), PREVIEW_MAX_BYTES) {
-                    Ok((bytes, truncated)) => {
-                        self.modal = Modal::FilePreview(FilePreviewState::from_bytes(
-                            entry.name, entry.path, false, entry.size, &bytes, truncated,
-                        ));
-                    }
-                    Err(err) => self.set_error(err.to_string()),
-                }
+        if self.sftp.active_pane == SftpPane::Local || self.sftp.is_local_dual_pane() {
+            let entry = match self.sftp.active_pane {
+                SftpPane::Local => self.sftp.selected_local().cloned(),
+                SftpPane::Remote => self.sftp.selected_remote().cloned(),
+            };
+            let Some(entry) = entry else {
+                return;
+            };
+            if entry.is_dir {
+                self.set_info("Cannot preview a directory");
+                return;
             }
-            SftpPane::Remote => {
-                let Some(client) = self.sftp.remote_client.clone() else {
-                    self.set_error("No active SFTP session");
-                    return;
-                };
-                let Some(entry) = self.sftp.selected_remote().cloned() else {
-                    return;
-                };
-                if entry.is_dir {
-                    self.set_info("Cannot preview a directory");
-                    return;
+            match local::read_preview(&PathBuf::from(&entry.path), PREVIEW_MAX_BYTES) {
+                Ok((bytes, truncated)) => {
+                    self.modal = Modal::FilePreview(FilePreviewState::from_bytes(
+                        entry.name, entry.path, false, entry.size, &bytes, truncated,
+                    ));
                 }
-                let tx = self.event_tx.clone();
-                self.sftp.busy_label = Some(format!("Loading preview for {}...", entry.name));
-                tokio::spawn(async move {
-                    let result = client
-                        .read_preview(&entry.path, PREVIEW_MAX_BYTES)
-                        .await
-                        .map(|(bytes, truncated)| {
-                            FilePreviewState::from_bytes(
-                                entry.name, entry.path, true, entry.size, &bytes, truncated,
-                            )
-                        })
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(AppEvent::PreviewLoaded { result });
-                });
+                Err(err) => self.set_error(err.to_string()),
             }
+            return;
         }
+        let Some(client) = self.sftp.remote_client.clone() else {
+            self.set_error("No active SFTP session");
+            return;
+        };
+        let Some(entry) = self.sftp.selected_remote().cloned() else {
+            return;
+        };
+        if entry.is_dir {
+            self.set_info("Cannot preview a directory");
+            return;
+        }
+        let tx = self.event_tx.clone();
+        self.sftp.busy_label = Some(format!("Loading preview for {}...", entry.name));
+        tokio::spawn(async move {
+            let result = client
+                .read_preview(&entry.path, PREVIEW_MAX_BYTES)
+                .await
+                .map(|(bytes, truncated)| {
+                    FilePreviewState::from_bytes(
+                        entry.name, entry.path, true, entry.size, &bytes, truncated,
+                    )
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(client.tag(AppEvent::PreviewLoaded { result }));
+        });
+    }
+
+    fn trigger_dir_size(&mut self) {
+        let pane = self.sftp.active_pane;
+        let is_local_pane = pane == SftpPane::Local || self.sftp.is_local_dual_pane();
+
+        let (visible, marked, selected) = match pane {
+            SftpPane::Local => (
+                self.sftp.visible_local_entries(),
+                &self.sftp.local_marked,
+                self.sftp.selected_local().cloned(),
+            ),
+            SftpPane::Remote => (
+                self.sftp.visible_remote_entries(),
+                &self.sftp.remote_marked,
+                self.sftp.selected_remote().cloned(),
+            ),
+        };
+
+        let marked_dirs: Vec<String> = visible
+            .iter()
+            .filter(|e| e.is_dir && !e.is_parent && marked.contains(&e.path))
+            .map(|e| e.path.clone())
+            .collect();
+
+        let targets: Vec<String> = if !marked_dirs.is_empty() {
+            marked_dirs
+        } else if let Some(sel) = selected
+            && sel.is_dir
+            && !sel.is_parent
+        {
+            vec![sel.path]
+        } else {
+            visible
+                .iter()
+                .filter(|e| e.is_dir && !e.is_parent)
+                .map(|e| e.path.clone())
+                .collect()
+        };
+
+        if targets.is_empty() {
+            self.set_info("No directories to measure in active pane");
+            return;
+        }
+
+        if let Some(prev) = self.sftp.dir_size_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sftp.dir_size_cancel = Some(Arc::clone(&cancel));
+        for p in &targets {
+            self.sftp.dir_size_pending.insert(p.clone());
+        }
+        let count = targets.len();
+        self.set_info(format!(
+            "Calculating size of {count} directory(ies)… (Ctrl+x to cancel)"
+        ));
+
+        let tx = self.event_tx.clone();
+        if is_local_pane {
+            tokio::task::spawn_blocking(move || {
+                for path in targets {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(AppEvent::DirSizeComputed {
+                            pane,
+                            path,
+                            size: None,
+                        });
+                        continue;
+                    }
+                    let size = local::dir_size(&PathBuf::from(&path), &cancel).ok();
+                    let _ = tx.send(AppEvent::DirSizeComputed { pane, path, size });
+                }
+            });
+            return;
+        }
+
+        let Some(client) = self.sftp.remote_client.clone() else {
+            self.sftp.dir_size_pending.clear();
+            self.set_error("No active SFTP session");
+            return;
+        };
+        let alias = self.sftp.remote_alias.clone().unwrap_or_default();
+        let ssh_target = self
+            .sftp
+            .remote_target
+            .clone()
+            .unwrap_or_else(|| self.resolve_ssh_target(&alias));
+        let cfg = self.custom_config_arg.clone();
+        let hk = self.host_key_policy();
+        let control_path = self
+            .control_masters
+            .socket_for(&ssh_target)
+            .map(Path::to_path_buf);
+        tokio::spawn(async move {
+            let result = remote_dir_sizes(
+                cfg.as_deref(),
+                &ssh_target,
+                hk,
+                control_path.as_deref(),
+                &targets,
+            )
+            .await;
+            let _ = tx.send(client.tag(AppEvent::DirSizeBatchFinished {
+                pane,
+                paths: targets,
+                result,
+            }));
+        });
+    }
+
+    fn trigger_file_diff(&mut self) {
+        if !self.sftp.is_dual_pane() {
+            self.set_error("Open local dual-pane ('p') or connect SFTP to diff two files");
+            return;
+        }
+        let left_sel = self.sftp.selected_local().cloned();
+        let right_sel = self.sftp.selected_remote().cloned();
+
+        let (left_entry, right_entry) = match (left_sel, right_sel) {
+            (Some(l), Some(r)) if !l.is_dir && !r.is_dir => (l, r),
+            (Some(l), _) if !l.is_dir && self.sftp.active_pane == SftpPane::Local => {
+                if let Some(r) = self
+                    .sftp
+                    .remote_entries
+                    .iter()
+                    .find(|e| !e.is_dir && e.name == l.name)
+                    .cloned()
+                {
+                    (l, r)
+                } else {
+                    self.set_error("Select a file in both panes (or matching filename opposite)");
+                    return;
+                }
+            }
+            (_, Some(r)) if !r.is_dir && self.sftp.active_pane == SftpPane::Remote => {
+                if let Some(l) = self
+                    .sftp
+                    .local_entries
+                    .iter()
+                    .find(|e| !e.is_dir && e.name == r.name)
+                    .cloned()
+                {
+                    (l, r)
+                } else {
+                    self.set_error("Select a file in both panes (or matching filename opposite)");
+                    return;
+                }
+            }
+            _ => {
+                self.set_error("Select a file in both panes to compare contents");
+                return;
+            }
+        };
+
+        let left_bytes =
+            match local::read_file_limited(&PathBuf::from(&left_entry.path), MAX_DIFF_BYTES) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.set_error(err.to_string());
+                    return;
+                }
+            };
+        if left_bytes[..left_bytes.len().min(8192)].contains(&0) {
+            self.set_error(format!(
+                "'{}' is a binary file — cannot text-diff",
+                left_entry.name
+            ));
+            return;
+        }
+
+        if self.sftp.is_local_dual_pane() {
+            let right_bytes =
+                match local::read_file_limited(&PathBuf::from(&right_entry.path), MAX_DIFF_BYTES) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        self.set_error(err.to_string());
+                        return;
+                    }
+                };
+            if right_bytes[..right_bytes.len().min(8192)].contains(&0) {
+                self.set_error(format!(
+                    "'{}' is a binary file — cannot text-diff",
+                    right_entry.name
+                ));
+                return;
+            }
+            let left_txt = String::from_utf8_lossy(&left_bytes);
+            let right_txt = String::from_utf8_lossy(&right_bytes);
+            let diff = FileDiffState::from_texts(
+                format!("L:{}", left_entry.name),
+                format!("R:{}", right_entry.name),
+                &left_txt,
+                &right_txt,
+            );
+            self.modal = Modal::FileDiff(diff);
+            return;
+        }
+
+        let Some(client) = self.sftp.remote_client.clone() else {
+            self.set_error("No active SFTP session");
+            return;
+        };
+        let alias = self
+            .sftp
+            .remote_alias
+            .clone()
+            .unwrap_or_else(|| "remote".to_string());
+        let tx = self.event_tx.clone();
+        self.sftp.busy_label = Some(format!("Loading diff for {}...", right_entry.name));
+        tokio::spawn(async move {
+            let result = match client
+                .read_file_limited(&right_entry.path, MAX_DIFF_BYTES)
+                .await
+            {
+                Ok(right_bytes) => {
+                    if right_bytes[..right_bytes.len().min(8192)].contains(&0) {
+                        Err(format!(
+                            "'{}' is a binary file — cannot text-diff",
+                            right_entry.name
+                        ))
+                    } else {
+                        let left_txt = String::from_utf8_lossy(&left_bytes);
+                        let right_txt = String::from_utf8_lossy(&right_bytes);
+                        Ok(FileDiffState::from_texts(
+                            left_entry.name,
+                            format!("{alias}:{}", right_entry.name),
+                            &left_txt,
+                            &right_txt,
+                        ))
+                    }
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(client.tag(AppEvent::FileDiffLoaded { result }));
+        });
+    }
+
+    fn open_find_modal(&mut self) {
+        let pane = self.sftp.active_pane;
+        let is_remote = pane == SftpPane::Remote && !self.sftp.is_local_dual_pane();
+        if is_remote && self.sftp.remote_client.is_none() {
+            self.set_error("Connect to a remote host first");
+            return;
+        }
+        let root_label = match pane {
+            SftpPane::Local => self.sftp.local_dir.display().to_string(),
+            SftpPane::Remote if !is_remote => self.sftp.right_local_dir.display().to_string(),
+            SftpPane::Remote => format!(
+                "{}:{}",
+                self.sftp.remote_alias.as_deref().unwrap_or("remote"),
+                self.sftp.remote_dir
+            ),
+        };
+        let query = FindQuery {
+            include_hidden: self.sftp.show_hidden,
+            ..FindQuery::default()
+        };
+        self.modal = Modal::Find(FindModalState {
+            pane,
+            is_remote,
+            root_label,
+            query,
+            field_idx: 0,
+            error: None,
+        });
+    }
+
+    fn start_find(&mut self, state: FindModalState) {
+        if let Some(prev) = self.sftp.find_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let label = state.query.summary_label();
+        let pane = state.pane;
+        let query = state.query;
+        let tx = self.event_tx.clone();
+
+        if !state.is_remote {
+            let root = match pane {
+                SftpPane::Local => self.sftp.local_dir.clone(),
+                SftpPane::Remote => self.sftp.right_local_dir.clone(),
+            };
+            let root_dir = root.display().to_string();
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.sftp.find_cancel = Some(Arc::clone(&cancel));
+            self.sftp.busy_label = Some(format!("Searching '{label}'… (Ctrl+x to cancel)"));
+            self.set_info(format!("Searching '{label}' in {root_dir}…"));
+            tokio::task::spawn_blocking(move || {
+                let result = local_find(&root, &query, &cancel).map_err(|e| e.to_string());
+                let _ = tx.send(AppEvent::FindFinished {
+                    pane,
+                    label,
+                    result,
+                });
+            });
+            return;
+        }
+
+        let Some(client) = self.sftp.remote_client.clone() else {
+            self.set_error("No active SFTP session");
+            return;
+        };
+        let alias = self.sftp.remote_alias.clone().unwrap_or_default();
+        let ssh_target = self
+            .sftp
+            .remote_target
+            .clone()
+            .unwrap_or_else(|| self.resolve_ssh_target(&alias));
+        let root_dir = self.sftp.remote_dir.clone();
+        let cfg = self.custom_config_arg.clone();
+        let hk = self.host_key_policy();
+        let control_path = self
+            .control_masters
+            .socket_for(&ssh_target)
+            .map(Path::to_path_buf);
+        self.sftp.busy_label = Some(format!("Searching remote '{label}'…"));
+        self.set_info(format!("Searching '{label}' on {alias}:{root_dir}…"));
+        tokio::spawn(async move {
+            let result = remote_find(
+                cfg.as_deref(),
+                &ssh_target,
+                hk,
+                control_path.as_deref(),
+                &root_dir,
+                &query,
+            )
+            .await;
+            let _ = tx.send(client.tag(AppEvent::FindFinished {
+                pane,
+                label,
+                result,
+            }));
+        });
     }
 
     fn open_raw_ssh_config_in_mini_editor(&mut self) {
         let path = self.config_path.clone();
-        let bytes = if path.exists() {
-            match std::fs::read(&path) {
-                Ok(b) => b,
-                Err(err) => {
-                    self.set_error(format!("Failed to read {}: {err}", path.display()));
-                    return;
-                }
+        let existing = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                self.set_error(format!("Failed to read {}: {err}", path.display()));
+                return;
             }
-        } else {
-            Vec::new()
         };
         let title = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("config")
             .to_string();
-        match MiniEditor::from_bytes(title, EditorTarget::SshConfig(path), &bytes) {
-            Ok(ed) => {
+        let bytes = existing.as_deref().unwrap_or_default();
+        match MiniEditor::from_bytes(title, EditorTarget::SshConfig(path), bytes) {
+            Ok(mut ed) => {
+                ed.baseline = existing;
                 self.modal = Modal::MiniEditor(Box::new(ed));
             }
             Err(err) => self.set_error(err),
@@ -5227,35 +8000,36 @@ impl App {
     }
 
     fn trigger_mini_edit_selected(&mut self) {
-        match self.sftp.active_pane {
-            SftpPane::Local => {
-                let Some(entry) = self.sftp.selected_local().cloned() else {
-                    return;
-                };
-                if entry.is_dir {
-                    self.set_info("Cannot open a directory in editor");
-                    return;
-                }
-                self.open_local_file_in_mini_editor(PathBuf::from(entry.path), entry.name);
+        if self.sftp.active_pane == SftpPane::Local || self.sftp.is_local_dual_pane() {
+            let entry = match self.sftp.active_pane {
+                SftpPane::Local => self.sftp.selected_local().cloned(),
+                SftpPane::Remote => self.sftp.selected_remote().cloned(),
+            };
+            let Some(entry) = entry else {
+                return;
+            };
+            if entry.is_dir {
+                self.set_info("Cannot open a directory in editor");
+                return;
             }
-            SftpPane::Remote => {
-                let Some(entry) = self.sftp.selected_remote().cloned() else {
-                    return;
-                };
-                if entry.is_dir {
-                    self.set_info("Cannot open a directory in editor");
-                    return;
-                }
-                if entry.size as usize > MAX_EDITOR_BYTES {
-                    self.set_error(format!(
-                        "'{}' is larger than 2 MiB — press 'E' to open in external $EDITOR",
-                        entry.name
-                    ));
-                    return;
-                }
-                self.trigger_mini_edit_remote(entry.path, entry.name);
-            }
+            self.open_local_file_in_mini_editor(PathBuf::from(entry.path), entry.name);
+            return;
         }
+        let Some(entry) = self.sftp.selected_remote().cloned() else {
+            return;
+        };
+        if entry.is_dir {
+            self.set_info("Cannot open a directory in editor");
+            return;
+        }
+        if entry.size as usize > MAX_EDITOR_BYTES {
+            self.set_error(format!(
+                "'{}' is larger than 2 MiB — press 'E' to open in external $EDITOR",
+                entry.name
+            ));
+            return;
+        }
+        self.trigger_mini_edit_remote(entry.path, entry.name);
     }
 
     fn trigger_mini_edit_remote(&mut self, remote_path: String, file_name: String) {
@@ -5291,34 +8065,51 @@ impl App {
                 Ok::<Box<MiniEditor>, String>(Box::new(ed))
             }
             .await;
-            let _ = tx.send(AppEvent::RemoteMiniEditorReady { result });
+            let _ = tx.send(client.tag(AppEvent::RemoteMiniEditorReady { result }));
         });
     }
 
     fn save_mini_editor(&mut self, editor: &mut MiniEditor) {
-        let content = editor.content();
+        if matches!(editor.target, EditorTarget::EthyrConfig(_)) {
+            // TOML is always UTF-8.
+            editor.encoding = TextEncoding::Utf8;
+        }
+        let data = match editor.content_bytes() {
+            Ok(data) => data,
+            Err(err) => {
+                self.set_error(format!("'{}' not saved: {err}", editor.title));
+                editor.status_hint = Some(format!("Not saved: {err}"));
+                return;
+            }
+        };
+        if let EditorTarget::LocalFile(path)
+        | EditorTarget::SshConfig(path)
+        | EditorTarget::EthyrConfig(path) = &editor.target
+        {
+            match local_edit_conflict(path, editor.baseline.as_deref()) {
+                Ok(None) => {}
+                Ok(Some(conflict)) => {
+                    editor.enter_conflict(conflict.found);
+                    self.set_error(format!(
+                        "Not saved: '{}' was changed meanwhile",
+                        editor.title
+                    ));
+                    return;
+                }
+                Err(err) => {
+                    editor.status_hint = Some(format!("Save failed: {err}"));
+                    self.set_error(format!("Failed to save '{}': {err}", editor.title));
+                    return;
+                }
+            }
+        }
         match editor.target.clone() {
             EditorTarget::LocalFile(path) => {
-                let write_res: anyhow::Result<()> = (|| {
-                    use std::io::Write;
-                    let parent = path
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| std::path::Path::new("."));
-                    let mut tmp = tempfile::Builder::new()
-                        .prefix(".ethyr-ed-")
-                        .suffix(".tmp")
-                        .tempfile_in(parent)?;
-                    tmp.write_all(content.as_bytes())?;
-                    tmp.as_file().sync_all()?;
-                    tmp.persist(&path).map_err(|e| e.error)?;
-                    Ok(())
-                })();
-                match write_res {
+                match atomic_write(&path, &data, WriteMode::Keep { new: 0o666 }) {
                     Ok(()) => {
-                        editor.dirty = false;
+                        editor.mark_saved(data);
                         editor.status_hint = Some("Saved ✓".to_string());
-                        let _ = self.sftp.refresh_local();
+                        let _ = self.sftp.refresh_all_local();
                         self.set_success(format!("Saved '{}'", editor.title));
                     }
                     Err(err) => {
@@ -5328,9 +8119,9 @@ impl App {
                 }
             }
             EditorTarget::SshConfig(path) => {
-                match writer::write_raw_config_with_backup(&path, &content) {
+                match writer::write_raw_config_with_backup(&path, &data) {
                     Ok(backup) => {
-                        editor.dirty = false;
+                        editor.mark_saved(data);
                         let note = if backup.is_some() {
                             "Saved ✓ (backup created)"
                         } else {
@@ -5347,27 +8138,17 @@ impl App {
                 }
             }
             EditorTarget::EthyrConfig(path) => {
-                match crate::config::settings::parse_and_validate_str(&path, &content) {
+                match crate::config::settings::parse_and_validate_str(&path, &editor.content()) {
                     Ok(validated) => {
-                        let write_res: anyhow::Result<()> = (|| {
-                            use std::io::Write;
-                            let parent = path
-                                .parent()
-                                .filter(|p| !p.as_os_str().is_empty())
-                                .unwrap_or_else(|| std::path::Path::new("."));
-                            std::fs::create_dir_all(parent)?;
-                            let mut tmp = tempfile::Builder::new()
-                                .prefix(".ethyr-cfg-")
-                                .suffix(".tmp")
-                                .tempfile_in(parent)?;
-                            tmp.write_all(content.as_bytes())?;
-                            tmp.as_file().sync_all()?;
-                            tmp.persist(&path).map_err(|e| e.error)?;
-                            Ok(())
-                        })();
-                        match write_res {
+                        let written = std::fs::create_dir_all(parent_dir(&path))
+                            .map_err(anyhow::Error::from)
+                            .and_then(|()| {
+                                let mode = WriteMode::Keep { new: 0o600 };
+                                atomic_write(&path, &data, mode)
+                            });
+                        match written {
                             Ok(()) => {
-                                editor.dirty = false;
+                                editor.mark_saved(data);
                                 editor.status_hint = Some("Saved ✓ & reloaded".to_string());
                                 self.apply_validated_config(&validated);
                                 self.set_success(format!(
@@ -5391,11 +8172,16 @@ impl App {
                     }
                 }
             }
-            EditorTarget::RemoteSftp {
-                remote_path,
-                host_alias,
-                ..
-            } => {
+            target @ EditorTarget::RemoteSftp { .. } => {
+                let EditorTarget::RemoteSftp {
+                    remote_path,
+                    host_alias,
+                    ..
+                } = &target
+                else {
+                    return;
+                };
+                let remote_path = remote_path.clone();
                 let Some(client) = self.sftp.remote_client.clone() else {
                     editor.status_hint = Some("Disconnected from SFTP".to_string());
                     self.set_error("No active SFTP session");
@@ -5404,45 +8190,50 @@ impl App {
                 editor.saving = true;
                 editor.status_hint = Some(format!("Uploading to {host_alias}…"));
                 let tx = self.event_tx.clone();
-                let title = editor.title.clone();
-                self.sftp.busy_label = Some(format!("Saving {title} to {host_alias}..."));
+                let baseline = editor.baseline.clone();
+                self.remote_writes += 1;
+                self.sftp.busy_label = Some(format!("Saving {} to {host_alias}...", editor.title));
                 tokio::spawn(async move {
                     let result = client
-                        .write_bytes(&remote_path, content.as_bytes())
+                        .save_edit(&remote_path, &data, baseline.as_deref(), MAX_EDITOR_BYTES)
                         .await
-                        .map(|()| format!("Saved '{title}' to {host_alias}:{remote_path}"))
                         .map_err(|e| e.to_string());
-                    let _ = tx.send(AppEvent::RemoteMiniEditorSaved { result });
+                    let _ = tx.send(AppEvent::RemoteMiniEditorSaved {
+                        target,
+                        data,
+                        result,
+                    });
                 });
             }
         }
     }
 
     fn trigger_edit_selected(&mut self) {
-        match self.sftp.active_pane {
-            SftpPane::Local => {
-                let Some(entry) = self.sftp.selected_local().cloned() else {
-                    return;
-                };
-                if entry.is_dir {
-                    self.set_info("Cannot open a directory in $EDITOR");
-                    return;
-                }
-                self.pending_suspend = Some(PendingSuspend::EditLocal {
-                    path: PathBuf::from(entry.path),
-                });
+        if self.sftp.active_pane == SftpPane::Local || self.sftp.is_local_dual_pane() {
+            let entry = match self.sftp.active_pane {
+                SftpPane::Local => self.sftp.selected_local().cloned(),
+                SftpPane::Remote => self.sftp.selected_remote().cloned(),
+            };
+            let Some(entry) = entry else {
+                return;
+            };
+            if entry.is_dir {
+                self.set_info("Cannot open a directory in $EDITOR");
+                return;
             }
-            SftpPane::Remote => {
-                let Some(entry) = self.sftp.selected_remote().cloned() else {
-                    return;
-                };
-                if entry.is_dir {
-                    self.set_info("Cannot open a directory in $EDITOR");
-                    return;
-                }
-                self.trigger_edit_remote(entry.path, entry.name);
-            }
+            self.pending_suspend = Some(PendingSuspend::EditLocal {
+                path: PathBuf::from(entry.path),
+            });
+            return;
         }
+        let Some(entry) = self.sftp.selected_remote().cloned() else {
+            return;
+        };
+        if entry.is_dir {
+            self.set_info("Cannot open a directory in $EDITOR");
+            return;
+        }
+        self.trigger_edit_remote(entry.path, entry.name);
     }
 
     fn trigger_edit_remote(&mut self, remote_path: String, file_name: String) {
@@ -5463,7 +8254,7 @@ impl App {
                 RemoteEditTemp::prepare(remote_path, file_name, bytes).map_err(|e| e.to_string())
             }
             .await;
-            let _ = tx.send(AppEvent::RemoteEditReady { result });
+            let _ = tx.send(client.tag(AppEvent::RemoteEditReady { result }));
         });
     }
 
@@ -5511,14 +8302,15 @@ impl App {
             ActionId::EditEthyrConfig => self.open_settings_modal(),
             ActionId::Help => self.modal = Modal::Help(0),
             ActionId::Quit => {
-                if self.settings.confirm_quit.value {
+                self.quit_unless_busy();
+                if self.should_quit && self.settings.confirm_quit.value {
+                    self.should_quit = false;
                     self.modal = Modal::Confirm {
                         title: "Quit ethyr".to_string(),
                         message: "Exit ethyr?".to_string(),
+                        guard: ConfirmGuard::EnterOrY,
                         action: DeleteAction::QuitApp,
                     };
-                } else {
-                    self.should_quit = true;
                 }
             }
             ActionId::CycleTheme => {
@@ -5543,7 +8335,7 @@ impl App {
                 self.active_tab = ActiveTab::Tunnels;
                 self.clamp_selections();
             }
-            ActionId::TabSnippets => {
+            ActionId::TabSnippets | ActionId::HostOpenSnippets => {
                 self.active_tab = ActiveTab::Snippets;
                 if !self.marked_hosts.is_empty() {
                     self.snippet_scope = SnippetScope::MarkedHosts;
@@ -5606,9 +8398,6 @@ impl App {
             }
             ActionId::HostMark => {
                 self.handle_hosts_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE))
-            }
-            ActionId::HostOpenSnippets => {
-                self.handle_hosts_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
             }
             ActionId::HostPing => {
                 self.handle_hosts_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE))
@@ -5726,6 +8515,18 @@ impl App {
             ActionId::FilesMiniEdit => self.trigger_mini_edit_selected(),
             ActionId::FilesExternalEdit => self.trigger_edit_selected(),
             ActionId::FilesTransfer => self.trigger_transfer(),
+            ActionId::FilesTransferOptions => self.trigger_transfer_with_options(),
+            ActionId::FilesMove => self.trigger_move(),
+            ActionId::FilesEqualizePanes => self.equalize_panes(),
+            ActionId::FilesSwapPanes => self.swap_local_panes(),
+            ActionId::FilesCopyPath => self.copy_selected_paths_to_clipboard(),
+            ActionId::FilesSelectPattern => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE))
+            }
+            ActionId::FilesUnselectPattern => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE))
+            }
+            ActionId::FilesInvertSelection => self.invert_active_selection(),
             ActionId::FilesNewFile => {
                 self.handle_sftp_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
             }
@@ -5745,6 +8546,7 @@ impl App {
                 self.active_tab = ActiveTab::Sftp;
                 self.sftp.filter_active = true;
             }
+            ActionId::FilesFind => self.open_find_modal(),
             ActionId::FilesGotoPath => {
                 self.handle_sftp_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE))
             }
@@ -5754,11 +8556,16 @@ impl App {
             ActionId::FilesToggleHidden => {
                 self.handle_sftp_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE))
             }
+            ActionId::FilesToggleDualPane => {
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE))
+            }
             ActionId::FilesToggleDiff => {
                 self.handle_sftp_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE))
             }
+            ActionId::FilesContentDiff => self.trigger_file_diff(),
+            ActionId::FilesDirSize => self.trigger_dir_size(),
             ActionId::FilesRsyncSync => {
-                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE))
+                self.handle_sftp_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
             }
             ActionId::FilesDisconnect => {
                 self.handle_sftp_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
@@ -6076,9 +8883,15 @@ impl App {
                     SettingId::HideGit => raw.hosts.hide_git = Some(next),
                     SettingId::ShowInspector => raw.hosts.show_inspector = Some(next),
                     SettingId::AutoPing => raw.hosts.auto_ping = Some(next),
+                    SettingId::ReturnToTui => raw.ssh.return_to_tui = Some(next),
                     SettingId::TailscaleEnabled => raw.tailscale.enabled = Some(next),
                     SettingId::TailscaleShowOffline => raw.tailscale.show_offline = Some(next),
                     SettingId::SftpShowHidden => raw.sftp.show_hidden = Some(next),
+                    SettingId::SftpLocalDualPane => raw.sftp.local_dual_pane = Some(next),
+                    SettingId::SftpPreservePermissions => {
+                        raw.sftp.preserve_permissions = Some(next)
+                    }
+                    SettingId::SftpPreserveTimestamps => raw.sftp.preserve_timestamps = Some(next),
                     SettingId::SftpConfirmOverwrite => raw.sftp.confirm_overwrite = Some(next),
                     SettingId::SftpInteractiveAuth => raw.sftp.interactive_auth = Some(next),
                     SettingId::ProdGuard => raw.security.prod_guard = Some(next),
@@ -6195,9 +9008,13 @@ impl App {
             SettingId::HostKeyPolicy => raw.ssh.host_key_policy = None,
             SettingId::RoutePolicy => raw.ssh.route = None,
             SettingId::DefaultSession => raw.ssh.default_session = None,
+            SettingId::ReturnToTui => raw.ssh.return_to_tui = None,
             SettingId::TailscaleEnabled => raw.tailscale.enabled = None,
             SettingId::TailscaleShowOffline => raw.tailscale.show_offline = None,
             SettingId::SftpShowHidden => raw.sftp.show_hidden = None,
+            SettingId::SftpLocalDualPane => raw.sftp.local_dual_pane = None,
+            SettingId::SftpPreservePermissions => raw.sftp.preserve_permissions = None,
+            SettingId::SftpPreserveTimestamps => raw.sftp.preserve_timestamps = None,
             SettingId::SftpConfirmOverwrite => raw.sftp.confirm_overwrite = None,
             SettingId::SftpDefaultLocalDir => raw.sftp.default_local_dir = None,
             SettingId::SftpInteractiveAuth => raw.sftp.interactive_auth = None,
@@ -6216,7 +9033,15 @@ impl App {
 
     pub fn open_ethyr_config_in_mini_editor(&mut self) {
         let path = self.settings.config_path.clone();
-        let bytes = std::fs::read(&path).unwrap_or_else(|_| {
+        let existing = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                self.set_error(format!("Failed to read {}: {err}", path.display()));
+                return;
+            }
+        };
+        let bytes = existing.clone().unwrap_or_else(|| {
             crate::config::settings::MINIMAL_CONFIG_HEADER
                 .as_bytes()
                 .to_vec()
@@ -6227,7 +9052,8 @@ impl App {
             .unwrap_or("config.toml")
             .to_string();
         match MiniEditor::from_bytes(title, EditorTarget::EthyrConfig(path), &bytes) {
-            Ok(ed) => {
+            Ok(mut ed) => {
+                ed.baseline = existing;
                 self.modal = Modal::MiniEditor(Box::new(ed));
             }
             Err(err) => self.set_error(err),
@@ -6419,14 +9245,14 @@ impl App {
 
     pub fn open_bookmarks_modal(&mut self) {
         let remote_alias = match self.sftp.active_pane {
-            SftpPane::Remote => {
+            SftpPane::Remote if !self.sftp.is_local_dual_pane() => {
                 if self.sftp.remote_client.is_none() {
                     self.set_error("Connect SFTP to a remote host first");
                     return;
                 }
                 self.sftp.remote_alias.clone()
             }
-            SftpPane::Local => None,
+            SftpPane::Local | SftpPane::Remote => None,
         };
         self.modal = Modal::Bookmarks(BookmarksModalState {
             query: String::new(),
@@ -6439,6 +9265,11 @@ impl App {
         let (path, scope, remote_alias) = match self.sftp.active_pane {
             SftpPane::Local => (
                 self.sftp.local_dir.display().to_string(),
+                BookmarkScope::Local,
+                None,
+            ),
+            SftpPane::Remote if self.sftp.is_local_dual_pane() => (
+                self.sftp.right_local_dir.display().to_string(),
                 BookmarkScope::Local,
                 None,
             ),
@@ -6561,6 +9392,7 @@ impl App {
                     self.modal = Modal::Confirm {
                         title: "Delete Bookmark".to_string(),
                         message: format!("Delete bookmark '{}' ({})?", bm.name, bm.path),
+                        guard: ConfirmGuard::YOnly,
                         action: DeleteAction::Bookmark {
                             index: bm_idx,
                             name: bm.name,
@@ -6586,13 +9418,29 @@ impl App {
             return;
         };
         if !bm.scope.is_remote() {
-            match local::resolve_dir(&self.sftp.local_dir, &bm.path) {
+            let target_right =
+                self.sftp.active_pane == SftpPane::Remote && self.sftp.is_local_dual_pane();
+            let base_dir = if target_right {
+                &self.sftp.right_local_dir
+            } else {
+                &self.sftp.local_dir
+            };
+            match local::resolve_dir(base_dir, &bm.path) {
                 Ok(dir) => {
-                    self.sftp.local_dir = dir.clone();
-                    self.sftp.local_filter.clear();
-                    self.sftp.local_marked.clear();
-                    self.sftp.local_selected = 0;
-                    if let Err(err) = self.sftp.refresh_local() {
+                    let res = if target_right {
+                        self.sftp.right_local_dir = dir.clone();
+                        self.sftp.remote_filter.clear();
+                        self.sftp.remote_marked.clear();
+                        self.sftp.remote_selected = 0;
+                        self.sftp.refresh_right_local()
+                    } else {
+                        self.sftp.local_dir = dir.clone();
+                        self.sftp.local_filter.clear();
+                        self.sftp.local_marked.clear();
+                        self.sftp.local_selected = 0;
+                        self.sftp.refresh_local()
+                    };
+                    if let Err(err) = res {
                         self.set_error(err.to_string());
                     } else {
                         self.set_success(format!(
@@ -6637,16 +9485,16 @@ impl App {
                             .list_dir(&resolved, show_hidden, sort)
                             .await
                             .map_err(|e| e.to_string());
-                        let _ = tx.send(AppEvent::RemoteDirLoaded {
+                        let _ = tx.send(client.tag(AppEvent::RemoteDirLoaded {
                             path: resolved,
                             result,
-                        });
+                        }));
                     }
                     Err(err) => {
-                        let _ = tx.send(AppEvent::RemoteBookmarkJumpFailed {
+                        let _ = tx.send(client.tag(AppEvent::RemoteBookmarkJumpFailed {
                             bookmark_index: bm_idx,
                             error: err.to_string(),
-                        });
+                        }));
                     }
                 }
             });
@@ -6763,7 +9611,7 @@ impl App {
     fn handle_history_key(&mut self, state: &mut HistoryModalState, key: KeyEvent) {
         if state.confirm_clear {
             match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.history.clear();
                     state.confirm_clear = false;
                     state.selected = 0;
@@ -6872,6 +9720,67 @@ impl App {
             self.launch_ssh_for_host(&host);
         }
     }
+}
+
+/// Apply an editing key to a one-line text the user is typing.
+fn edit_typed_text(text: &mut String, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char('u') if ctrl => text.clear(),
+        KeyCode::Char(c) if !ctrl => text.push(c),
+        _ => {}
+    }
+}
+
+/// Up to `max` names, then how many are left out.
+fn name_list<'a>(names: impl ExactSizeIterator<Item = &'a str>, max: usize) -> String {
+    let total = names.len();
+    let mut out = names.take(max).collect::<Vec<_>>().join(", ");
+    if total > max {
+        out.push_str(&format!(" and {} more", total - max));
+    }
+    out
+}
+
+/// Tells that links leading back to a directory being copied were left out.
+fn loops_note(loops: &[String]) -> String {
+    if loops.is_empty() {
+        return String::new();
+    }
+    let names = name_list(loops.iter().map(String::as_str), 3);
+    format!(" — skipped, links back to a parent directory: {names}")
+}
+
+fn deletion_question(side: &str, targets: &[FileEntry]) -> String {
+    if let [entry] = targets {
+        let kind = match (entry.is_symlink, entry.is_dir) {
+            (true, _) => "symlink (not its target)",
+            (false, true) => "directory",
+            (false, false) => "file",
+        };
+        return format!("Permanently delete {side} {kind} '{}'?", entry.name);
+    }
+    format!(
+        "Permanently delete {} {side} items?\n{}",
+        targets.len(),
+        name_list(targets.iter().map(|e| e.name.as_str()), 6)
+    )
+}
+
+/// Tell whether a local file still holds `baseline` (`None`: it did not exist).
+fn local_edit_conflict(
+    path: &Path,
+    baseline: Option<&[u8]>,
+) -> std::io::Result<Option<EditConflict>> {
+    let found = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    Ok((found.as_deref() != baseline).then_some(EditConflict { found }))
 }
 
 fn current_os_user() -> Option<String> {
@@ -7202,5 +10111,372 @@ mod tests {
         // Press `E` inside Settings opens raw config.toml in MiniEditor
         app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));
         assert!(matches!(app.modal, Modal::MiniEditor(_)));
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// `api-prod` (tag prod) and `staging`, without reading or writing the user's history.
+    fn two_hosts(dir: &Path) -> App {
+        let cfg = dir.join("config");
+        std::fs::write(
+            &cfg,
+            "# tags: prod\nHost api-prod\n    HostName 10.0.0.1\n\nHost staging\n    HostName 10.0.0.2\n",
+        )
+        .unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.history = HistoryStore::load_from(dir.join("history.json"));
+        app
+    }
+
+    #[test]
+    fn enter_never_confirms_a_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("notes.txt");
+        std::fs::write(&victim, "x").unwrap();
+        let mut app = two_hosts(dir.path());
+        let ask = |app: &mut App, guard| {
+            app.modal = Modal::Confirm {
+                title: "Delete".into(),
+                message: "Delete?".into(),
+                guard,
+                action: DeleteAction::LocalEntries {
+                    entries: vec![(victim.clone(), "notes.txt".into(), false)],
+                },
+            }
+        };
+
+        ask(&mut app, ConfirmGuard::YOnly);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Modal::Confirm { .. }) && victim.exists());
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None) && victim.exists());
+
+        // On a protected host, neither `y` nor another alias is enough.
+        ask(&mut app, ConfirmGuard::type_alias("api-prod"));
+        press(&mut app, KeyCode::Char('y'));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Modal::Confirm { .. }) && victim.exists());
+        press(&mut app, KeyCode::Backspace);
+        for c in "api-prod".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert!(victim.exists());
+        press(&mut app, KeyCode::Enter);
+        assert!(!victim.exists());
+    }
+
+    #[test]
+    fn snippets_ask_before_touching_protected_or_many_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        app.active_tab = ActiveTab::Snippets;
+        app.snippet_scope = SnippetScope::AllVisible;
+        press(&mut app, KeyCode::Enter);
+        let Modal::Confirm { message, .. } = &app.modal else {
+            panic!("running on every visible host must be confirmed");
+        };
+        assert!(message.contains("Protected: api-prod"), "{message}");
+        assert!(message.contains("Hosts: staging"), "{message}");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Modal::Confirm { .. }));
+        assert!(app.snippet_results.is_empty());
+        press(&mut app, KeyCode::Esc);
+
+        // `r` means other things in other tabs: it no longer runs anything here.
+        press(&mut app, KeyCode::Char('r'));
+        assert!(matches!(app.modal, Modal::None) && app.snippet_results.is_empty());
+    }
+
+    // The syncs started here never run: this test does not give way to other tasks.
+    #[tokio::test]
+    async fn rsync_asks_when_it_deletes_or_writes_to_a_protected_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        let job = |alias: &str, delete_extra, dry_run| RsyncJob {
+            keep_newer: true,
+            preserve_permissions: true,
+            preserve_timestamps: true,
+            watch: false,
+            direction: SyncDirection::LocalToRemote,
+            host_alias: alias.into(),
+            ssh_target: alias.into(),
+            local_dir: "/tmp/a".into(),
+            remote_dir: "/srv/a".into(),
+            dry_run,
+            delete_extra,
+        };
+        let cases = [
+            ("staging", false, false, false),
+            ("staging", true, false, true),
+            ("staging", true, true, false),
+            ("api-prod", false, false, true),
+            ("api-prod", true, true, false),
+        ];
+        for (alias, delete, dry_run, asks) in cases {
+            app.modal = Modal::None;
+            app.sync = None;
+            app.confirm_or_start_sync(job(alias, delete, dry_run));
+            let case = format!("{alias} delete={delete} dry_run={dry_run}");
+            assert_eq!(matches!(app.modal, Modal::Confirm { .. }), asks, "{case}");
+            assert_eq!(app.sync.is_none(), asks, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sync_goes_on_behind_its_window_and_quitting_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        app.active_tab = ActiveTab::Sftp;
+        app.modal = Modal::SyncConfirm(RsyncJob {
+            direction: SyncDirection::LocalToRemote,
+            host_alias: "staging".into(),
+            ssh_target: "staging".into(),
+            local_dir: "/tmp/a".into(),
+            remote_dir: "/srv/a".into(),
+            dry_run: false,
+            delete_extra: false,
+            keep_newer: true,
+            preserve_permissions: true,
+            preserve_timestamps: true,
+            watch: false,
+        });
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('w'));
+        let Modal::SyncConfirm(job) = &app.modal else {
+            panic!("no dialog");
+        };
+        assert!(job.watch && !job.dry_run, "watching a dry run is no use");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Modal::SyncRun));
+
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None) && app.sync_is_active());
+        assert!(app.returns_after_ssh());
+        app.quit_unless_busy();
+        assert!(matches!(&app.modal, Modal::Confirm { message, .. } if message.contains("sync")));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.should_quit);
+
+        // `y` shows it again, even without a connected host.
+        press(&mut app, KeyCode::Char('y'));
+        assert!(matches!(app.modal, Modal::SyncRun));
+        press(&mut app, KeyCode::Esc);
+
+        // A failure waits for the user, a success does not.
+        let id = app.sync.as_ref().unwrap().id;
+        let end = |end| AppEvent::Sync {
+            id,
+            event: SyncEvent::Ended(end),
+        };
+        app.handle_async_event(end(SyncEnd::Failed("no space left".into())));
+        assert_eq!(app.status.text, "Sync with staging: no space left");
+        assert!(app.sync.is_some() && !app.sync_is_active());
+        app.handle_async_event(end(SyncEnd::Done));
+        assert!(app.sync.is_none());
+    }
+
+    #[tokio::test]
+    async fn quitting_during_a_transfer_asks_then_waits_for_the_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.sftp.transfer_cancel = Some(Arc::clone(&cancel));
+        assert!(app.returns_after_ssh());
+
+        app.quit_unless_busy();
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.should_quit);
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.should_quit);
+
+        let events = app.event_tx.clone();
+        let task_flag = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            while !task_flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = events.send(AppEvent::TransferFinished {
+                connection: 1,
+                alias: "staging".into(),
+                direction: TransferDirection::Download,
+                result: Err("Transfer cancelled".into()),
+            });
+        });
+        let notes = app.finish_background_work().await;
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(app.interrupted_by_quitting().is_none());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("cancelled"), "{notes:?}");
+    }
+
+    #[test]
+    fn local_saves_detect_changes_made_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.conf");
+        let conflict = |baseline: Option<&[u8]>| local_edit_conflict(&path, baseline).unwrap();
+
+        // A new file, then one that appeared while typing.
+        assert!(conflict(None).is_none());
+        std::fs::write(&path, "theirs").unwrap();
+        assert_eq!(conflict(None).unwrap().found.unwrap(), b"theirs");
+        assert!(conflict(Some(b"theirs")).is_none());
+        assert_eq!(conflict(Some(b"old")).unwrap().found.unwrap(), b"theirs");
+        std::fs::remove_file(&path).unwrap();
+        assert!(conflict(Some(b"theirs")).unwrap().found.is_none());
+    }
+
+    #[test]
+    fn the_same_key_means_the_same_thing_in_hosts_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let mut app = two_hosts(dir.path());
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.marked_hosts.len(), 1);
+        // Next to `k`: must not weaken the host key policy any more, nor change tab.
+        let policy = app.host_key_policy();
+        press(&mut app, KeyCode::Char('K'));
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.host_key_policy(), policy);
+        assert_eq!(app.active_tab, ActiveTab::Hosts);
+        assert!(matches!(app.modal, Modal::None));
+
+        app.open_local_files(dir.path().to_path_buf(), None);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.sftp.local_marked.len(), 1);
+    }
+
+    #[test]
+    fn c_is_the_transfer_key_shown_and_u_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        let kb = &app.settings.keybindings;
+        assert_eq!(kb.label_for(ActionId::FilesTransfer), "c");
+
+        app.open_local_files(dir.path().to_path_buf(), None);
+        for key in ['c', 'u'] {
+            app.set_info("");
+            press(&mut app, KeyCode::Char(key));
+            assert!(app.status.text.contains("Connect to a host"), "{key}");
+        }
+    }
+
+    #[test]
+    fn background_results_leave_the_user_where_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        app.sftp.connecting = true;
+        press(&mut app, KeyCode::Char('j'));
+        assert!(!app.sftp.used_while_connecting, "still in the Hosts tab");
+        app.active_tab = ActiveTab::Sftp;
+        press(&mut app, KeyCode::Char('j'));
+        assert!(app.sftp.used_while_connecting);
+
+        let mut editor = MiniEditor::from_bytes(
+            "notes".into(),
+            EditorTarget::LocalFile(dir.path().join("notes")),
+            b"",
+        )
+        .unwrap();
+        editor.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE), 20);
+        app.modal = Modal::MiniEditor(Box::new(editor));
+        app.handle_async_event(AppEvent::SftpConnected {
+            alias: "staging".into(),
+            target: "staging".into(),
+            port: 22,
+            user: None,
+            initial_path: None,
+            allow_interactive_retry: true,
+            result: Err(concat!(
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n",
+                "Offending ED25519 key in /home/x/.ssh/known_hosts:12\n",
+                "Host key verification failed.",
+            )
+            .into()),
+        });
+        let Modal::MiniEditor(editor) = &app.modal else {
+            panic!("the unsaved text was replaced by another dialog");
+        };
+        assert_eq!(editor.content().trim_end(), "z");
+        assert!(
+            app.status.text.contains("Host key changed for 'staging'"),
+            "{}",
+            app.status.text
+        );
+    }
+
+    #[test]
+    fn results_from_a_host_left_behind_do_not_reach_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.remote_alias = Some("api-prod".into());
+        app.sftp.remote_dir = "/srv/api".into();
+        let from_staging = |event| AppEvent::FromHost {
+            connection: u64::MAX,
+            alias: "staging".into(),
+            event: Box::new(event),
+        };
+
+        app.handle_async_event(from_staging(AppEvent::RemoteDirLoaded {
+            path: "/tmp".into(),
+            result: Ok(Vec::new()),
+        }));
+        assert_eq!(app.sftp.remote_dir, "/srv/api");
+
+        let target = EditorTarget::RemoteSftp {
+            remote_path: "/etc/app.conf".into(),
+            host_alias: "staging".into(),
+            is_prod: false,
+        };
+        let editor = MiniEditor::from_bytes("app.conf".into(), target, b"x").unwrap();
+        app.handle_async_event(from_staging(AppEvent::RemoteMiniEditorReady {
+            result: Ok(Box::new(editor)),
+        }));
+        assert!(matches!(app.modal, Modal::None));
+
+        // What was asked for and done there is still reported, with the name of the host.
+        app.sftp.local_marked.insert("/tmp/next.txt".into());
+        app.sftp.transfer_cancel = Some(Arc::new(AtomicBool::new(false)));
+        app.handle_async_event(AppEvent::TransferFinished {
+            connection: u64::MAX,
+            alias: "staging".into(),
+            direction: TransferDirection::Upload,
+            result: Ok("Uploaded 'a.txt' -> /tmp".into()),
+        });
+        assert_eq!(app.status.text, "staging: Uploaded 'a.txt' -> /tmp");
+        assert!(app.sftp.transfer_cancel.is_none());
+        assert_eq!(app.sftp.local_marked.len(), 1);
+    }
+
+    #[test]
+    fn text_the_file_encoding_lacks_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vieux.conf");
+        std::fs::write(&path, b"# r\xe9seau\n").unwrap();
+        let mut app = two_hosts(dir.path());
+        let mut editor = MiniEditor::from_bytes(
+            "vieux.conf".into(),
+            EditorTarget::LocalFile(path.clone()),
+            &std::fs::read(&path).unwrap(),
+        )
+        .unwrap();
+        let mut type_and_save = |app: &mut App, c| {
+            editor.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), 20);
+            app.save_mini_editor(&mut editor);
+            editor.dirty
+        };
+
+        assert!(!type_and_save(&mut app, 'à'));
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xe0# r\xe9seau\n");
+        assert!(type_and_save(&mut app, '→'));
+        assert!(
+            app.status.text.contains("Windows-1252"),
+            "{}",
+            app.status.text
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xe0# r\xe9seau\n");
     }
 }

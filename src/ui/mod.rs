@@ -1,5 +1,6 @@
 pub mod bookmarks;
 pub mod editor_view;
+pub mod help;
 pub mod history;
 pub mod hosts;
 pub mod modals;
@@ -7,6 +8,8 @@ pub mod palette;
 pub mod settings;
 pub mod sftp_view;
 pub mod snippets;
+mod sync;
+pub mod text;
 pub mod theme;
 pub mod tunnels;
 
@@ -14,9 +17,32 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Tabs};
+use ratatui::widgets::{Block, Borders, Paragraph, Tabs, Wrap};
 
 use crate::app::{ActiveTab, App, StatusLevel};
+
+/// On a short terminal, bars take one line without a border: rows go to the content.
+pub fn is_compact(frame: &Frame) -> bool {
+    frame.area().height < 30
+}
+
+/// One-line replacement of a bordered bar: `lead`, then as many `extras` as fit.
+fn compact_bar(width: u16, lead: Vec<Span<'static>>, extras: &[String]) -> Line<'static> {
+    let mut line = Line::from(lead);
+    for extra in extras {
+        let extra = format!("  {extra}");
+        if line.width() + text::width(&extra) > width as usize {
+            break;
+        }
+        line.push_span(Span::styled(extra, theme::muted_style()));
+    }
+    line
+}
+
+/// Rows the status message needs: long errors hold paths the user must be able to read.
+fn status_rows(app: &App, width: u16) -> u16 {
+    text::wrapped_rows(&format!(" ● {}", app.status.text), width as usize).min(3) as u16
+}
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     theme::set_theme(app.active_theme());
@@ -31,14 +57,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(if is_compact(frame) { 1 } else { 3 }),
             Constraint::Min(8),
-            Constraint::Length(2),
+            Constraint::Length(1 + status_rows(app, frame.area().width)),
         ])
         .split(frame.area());
 
-    app.ui_rects.header = layout[0];
-    render_header(frame, layout[0], app);
+    app.ui_rects.header = render_header(frame, layout[0], app);
 
     match app.active_tab {
         ActiveTab::Hosts => hosts::render_hosts(frame, layout[1], app),
@@ -48,32 +73,22 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 
     render_footer(frame, layout[2], app);
+    app.ui_rects.buttons.clear();
     if let crate::app::Modal::MiniEditor(ed) = &mut app.modal {
         app.ui_rects.editor = editor_view::render_mini_editor(frame, ed);
     } else {
-        modals::render_modal(frame, app, &app.modal, app.host_key_policy());
+        if matches!(app.modal, crate::app::Modal::Help(_)) {
+            app.ui_rects.help_max_scroll = help::max_scroll(frame.area(), app);
+        }
+        if matches!(app.modal, crate::app::Modal::SyncRun) {
+            app.ui_rects.sync_max_scroll = sync::max_scroll(frame.area(), app);
+        }
+        app.ui_rects.buttons = modals::render_modal(frame, app, &app.modal);
     }
 }
 
-fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let files_label = match &app.sftp.remote_alias {
-        Some(alias) if app.sftp.remote_client.is_some() => format!(" [2] Files ({alias}) "),
-        _ => " [2] Files ".to_string(),
-    };
-    let tunnel_count = app.tunnels.active_count();
-    let tunnels_label = if tunnel_count > 0 {
-        format!(" [3] Tunnels ({tunnel_count} active) ")
-    } else {
-        " [3] Tunnels ".to_string()
-    };
-
-    let titles = vec![
-        Line::from(" [1] Hosts "),
-        Line::from(files_label),
-        Line::from(tunnels_label),
-        Line::from(" [4] Snippets "),
-    ];
-
+/// Draw the tab bar and return the line holding the tabs.
+fn render_header(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     let selected_idx = match app.active_tab {
         ActiveTab::Hosts => 0,
         ActiveTab::Sftp => 1,
@@ -81,18 +96,23 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         ActiveTab::Snippets => 3,
     };
 
-    let tabs = Tabs::new(titles)
-        .block(
-            Block::default()
-                .title(" ethyr — SSH, Files, Tunnels & Snippets ")
-                .title_style(
-                    Style::default()
-                        .fg(theme::accent_mauve())
-                        .add_modifier(Modifier::BOLD),
-                )
-                .borders(Borders::ALL)
-                .border_style(theme::border_style(false)),
-        )
+    let block = if is_compact(frame) {
+        Block::default()
+    } else {
+        Block::default()
+            .title(" ethyr — SSH, Files, Tunnels & Snippets ")
+            .title_style(
+                Style::default()
+                    .fg(theme::accent_mauve())
+                    .add_modifier(Modifier::BOLD),
+            )
+            .borders(Borders::ALL)
+            .border_style(theme::border_style(false))
+    };
+    let tab_line = block.inner(area);
+
+    let tabs = Tabs::new(app.tab_labels())
+        .block(block)
         .select(selected_idx)
         .style(theme::muted_style())
         .highlight_style(
@@ -104,10 +124,18 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         .divider("│");
 
     frame.render_widget(tabs, area);
+    tab_line
+}
+
+struct FooterHint {
+    key: String,
+    label: &'static str,
+    shift: bool,
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     use crate::actions::ActionId;
+    use crate::app::Modal;
 
     let status_style = match app.status.level {
         StatusLevel::Info => Style::default().fg(theme::accent_teal()),
@@ -117,126 +145,227 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             .add_modifier(Modifier::BOLD),
     };
 
-    let dual_pane = app.sftp.remote_client.is_some() || app.sftp.connecting;
+    let remote_dual = app.sftp.has_remote();
+    let local_dual = app.sftp.is_local_dual_pane();
     let kb = &app.settings.keybindings;
-    let k = |id: ActionId| kb.label_for(id);
+    let act = |id: ActionId, label: &'static str| FooterHint {
+        key: kb.label_for(id),
+        label,
+        shift: kb.is_shift_layer(id),
+    };
+    let fixed = |key: &str, label: &'static str, shift: bool| FooterHint {
+        key: key.to_string(),
+        label,
+        shift,
+    };
 
-    let primary: Vec<(String, &'static str)> = match app.active_tab {
+    let all_hints: Vec<FooterHint> = match app.active_tab {
         ActiveTab::Hosts => vec![
-            (k(ActionId::HostConnect), "SSH"),
-            (k(ActionId::HostSftp), "Files"),
-            (k(ActionId::HostAttach), "Attach"),
-            (k(ActionId::HostAdd), "Add"),
-            (k(ActionId::HostEdit), "Edit"),
-            (k(ActionId::HostDelete), "Del"),
-            (k(ActionId::HostSearch), "Search"),
-            (k(ActionId::HostSessions), "Sess"),
-            (k(ActionId::HostUserOverride), "User"),
-            (k(ActionId::History), "Hist"),
-            (k(ActionId::EditEthyrConfig), "Config"),
-            (k(ActionId::ToggleInspector), "Insp"),
-            (k(ActionId::HostTelemetry), "Stats"),
-            (k(ActionId::HostCopyKey), "Key"),
-            (k(ActionId::HostMark), "Mark"),
-            (k(ActionId::HostPing), "Ping"),
-            (k(ActionId::HostEditRawConfig), "ssh_cfg"),
-            (k(ActionId::HostTagFilter), "Tag"),
-            (k(ActionId::CycleTheme), "Theme"),
+            act(ActionId::HostConnect, "SSH"),
+            act(ActionId::HostSftp, "Files"),
+            act(ActionId::HostAttach, "Attach"),
+            act(ActionId::HostAdd, "Add"),
+            act(ActionId::HostEdit, "Edit"),
+            act(ActionId::HostDelete, "Del"),
+            act(ActionId::HostSearch, "Search"),
+            act(ActionId::HostSessions, "Sess"),
+            act(ActionId::HostUserOverride, "User"),
+            act(ActionId::History, "Hist"),
+            act(ActionId::EditEthyrConfig, "Config"),
+            act(ActionId::ToggleInspector, "Insp"),
+            act(ActionId::HostTelemetry, "Stats"),
+            act(ActionId::HostCopyKey, "Key"),
+            act(ActionId::HostMark, "Mark"),
+            act(ActionId::HostPing, "Ping"),
+            act(ActionId::HostEditRawConfig, "ssh_cfg"),
+            act(ActionId::HostPingAll, "PingAll"),
+            act(ActionId::HostTagFilter, "Tag"),
+            act(ActionId::HostGroupToggle, "Group"),
+            act(ActionId::HostSort, "Sort"),
+            act(ActionId::HostToggleGit, "Git"),
+            act(ActionId::HostToggleTailscaleAll, "TSAll"),
+            act(ActionId::HostGlobalRoute, "Route"),
+            act(ActionId::HostPerHostRoute, "HostRt"),
+            act(ActionId::HostPin, "Pin"),
+            act(ActionId::HostReload, "Reload"),
+            act(ActionId::CycleTheme, "Theme"),
         ],
-        ActiveTab::Sftp if dual_pane => vec![
-            ("Tab".to_string(), "Pane"),
-            (k(ActionId::FilesTransfer), "Xfer"),
-            (k(ActionId::FilesMiniEdit), "Edit"),
-            (k(ActionId::FilesPreview), "View"),
-            (k(ActionId::FilesNewFile), "File"),
-            (k(ActionId::FilesMkdir), "Dir"),
-            (k(ActionId::OpenBookmarks), "Bm"),
-            (k(ActionId::AddBookmark), "+Bm"),
-            (k(ActionId::FilesRename), "Ren"),
-            (k(ActionId::FilesDelete), "Del"),
-            (k(ActionId::FilesExternalEdit), "$ED"),
-            (k(ActionId::FilesChmod), "chmod"),
-            (k(ActionId::FilesToggleDiff), "Diff"),
-            (k(ActionId::FilesRsyncSync), "Rsync"),
-            (k(ActionId::FilesGotoPath), "cd"),
-            (k(ActionId::FilesDisconnect), "Disc"),
-            (k(ActionId::EditEthyrConfig), "Config"),
+        ActiveTab::Sftp if remote_dual => vec![
+            fixed("Tab", "Pane", false),
+            act(ActionId::FilesTransfer, "Copy"),
+            act(ActionId::FilesMove, "Move"),
+            fixed("Space", "Mark", false),
+            act(ActionId::FilesRsyncSync, "Rsync"),
+            act(ActionId::FilesFind, "Find"),
+            act(ActionId::FilesMiniEdit, "Edit"),
+            act(ActionId::FilesPreview, "View"),
+            act(ActionId::FilesMkdir, "Dir"),
+            act(ActionId::FilesSsh, "SSH"),
+            act(ActionId::FilesNewFile, "File"),
+            act(ActionId::FilesTransferOptions, "Copy…"),
+            act(ActionId::OpenBookmarks, "Bm"),
+            act(ActionId::AddBookmark, "+Bm"),
+            act(ActionId::FilesRename, "Ren"),
+            act(ActionId::FilesDelete, "Del"),
+            act(ActionId::FilesExternalEdit, "$ED"),
+            act(ActionId::FilesChmod, "chmod"),
+            act(ActionId::FilesToggleDiff, "Diff"),
+            act(ActionId::FilesContentDiff, "FDiff"),
+            act(ActionId::FilesDirSize, "Size"),
+            act(ActionId::FilesCopyPath, "Path"),
+            act(ActionId::FilesAttach, "Attach"),
+            act(ActionId::FilesGotoPath, "cd"),
+            act(ActionId::FilesFilter, "Filter"),
+            act(ActionId::FilesToggleHidden, "Hidden"),
+            act(ActionId::FilesRefresh, "Refr"),
+            act(ActionId::FilesDisconnect, "Disc"),
+            act(ActionId::EditEthyrConfig, "Config"),
+            act(ActionId::CycleTheme, "Theme"),
+        ],
+        ActiveTab::Sftp if local_dual => vec![
+            fixed("Tab", "Pane", false),
+            act(ActionId::FilesTransfer, "Copy"),
+            act(ActionId::FilesMove, "Move"),
+            fixed("Space", "Mark", false),
+            act(ActionId::FilesRsyncSync, "Rsync"),
+            act(ActionId::FilesToggleDualPane, "1-Pane"),
+            act(ActionId::FilesFind, "Find"),
+            act(ActionId::FilesMiniEdit, "Edit"),
+            act(ActionId::FilesPreview, "View"),
+            act(ActionId::FilesNewFile, "File"),
+            act(ActionId::FilesMkdir, "Dir"),
+            act(ActionId::FilesTransferOptions, "Copy…"),
+            act(ActionId::OpenBookmarks, "Bm"),
+            act(ActionId::AddBookmark, "+Bm"),
+            act(ActionId::FilesRename, "Ren"),
+            act(ActionId::FilesDelete, "Del"),
+            act(ActionId::FilesExternalEdit, "$ED"),
+            act(ActionId::FilesChmod, "chmod"),
+            act(ActionId::FilesToggleDiff, "Diff"),
+            act(ActionId::FilesContentDiff, "FDiff"),
+            act(ActionId::FilesDirSize, "Size"),
+            act(ActionId::FilesCopyPath, "Path"),
+            act(ActionId::FilesGotoPath, "cd"),
+            act(ActionId::FilesFilter, "Filter"),
+            act(ActionId::FilesToggleHidden, "Hidden"),
+            act(ActionId::FilesRefresh, "Refr"),
+            act(ActionId::EditEthyrConfig, "Config"),
+            act(ActionId::TabHosts, "Hosts"),
+            act(ActionId::CycleTheme, "Theme"),
         ],
         ActiveTab::Sftp => vec![
-            ("Enter".to_string(), "Open"),
-            ("Bksp".to_string(), "Up"),
-            (k(ActionId::FilesMiniEdit), "Edit"),
-            (k(ActionId::FilesPreview), "View"),
-            (k(ActionId::FilesNewFile), "File"),
-            (k(ActionId::FilesMkdir), "Dir"),
-            (k(ActionId::FilesRename), "Ren"),
-            (k(ActionId::FilesDelete), "Del"),
-            (k(ActionId::OpenBookmarks), "Bm"),
-            (k(ActionId::AddBookmark), "+Bm"),
-            (k(ActionId::FilesExternalEdit), "$ED"),
-            (k(ActionId::FilesFilter), "Filter"),
-            (k(ActionId::FilesGotoPath), "cd"),
-            (k(ActionId::FilesChmod), "chmod"),
-            (k(ActionId::FilesToggleHidden), "Hidden"),
-            (k(ActionId::EditEthyrConfig), "Config"),
-            (k(ActionId::TabHosts), "Hosts"),
+            fixed("Enter", "Open", false),
+            fixed("Bksp", "Up", false),
+            act(ActionId::FilesToggleDualPane, "Dual"),
+            act(ActionId::FilesFind, "Find"),
+            act(ActionId::FilesMiniEdit, "Edit"),
+            act(ActionId::FilesPreview, "View"),
+            act(ActionId::FilesNewFile, "File"),
+            act(ActionId::FilesMkdir, "Dir"),
+            act(ActionId::FilesRename, "Ren"),
+            act(ActionId::FilesDelete, "Del"),
+            act(ActionId::OpenBookmarks, "Bm"),
+            act(ActionId::AddBookmark, "+Bm"),
+            act(ActionId::FilesExternalEdit, "$ED"),
+            act(ActionId::FilesDirSize, "Size"),
+            act(ActionId::FilesCopyPath, "Path"),
+            act(ActionId::FilesFilter, "Filter"),
+            act(ActionId::FilesGotoPath, "cd"),
+            act(ActionId::FilesChmod, "chmod"),
+            act(ActionId::FilesToggleHidden, "Hidden"),
+            act(ActionId::FilesRefresh, "Refr"),
+            act(ActionId::EditEthyrConfig, "Config"),
+            act(ActionId::TabHosts, "Hosts"),
+            act(ActionId::CycleTheme, "Theme"),
         ],
         ActiveTab::Tunnels => vec![
-            (k(ActionId::TunnelToggle), "Toggle"),
-            (k(ActionId::TunnelNew), "New"),
-            (k(ActionId::TunnelDelete), "Del"),
-            (k(ActionId::TunnelStopAll), "StopAll"),
-            (k(ActionId::EditEthyrConfig), "Config"),
-            (k(ActionId::History), "Hist"),
-            (k(ActionId::CycleTheme), "Theme"),
-            (k(ActionId::TabHosts), "Hosts"),
-            (k(ActionId::TabFiles), "Files"),
-            (k(ActionId::TabSnippets), "Snippets"),
+            act(ActionId::TunnelToggle, "Toggle"),
+            act(ActionId::TunnelNew, "New"),
+            act(ActionId::TunnelDelete, "Del"),
+            act(ActionId::TunnelStopAll, "StopAll"),
+            act(ActionId::EditEthyrConfig, "Config"),
+            act(ActionId::History, "Hist"),
+            act(ActionId::CycleTheme, "Theme"),
+            act(ActionId::TabHosts, "Hosts"),
+            act(ActionId::TabFiles, "Files"),
+            act(ActionId::TabSnippets, "Snippets"),
         ],
         ActiveTab::Snippets => vec![
-            (k(ActionId::SnippetRun), "Run"),
-            (k(ActionId::SnippetCycleScope), "Scope"),
-            ("Tab".to_string(), "Output"),
-            (k(ActionId::SnippetAdd), "Add"),
-            (k(ActionId::SnippetEdit), "Edit"),
-            (k(ActionId::SnippetDelete), "Del"),
-            ("J/K".to_string(), "Scroll"),
-            (k(ActionId::EditEthyrConfig), "Config"),
-            (k(ActionId::History), "Hist"),
-            (k(ActionId::TabHosts), "Hosts"),
+            act(ActionId::SnippetRun, "Run"),
+            act(ActionId::SnippetCycleScope, "Scope"),
+            fixed("Tab", "Output", false),
+            act(ActionId::SnippetAdd, "Add"),
+            act(ActionId::SnippetEdit, "Edit"),
+            act(ActionId::SnippetDelete, "Del"),
+            fixed("J/K", "Scroll", true),
+            act(ActionId::EditEthyrConfig, "Config"),
+            act(ActionId::History, "Hist"),
+            act(ActionId::TabHosts, "Hosts"),
+            act(ActionId::CycleTheme, "Theme"),
         ],
     };
 
+    let has_shift_hints = all_hints.iter().any(|h| h.shift && !h.key.is_empty());
+    let show_shift_layer =
+        app.shift_held && matches!(app.modal, Modal::None) && !app.is_inline_text_input();
+
+    let primary: Vec<(String, &'static str)> = if show_shift_layer {
+        all_hints
+            .into_iter()
+            .filter(|h| h.shift)
+            .map(|h| (h.key, h.label))
+            .collect()
+    } else if app.keyboard_enhanced && has_shift_hints {
+        all_hints
+            .into_iter()
+            .filter(|h| !h.shift)
+            .map(|h| (h.key, h.label))
+            .collect()
+    } else {
+        all_hints.into_iter().map(|h| (h.key, h.label)).collect()
+    };
+
     let palette_label = if area.width >= 100 { "Palette" } else { "Cmd" };
-    let pinned: Vec<(String, &'static str)> = vec![
-        (k(ActionId::CommandPalette), palette_label),
-        (k(ActionId::Help), "Help"),
-        (k(ActionId::Quit), "Quit"),
-    ];
+    let mut pinned: Vec<(String, &'static str)> = Vec::new();
+    if show_shift_layer {
+        pinned.push((kb.label_for(ActionId::Help), "Help"));
+    } else {
+        if app.keyboard_enhanced && has_shift_hints {
+            let shift_key = if area.width >= 100 { "Shift" } else { "⇧" };
+            pinned.push((shift_key.to_string(), "More"));
+        }
+        pinned.push((kb.label_for(ActionId::CommandPalette), palette_label));
+        pinned.push((kb.label_for(ActionId::Help), "Help"));
+        pinned.push((kb.label_for(ActionId::Quit), "Quit"));
+    }
 
-    let hints_line = pack_footer_hints(area.width as usize, &primary, &pinned);
+    let leading_badge = show_shift_layer.then_some(" ⇧ SHIFT ");
+    let hints_line = pack_footer_hints(area.width as usize, leading_badge, &primary, &pinned);
 
-    let lines = vec![
-        Line::from(vec![
-            Span::styled(" ● ", status_style),
-            Span::styled(&app.status.text, status_style),
-        ]),
-        hints_line,
-    ];
-
-    frame.render_widget(Paragraph::new(lines), area);
+    let [status_area, hints_area] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+    let status = Line::from(vec![
+        Span::styled(" ● ", status_style),
+        Span::styled(&app.status.text, status_style),
+    ]);
+    frame.render_widget(
+        Paragraph::new(status).wrap(Wrap { trim: false }),
+        status_area,
+    );
+    frame.render_widget(Paragraph::new(hints_line), hints_area);
 }
 
 /// Dynamically pack as many `(key, label)` hotkey badges as fit into `max_width`,
 /// always reserving room for `pinned` essentials (`Ctrl+P:Palette`, `?:Help`, `q:Quit`).
 fn pack_footer_hints(
     max_width: usize,
+    leading_badge: Option<&'static str>,
     primary: &[(String, &str)],
     pinned: &[(String, &str)],
 ) -> Line<'static> {
     let sep = if max_width >= 100 { "  " } else { " " };
     let sep_len = sep.len();
-    let item_width = |(k, lbl): &(String, &str)| k.chars().count() + 1 + lbl.chars().count();
+    let item_width = |(k, lbl): &(String, &str)| text::width(k) + 1 + text::width(lbl);
 
     let pinned_width: usize = pinned
         .iter()
@@ -245,7 +374,10 @@ fn pack_footer_hints(
         .sum();
 
     let mut chosen: Vec<(String, String)> = Vec::new();
-    let mut used = 1usize; // leading space
+    let mut used = match leading_badge {
+        Some(badge) => text::width(badge) + 1,
+        None => 1usize, // leading space
+    };
     let reserved_right = if pinned_width > 0 {
         pinned_width + sep_len
     } else {
@@ -270,8 +402,21 @@ fn pack_footer_hints(
         chosen.push((item.0.clone(), item.1.to_string()));
     }
 
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(chosen.len() * 3 + 1);
-    spans.push(Span::raw(" "));
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(chosen.len() * 3 + 2);
+    if let Some(badge) = leading_badge {
+        spans.push(Span::styled(
+            badge,
+            Style::default()
+                .fg(theme::bg_surface())
+                .bg(theme::accent_yellow())
+                .add_modifier(Modifier::BOLD),
+        ));
+        if !chosen.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+    } else {
+        spans.push(Span::raw(" "));
+    }
     for (idx, (key, label)) in chosen.into_iter().enumerate() {
         if idx > 0 {
             spans.push(Span::raw(sep));
@@ -287,6 +432,7 @@ mod tests {
     use super::*;
     use crate::app::{Modal, OverwriteGuardState};
     use crate::sftp::{FileEntry, TransferDirection};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -362,18 +508,21 @@ mod tests {
             "config.prod must be readable at 80x24:\n{files_text}"
         );
 
-        // Verify Help modal scrolls to expose bottom sections at 80x24.
-        app.modal = Modal::Help(20);
+        // Help starts with the current tab and scrolls down to the last section.
+        app.modal = Modal::Help(0);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let help_top = buffer_text(&terminal);
+        assert!(help_top.contains("[2] Files (this tab)"), "{help_top}");
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let help_bottom = buffer_text(&terminal);
-        assert!(
-            help_bottom.contains("Snippets"),
-            "scrolled Help modal at 80x24 must reach Snippets section:\n{help_bottom}"
-        );
+        assert!(help_bottom.contains("[4] Snippets"), "{help_bottom}");
+        assert!(help_bottom.contains("Scroll the output"), "{help_bottom}");
 
         // Verify OverwriteGuard modal with PROD warning renders cleanly at 80x24.
         app.modal = Modal::OverwriteGuard(OverwriteGuardState {
             direction: TransferDirection::Upload,
+            op: crate::sftp::TransferOp::Copy,
             items: vec![FileEntry {
                 name: "config.prod".into(),
                 path: "/tmp/config.prod".into(),
@@ -387,11 +536,14 @@ mod tests {
             }],
             conflicts: vec!["config.prod".into()],
             destination_label: "api-prod:/srv/app".into(),
-            is_prod_host: true,
+            protected_alias: Some("api-prod".into()),
+            typed: String::new(),
+            preserve: crate::sftp::PreserveAttrs::default(),
         });
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let guard_text = buffer_text(&terminal);
-        assert!(guard_text.contains("PROD"));
+        assert!(guard_text.contains("'api-prod' is a protected host"));
+        assert!(guard_text.contains("Type api-prod to confirm"));
         assert!(guard_text.contains("config.prod"));
 
         // Verify built-in MiniEditor renders cleanly in both modal and standalone fullscreen modes at 80x24.
@@ -415,6 +567,89 @@ mod tests {
         let standalone_text = buffer_text(&terminal);
         assert!(standalone_text.contains("Host api-prod"));
         assert!(!standalone_text.contains("[1] Hosts"));
+    }
+
+    #[test]
+    fn a_long_path_hides_nothing_of_the_editor_title() {
+        let mut ed = crate::editor::MiniEditor::from_bytes(
+            "config".into(),
+            crate::editor::EditorTarget::SshConfig(
+                format!("/var/{}/ssh_config", "long folder/".repeat(12)).into(),
+            ),
+            b"Host web\n",
+        )
+        .unwrap();
+        ed.word_wrap = true;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                editor_view::render_mini_editor_fullscreen(f, &mut ed);
+            })
+            .unwrap();
+        let text = buffer_text(&terminal);
+        for part in [
+            "Edit: SSH Config (/var",
+            "/ssh_config)",
+            "[SSH]",
+            "[WRAP]",
+            "Ln 1, Col 1",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_transfer_gauge_is_about_the_whole_directory() {
+        use crate::sftp::{FileTotal, TransferDirection, TransferProgress, TransferSize};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = dir.path().to_path_buf();
+        let mut shown = |size, copied, file: &str| {
+            app.sftp.transfer = Some(TransferProgress {
+                direction: TransferDirection::Download,
+                file_name: file.into(),
+                transferred: 3 << 20,
+                total: 4 << 20,
+                copied,
+                size,
+                bytes_per_sec: 100.0 * 1024.0 * 1024.0,
+                eta_secs: Some(3599),
+            });
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            buffer_text(&terminal)
+        };
+        let total = |files, bytes| FileTotal { files, bytes };
+        let long = "a-rather-long-file-name-that-cannot-fit-here.tar.gz";
+
+        // Widest case at 80 columns: nothing is cut, the current file is still told apart.
+        let known = TransferSize::Known(total(3456, 1023 << 20));
+        let text = shown(known, total(1234, 512 << 20), long);
+        for part in [
+            "Active Transfer (Ctrl+x to cancel)",
+            "↓ Download a-r",
+            "tar.gz (75%)",
+            "1234/3456 files — 512.0 MB / 1023.0 MB (50%)  •  100.0 MB/s  •  ETA 59m59s",
+        ] {
+            assert!(text.contains(part), "{part:?} missing:\n{text}");
+        }
+
+        let text = shown(TransferSize::Counting, total(12, 5 << 20), "a.txt");
+        assert!(text.contains("12 files — 5.0 MB"), "{text}");
+        assert!(text.contains("counting the rest…"), "{text}");
+
+        let text = shown(
+            TransferSize::Known(total(1, 4 << 20)),
+            total(0, 3 << 20),
+            "a.txt",
+        );
+        assert!(
+            text.contains("↓ Download a.txt — 3.0 MB / 4.0 MB (75%)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -560,5 +795,515 @@ mod tests {
             assert!(diag.contains("HOST KEY CHANGED"));
             assert!(diag.contains("SHA256:testfp"));
         }
+    }
+
+    #[test]
+    fn footer_switches_to_shift_layer_when_shift_is_held_and_shows_y_for_rsync() {
+        use crossterm::event::{KeyEventKind, ModifierKeyCode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.keyboard_enhanced = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+
+        // Hosts tab: normal layer hides Shift-only shortcuts and shows Shift:More.
+        app.active_tab = ActiveTab::Hosts;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let hosts_base = buffer_text(&terminal);
+        let footer = hosts_base.lines().last().unwrap();
+        assert!(footer.contains("Enter:SSH"), "footer: {footer}");
+        assert!(footer.contains("Shift:More"), "footer: {footer}");
+        assert!(!footer.contains("A:Attach"), "footer: {footer}");
+        assert!(!footer.contains("P:PingAll"), "footer: {footer}");
+
+        // Press LeftShift -> footer flips to Shift layer.
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::LeftShift),
+            KeyModifiers::SHIFT,
+            KeyEventKind::Press,
+        ));
+        assert!(app.shift_held);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let hosts_shift = buffer_text(&terminal);
+        let footer = hosts_shift.lines().last().unwrap();
+        assert!(footer.contains("⇧ SHIFT"), "footer: {footer}");
+        assert!(footer.contains("A:Attach"), "footer: {footer}");
+        assert!(footer.contains("S:Sess"), "footer: {footer}");
+        assert!(footer.contains("P:PingAll"), "footer: {footer}");
+        assert!(footer.contains("T:Theme"), "footer: {footer}");
+        assert!(!footer.contains("Enter:SSH"), "footer: {footer}");
+
+        // Holding RightShift too, then releasing LeftShift keeps Shift layer active.
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::RightShift),
+            KeyModifiers::SHIFT,
+            KeyEventKind::Press,
+        ));
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::LeftShift),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        assert!(app.shift_held);
+
+        // Inline search active suppresses the Shift layer flip while typing uppercase text.
+        app.search_active = true;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let footer = buffer_text(&terminal).lines().last().unwrap().to_string();
+        assert!(!footer.contains("⇧ SHIFT"), "footer: {footer}");
+        app.search_active = false;
+
+        // Releasing RightShift restores the normal layer.
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::RightShift),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        assert!(!app.shift_held);
+
+        // Dual-pane SFTP tab: y:Rsync is in the base layer; E:$ED / N:Dir / D:Diff are in Shift.
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.connecting = true;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let sftp_base = buffer_text(&terminal);
+        let footer = sftp_base.lines().last().unwrap();
+        assert!(footer.contains("y:Rsync"), "footer: {footer}");
+        assert!(footer.contains("Shift:More"), "footer: {footer}");
+        assert!(!footer.contains("D:Diff"), "footer: {footer}");
+        assert!(
+            sftp_base.contains("y rsync"),
+            "SFTP toolbar should show y rsync:\n{sftp_base}"
+        );
+
+        app.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::LeftShift),
+            KeyModifiers::SHIFT,
+            KeyEventKind::Press,
+        ));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let footer = buffer_text(&terminal).lines().last().unwrap().to_string();
+        assert!(footer.contains("⇧ SHIFT"), "footer: {footer}");
+        assert!(footer.contains("N:Dir"), "footer: {footer}");
+        assert!(footer.contains("D:Diff"), "footer: {footer}");
+        assert!(footer.contains("E:$ED"), "footer: {footer}");
+        assert!(!footer.contains("y:Rsync"), "footer: {footer}");
+
+        // Focus loss clears Shift cleanly.
+        app.clear_modifier_state();
+        assert!(!app.shift_held);
+
+        // Fallback when terminal does not support Kitty keyboard protocol: mixed bar, no Shift:More.
+        app.keyboard_enhanced = false;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let footer = buffer_text(&terminal).lines().last().unwrap().to_string();
+        assert!(footer.contains("y:Rsync"), "footer: {footer}");
+        assert!(footer.contains("N:Dir"), "footer: {footer}");
+        assert!(!footer.contains("Shift:More"), "footer: {footer}");
+    }
+
+    #[test]
+    fn local_dual_pane_toggles_navigates_diffs_and_prepares_local_rsync() {
+        let root = tempfile::tempdir().unwrap();
+        let left = root.path().join("left");
+        let right = root.path().join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("only-left.txt"), "left").unwrap();
+        std::fs::write(right.join("only-right.txt"), "right").unwrap();
+
+        let cfg = root.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = left.clone();
+        app.sftp.refresh_local().unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+
+        // Single-pane mode shows p:Dual in footer.
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let single = buffer_text(&terminal);
+        assert!(single.contains("Local Files:"), "{single}");
+        assert!(single.contains("p:Dual"), "{single}");
+
+        // Press 'p' to open local dual-pane initialized to the same directory.
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(app.sftp.is_local_dual_pane());
+        assert_eq!(app.sftp.right_local_dir, left);
+
+        // Move right pane to `right` and render.
+        app.sftp.right_local_dir = right.clone();
+        app.sftp.refresh_right_local().unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE));
+        assert!(app.sftp.diff_mode);
+
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let dual = buffer_text(&terminal);
+        assert!(dual.contains("Local (Left):"), "{dual}");
+        assert!(dual.contains("Local (Right):"), "{dual}");
+        assert!(dual.contains("only-left.txt"), "{dual}");
+        assert!(dual.contains("only-right.txt"), "{dual}");
+        assert!(dual.contains("p:1-Pane"), "{dual}");
+        assert!(dual.contains("y:Rsync"), "{dual}");
+
+        // Tab switches focus to the right local pane; pressing 'y' opens local RsyncConfirm.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.sftp.active_pane, crate::app::SftpPane::Remote);
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        let Modal::SyncConfirm(job) = &app.modal else {
+            panic!("expected SyncConfirm modal for local dual-pane rsync");
+        };
+        assert!(job.is_local());
+        assert!(job.preserve_permissions && job.preserve_timestamps);
+        assert_eq!(
+            job.direction,
+            crate::sftp::sync::SyncDirection::RemoteToLocal
+        );
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let modal_txt = buffer_text(&terminal);
+        assert!(
+            modal_txt.contains("Rsync Directory Sync (Local)"),
+            "{modal_txt}"
+        );
+        assert!(modal_txt.contains("Right → Left"), "{modal_txt}");
+        assert!(
+            modal_txt.contains("Preserve permissions (chmod)"),
+            "{modal_txt}"
+        );
+        assert!(
+            modal_txt.contains("Preserve timestamps (modified time)"),
+            "{modal_txt}"
+        );
+        assert!(modal_txt.contains("$ rsync -a "), "{modal_txt}");
+
+        // Toggling 'p' and 't' inside RsyncConfirm updates flags live (-a -> -rlt -> -rl).
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("$ rsync -rlt "));
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("$ rsync -rl "));
+
+        // Closing Rsync modal and pressing 'C' opens Copy Options modal (default preserve ON).
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        // Select the file entry (`only-right.txt`, index 1 after `..`).
+        app.sftp.remote_selected = app
+            .sftp
+            .visible_remote_entries()
+            .iter()
+            .position(|e| e.name == "only-right.txt")
+            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT));
+        assert!(matches!(app.modal, Modal::CopyOptions(_)));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let copy_txt = buffer_text(&terminal);
+        assert!(copy_txt.contains("Copy Options (← Copy)"), "{copy_txt}");
+        assert!(
+            copy_txt.contains("[x] p  Preserve permissions (chmod)"),
+            "{copy_txt}"
+        );
+        assert!(
+            copy_txt.contains("[x] t  Preserve timestamps (modified time)"),
+            "{copy_txt}"
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        let Modal::CopyOptions(state) = &app.modal else {
+            panic!("expected CopyOptions");
+        };
+        assert!(!state.preserve.permissions && !state.preserve.timestamps);
+
+        // Closing modal and pressing 'p' folds back to single pane.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(!app.sftp.is_local_dual_pane());
+        assert_eq!(app.sftp.active_pane, crate::app::SftpPane::Local);
+
+        // Config option `sftp.local_dual_pane = true` activates local dual-pane automatically.
+        let toml_cfg = crate::config::settings::parse_and_validate_str(
+            &root.path().join("config.toml"),
+            "[sftp]\nlocal_dual_pane = true\n",
+        )
+        .unwrap();
+        app.apply_validated_config(&toml_cfg);
+        assert!(app.sftp.is_local_dual_pane());
+    }
+
+    #[test]
+    fn lot1_goto_preselect_commander_actions_and_glob_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let left = root.path().join("left");
+        let right = root.path().join("right");
+        let sub = left.join("sub_folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.log"), "1").unwrap();
+        std::fs::write(left.join("b.log"), "2").unwrap();
+        std::fs::write(left.join("c.txt"), "3").unwrap();
+
+        let cfg = root.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = left.clone();
+        app.sftp.refresh_local().unwrap();
+
+        // 'g' opens pre-selected input; typing replaces all immediately (fast erase).
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        let Modal::Input(st) = &app.modal else {
+            panic!("expected Input modal");
+        };
+        assert!(st.selected_all);
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        let Modal::Input(st) = &app.modal else {
+            panic!("expected Input modal");
+        };
+        assert!(!st.selected_all);
+        assert_eq!(st.value, "/");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 'g' then Right arrow keeps pre-filled text and moves cursor to end for appending + Tab completes.
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let Modal::Input(st) = &app.modal else {
+            panic!("expected Input modal");
+        };
+        assert!(st.value.ends_with("/sub_folder/"), "got: {}", st.value);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // '+' glob selects *.log, '*' inverts, '-' unselects *.txt.
+        app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+        for ch in "*.log".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sftp.local_marked.len(), 2);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE));
+        // Now c.txt and sub_folder are marked (2 items), logs unmarked.
+        assert_eq!(app.sftp.local_marked.len(), 2);
+        assert!(
+            app.sftp
+                .local_marked
+                .contains(&left.join("c.txt").display().to_string())
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
+        for ch in "*.txt".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sftp.local_marked.len(), 1);
+
+        // Dual-pane: swap (Ctrl+u) and equalize (=).
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        app.sftp.right_local_dir = right.clone();
+        app.sftp.refresh_right_local().unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.sftp.local_dir, right);
+        assert_eq!(app.sftp.right_local_dir, left);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('='), KeyModifiers::NONE));
+        assert_eq!(app.sftp.right_local_dir, right);
+    }
+
+    #[test]
+    fn lot2_preview_boost_dir_size_and_file_diff_render_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        let left = root.path().join("left");
+        let right = root.path().join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let left_file = left.join("app.toml");
+        let right_file = right.join("app.toml");
+        std::fs::write(&left_file, "[server]\nport = 8080\nhost = \"localhost\"\n").unwrap();
+        std::fs::write(
+            &right_file,
+            "[server]\nport = 9090\nhost = \"localhost\"\nworkers = 4\n",
+        )
+        .unwrap();
+
+        let cfg = root.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = left.clone();
+        app.sftp.refresh_local().unwrap();
+        app.sftp.local_selected = app
+            .sftp
+            .visible_local_entries()
+            .iter()
+            .position(|e| e.name == "app.toml")
+            .unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+
+        // Open Preview ('v'): syntax badge [TOML], search '/', toggle hex 'h', follow 'f'.
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let preview_txt = buffer_text(&terminal);
+        assert!(preview_txt.contains("[TOML]"), "{preview_txt}");
+        assert!(preview_txt.contains("port = 8080"), "{preview_txt}");
+
+        // Search inside preview.
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "port".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("[1/1]"));
+
+        // Toggle hex mode.
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("[HEX]"));
+
+        // Toggle back to text and enable Follow mode ('f').
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("[FOLLOW ●]"));
+
+        // Append to file and verify follow picks it up.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&left_file)
+                .unwrap();
+            writeln!(f, "appended = true").unwrap();
+        }
+        if let Modal::FilePreview(p) = &mut app.modal {
+            p.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        }
+        app.on_tick();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("appended = true"));
+
+        // Close preview (first Esc clears search, second closes modal).
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+
+        // Open dual-pane and run File Diff ('F').
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        app.sftp.right_local_dir = right.clone();
+        app.sftp.refresh_right_local().unwrap();
+        app.sftp.remote_selected = app
+            .sftp
+            .visible_remote_entries()
+            .iter()
+            .position(|e| e.name == "app.toml")
+            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+        assert!(matches!(app.modal, Modal::FileDiff(_)));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let diff_txt = buffer_text(&terminal);
+        assert!(diff_txt.contains("File Diff:"), "{diff_txt}");
+        assert!(diff_txt.contains("[Unified"), "{diff_txt}");
+        assert!(diff_txt.contains("port = 8080"), "{diff_txt}");
+        assert!(diff_txt.contains("port = 9090"), "{diff_txt}");
+
+        // Toggle side-by-side ('s').
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("[Side-by-Side"));
+    }
+
+    #[test]
+    fn lot3_find_modal_panelization_jump_and_esc_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("etc").join("nginx");
+        std::fs::create_dir_all(&nested).unwrap();
+        let target_file = nested.join("api.conf");
+        std::fs::write(&target_file, "proxy_pass http://127.0.0.1:8080;\n").unwrap();
+
+        let cfg = root.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = root.path().to_path_buf();
+        app.sftp.refresh_local().unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+
+        // Press 'f' to open Find / Panelize modal.
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::Find(_)));
+        for ch in "*.conf".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let modal_txt = buffer_text(&terminal);
+        assert!(modal_txt.contains("Find / Panelize (Local)"), "{modal_txt}");
+        assert!(modal_txt.contains("*.conf"), "{modal_txt}");
+
+        // Close modal and simulate async FindFinished result into the active pane.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let entries = crate::sftp::find::local_find(
+            root.path(),
+            &crate::sftp::find::FindQuery {
+                name_glob: "*.conf".into(),
+                ..Default::default()
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        app.handle_async_event(crate::app::AppEvent::FindFinished {
+            pane: crate::app::SftpPane::Local,
+            label: "*.conf".into(),
+            result: Ok(entries),
+        });
+        assert!(app.sftp.local_panelized.is_some());
+
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let panel_txt = buffer_text(&terminal);
+        assert!(
+            panel_txt.contains("[FIND: *.conf (1) — Esc:exit]"),
+            "{panel_txt}"
+        );
+        assert!(panel_txt.contains("etc/nginx/api.conf"), "{panel_txt}");
+
+        // Pressing Enter on a panelized file jumps straight to its parent directory & selects it.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.sftp.local_panelized.is_none());
+        assert_eq!(app.sftp.local_dir, nested);
+        assert_eq!(
+            app.sftp.selected_local().map(|e| e.name.as_str()),
+            Some("api.conf")
+        );
+
+        // Re-panelize and verify Esc exits panelized view cleanly.
+        let entries2 = crate::sftp::find::local_find(
+            root.path(),
+            &crate::sftp::find::FindQuery {
+                name_glob: "*.conf".into(),
+                ..Default::default()
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        app.handle_async_event(crate::app::AppEvent::FindFinished {
+            pane: crate::app::SftpPane::Local,
+            label: "*.conf".into(),
+            result: Ok(entries2),
+        });
+        assert!(app.sftp.local_panelized.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.sftp.local_panelized.is_none());
+        assert_eq!(app.active_tab, ActiveTab::Sftp);
     }
 }

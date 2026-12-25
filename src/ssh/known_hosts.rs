@@ -1,9 +1,10 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use chrono::Local;
+
+use crate::fsutil::{WriteMode, atomic_write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostKeyFailureKind {
@@ -208,21 +209,7 @@ pub fn remove_known_hosts_entry_safely(diag: &HostKeyDiagnostic) -> anyhow::Resu
         updated.push('\n');
     }
 
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".ethyr-kh-")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tmp
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    tmp.write_all(updated.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .map_err(|e| anyhow::anyhow!("Failed to replace {}: {}", path.display(), e.error))?;
+    atomic_write(path, updated.as_bytes(), WriteMode::Force(0o600))?;
 
     Ok(backup_path)
 }

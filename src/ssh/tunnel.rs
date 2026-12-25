@@ -9,10 +9,13 @@ use anyhow::{Context, bail};
 use chrono::{DateTime, Local};
 use tempfile::TempPath;
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
-use crate::config::parser::{resolve_include_pattern, split_directive, split_inline_comment};
+use crate::config::parser::{
+    read_config, resolve_include_pattern, split_directive, split_inline_comment,
+};
 use crate::config::{ForwardRule, default_ssh_config_path};
+use crate::ssh::background_ssh;
 use crate::ssh::options::HostKeyPolicy;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -112,7 +115,7 @@ impl TunnelManager {
             .unwrap_or_else(default_ssh_config_path);
         let sanitized_config = build_sanitized_tunnel_config(&source_cfg)?;
 
-        let mut cmd = Command::new("ssh");
+        let mut cmd = background_ssh();
         if let Some(tmp) = &sanitized_config {
             cmd.arg("-F").arg(tmp);
         } else if let Some(cfg) = &self.config_path {
@@ -251,6 +254,17 @@ impl TunnelManager {
         self.processes.len()
     }
 
+    /// `host (forward spec)` of each running tunnel, sorted.
+    pub fn active_labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = self
+            .processes
+            .keys()
+            .map(|key| format!("{} ({})", key.host_alias, key.rule.spec))
+            .collect();
+        labels.sort();
+        labels
+    }
+
     pub fn active_count_for_host(&self, alias: &str) -> usize {
         self.processes
             .keys()
@@ -318,7 +332,7 @@ pub(crate) fn build_sanitized_tunnel_config(
     }
 
     let mut visited = HashSet::new();
-    let mut out = String::new();
+    let mut out = Vec::new();
     sanitize_config_recursive(source_config, &mut visited, &mut out);
 
     let mut tmp = tempfile::Builder::new()
@@ -333,19 +347,19 @@ pub(crate) fn build_sanitized_tunnel_config(
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600));
     }
-    tmp.write_all(out.as_bytes())
+    tmp.write_all(&out)
         .context("Failed to write sanitized SSH config for tunnel")?;
     tmp.flush()?;
     // Closed: on Windows, ssh cannot read a file that is still open here.
     Ok(Some(tmp.into_temp_path()))
 }
 
-fn sanitize_config_recursive(path: &Path, visited: &mut HashSet<PathBuf>, out: &mut String) {
+fn sanitize_config_recursive(path: &Path, visited: &mut HashSet<PathBuf>, out: &mut Vec<u8>) {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !visited.insert(canonical) {
         return;
     }
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok((encoding, raw)) = read_config(path) else {
         return;
     };
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -367,8 +381,9 @@ fn sanitize_config_recursive(path: &Path, visited: &mut HashSet<PathBuf>, out: &
                 continue;
             }
         }
-        out.push_str(line);
-        out.push('\n');
+        // Always possible: this text was decoded from the same encoding.
+        out.extend(encoding.encode(line).unwrap_or_default());
+        out.push(b'\n');
     }
 }
 

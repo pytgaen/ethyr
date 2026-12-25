@@ -90,6 +90,10 @@ pub fn strip_user_prefix(ssh_target: &str) -> &str {
         .unwrap_or(ssh_target)
 }
 
+/// For the connections Ethyr opens for itself. Otherwise `ssh` also opens every `LocalForward` and
+/// `RemoteForward` of the host, and takes the ports its tunnels need.
+pub const NO_FORWARDS: [&str; 2] = ["-o", "ClearAllForwardings=yes"];
+
 /// Inspect OpenSSH stderr for host-key verification errors and return a concise,
 /// actionable diagnostic message when relevant.
 pub fn enrich_host_key_error(stderr: &str, ssh_target: &str, policy: HostKeyPolicy) -> String {
@@ -117,6 +121,7 @@ pub fn prompt_accept_host_key(config_path: Option<&Path>, ssh_target: &str) -> a
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    cmd.args(NO_FORWARDS);
     cmd.args([
         "-T",
         "-o",
@@ -231,6 +236,7 @@ pub async fn probe_host_validation(
         cmd.arg("-F").arg(cfg);
     }
     let timeout_opt = format!("ConnectTimeout={connect_timeout_secs}");
+    cmd.args(NO_FORWARDS);
     cmd.args([
         "-T",
         "-o",
