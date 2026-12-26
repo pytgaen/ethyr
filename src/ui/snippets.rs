@@ -18,6 +18,7 @@ pub fn render_snippets(frame: &mut Frame, area: Rect, app: &mut App) {
         ])
         .split(area);
 
+    app.ui_rects.snippets_scope_bar = outer[0];
     render_target_bar(frame, outer[0], app);
 
     let split = Layout::default()

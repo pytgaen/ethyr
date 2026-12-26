@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table, Table
 
 use crate::actions::ActionId;
 use crate::app::{App, SftpPane};
+use crate::git::{GitFileBadge, GitRadar};
 use crate::sftp::sync::{DiffStatus, PaneDiffSummary, compute_pane_diff};
 use crate::sftp::sync_run::SyncState;
 use crate::sftp::{
@@ -107,8 +108,20 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             String::new()
         };
-        let local_badge_full = format!("{local_sel_badge}{local_whale_badge}");
-        let remote_badge_full = format!("{remote_sel_badge}{remote_whale_badge}");
+        let local_git_badge = app
+            .sftp
+            .local_git
+            .as_ref()
+            .map(GitRadar::pane_badge)
+            .unwrap_or_default();
+        let remote_git_badge = app
+            .sftp
+            .remote_git
+            .as_ref()
+            .map(GitRadar::pane_badge)
+            .unwrap_or_default();
+        let local_badge_full = format!("{local_git_badge}{local_sel_badge}{local_whale_badge}");
+        let remote_badge_full = format!("{remote_git_badge}{remote_sel_badge}{remote_whale_badge}");
 
         let remote_title = if let Some(pv) = &app.sftp.remote_panelized {
             let prefix = if local_dual {
@@ -188,6 +201,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         &app.sftp.local_dir_sizes,
                         &app.sftp.dir_size_pending,
                         diff_summary.as_ref().map(|d| &d.local),
+                        app.sftp.local_git.as_ref(),
                         app.sftp.whale_mode,
                         app.sftp.local_selected,
                         true,
@@ -208,6 +222,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         &app.sftp.remote_dir_sizes,
                         &app.sftp.dir_size_pending,
                         diff_summary.as_ref().map(|d| &d.remote),
+                        app.sftp.remote_git.as_ref(),
                         app.sftp.whale_mode,
                         app.sftp.remote_selected,
                         true,
@@ -254,6 +269,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 &app.sftp.local_dir_sizes,
                 &app.sftp.dir_size_pending,
                 diff_summary.as_ref().map(|d| &d.local),
+                app.sftp.local_git.as_ref(),
                 app.sftp.whale_mode,
                 app.sftp.local_selected,
                 app.sftp.active_pane == SftpPane::Local,
@@ -270,6 +286,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 &app.sftp.remote_dir_sizes,
                 &app.sftp.dir_size_pending,
                 diff_summary.as_ref().map(|d| &d.remote),
+                app.sftp.remote_git.as_ref(),
                 app.sftp.whale_mode,
                 app.sftp.remote_selected,
                 app.sftp.active_pane == SftpPane::Remote,
@@ -296,7 +313,13 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             String::new()
         };
-        let badge_full = format!("{local_sel_badge}{whale_badge}");
+        let local_git_badge = app
+            .sftp
+            .local_git
+            .as_ref()
+            .map(GitRadar::pane_badge)
+            .unwrap_or_default();
+        let badge_full = format!("{local_git_badge}{local_sel_badge}{whale_badge}");
         let local_title = if let Some(pv) = &app.sftp.local_panelized {
             panelized_title(" Local Files ", pv, &badge_full, chunks[1].width)
         } else {
@@ -317,6 +340,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
             &app.sftp.local_dir_sizes,
             &app.sftp.dir_size_pending,
             None,
+            app.sftp.local_git.as_ref(),
             app.sftp.whale_mode,
             app.sftp.local_selected,
             true,
@@ -542,6 +566,7 @@ fn render_pane(
     dir_sizes: &HashMap<String, u64>,
     dir_size_pending: &HashSet<String>,
     diff_map: Option<&HashMap<String, DiffStatus>>,
+    git: Option<&GitRadar>,
     whale_mode: bool,
     selected: usize,
     active: bool,
@@ -615,6 +640,11 @@ fn render_pane(
             let is_marked = !e.is_parent && marked.contains(&e.path);
             let is_staged = !e.is_parent && staged.contains(&e.path);
             let diff_status = diff_map.and_then(|m| m.get(&e.path).copied());
+            let git_badge = if e.is_parent {
+                None
+            } else {
+                git.and_then(|g| g.badge_for_path(&e.path))
+            };
 
             let mark_cell = if is_marked {
                 Cell::from("✓").style(
@@ -637,6 +667,21 @@ fn render_pane(
                     DiffStatus::Same => theme::border_inactive(),
                 };
                 Cell::from(ds.symbol()).style(Style::default().fg(col))
+            } else if let Some(gb) = git_badge {
+                let col = match gb {
+                    GitFileBadge::Modified | GitFileBadge::DirDirty => theme::accent_yellow(),
+                    GitFileBadge::Added => theme::accent_green(),
+                    GitFileBadge::Untracked => theme::accent_teal(),
+                    GitFileBadge::Deleted | GitFileBadge::Conflicted => theme::accent_red(),
+                    GitFileBadge::Renamed => theme::accent_mauve(),
+                };
+                Cell::from(gb.symbol()).style(Style::default().fg(col).add_modifier(
+                    if gb == GitFileBadge::DirDirty {
+                        Modifier::empty()
+                    } else {
+                        Modifier::BOLD
+                    },
+                ))
             } else {
                 Cell::from(" ")
             };

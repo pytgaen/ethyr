@@ -28,6 +28,10 @@ use crate::editor::{
     EditConflict, EditorCommand, EditorTarget, MAX_EDITOR_BYTES, MiniEditor, SyntaxKind,
 };
 use crate::fsutil::{WriteMode, atomic_write, parent_dir};
+use crate::git::{
+    self, GitBranchInfo, GitDirtyFile, GitRadar, GitRefDiffSummary, GitTagInfo, GitTarget,
+    GitTowerBundle, GitWorktreeInfo, RefChangesPayload,
+};
 use crate::sftp::client::{
     EditSave, PREVIEW_MAX_BYTES, RemoteSftpClient, TransferBatch, remote_dir_sizes,
 };
@@ -57,6 +61,7 @@ use crate::ssh::tmux::{self, RemoteTmuxSession};
 use crate::ssh::tunnel::{TunnelEntry, TunnelKey, TunnelManager};
 use crate::text_encoding::TextEncoding;
 use crate::ui::editor_view::EditorLayoutRect;
+use crate::ui::git_tower::GitTowerLayoutRect;
 use crate::ui::theme::ThemeName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +361,29 @@ pub enum AppEvent {
         pane: SftpPane,
         label: String,
         result: Result<(Vec<FileEntry>, bool), String>,
+    },
+    GitRadarLoaded {
+        pane: SftpPane,
+        dir: String,
+        radar: Option<GitRadar>,
+    },
+    GitDiffLoaded {
+        result: Result<FileDiffState, String>,
+    },
+    GitActionFinished {
+        pane: SftpPane,
+        message: String,
+        result: Result<(), String>,
+    },
+    GitTowerBundleLoaded {
+        pane: SftpPane,
+        result: Result<GitTowerBundle, String>,
+    },
+    GitRefChangesLoaded {
+        request_id: u64,
+        label: String,
+        right_ref: String,
+        result: Result<RefChangesPayload, String>,
     },
 }
 
@@ -823,6 +851,42 @@ pub enum DeleteAction {
         command: String,
         ctx: FileActionContext,
     },
+    GitRevertFile {
+        pane: SftpPane,
+        target: GitTarget,
+        rel_path: String,
+        abs_path: String,
+        is_untracked: bool,
+    },
+    GitCheckoutBranch {
+        pane: SftpPane,
+        target: GitTarget,
+        branch: String,
+    },
+    GitDeleteBranch {
+        pane: SftpPane,
+        target: GitTarget,
+        branch: String,
+        force: bool,
+    },
+    GitRemoveWorktree {
+        pane: SftpPane,
+        target: GitTarget,
+        wt_path: String,
+        force: bool,
+    },
+    GitDeleteCheckpoint {
+        pane: SftpPane,
+        target: GitTarget,
+        full_ref: String,
+        name: String,
+    },
+    GitRestoreFileFromRef {
+        pane: SftpPane,
+        target: GitTarget,
+        git_ref: String,
+        rel_path: String,
+    },
     ProtectedMove {
         direction: TransferDirection,
         items: Vec<FileEntry>,
@@ -890,6 +954,11 @@ pub enum InputAction {
     },
     SelectPattern,
     UnselectPattern,
+    GitCreateBranch {
+        pane: SftpPane,
+        target: GitTarget,
+        start_point: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1048,6 +1117,365 @@ pub struct StagingModalState {
     pub selected: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitTowerTab {
+    Graph,
+    Branches,
+    Worktrees,
+    Tags,
+    Dirty,
+}
+
+impl GitTowerTab {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Graph => Self::Branches,
+            Self::Branches => Self::Worktrees,
+            Self::Worktrees => Self::Tags,
+            Self::Tags => Self::Dirty,
+            Self::Dirty => Self::Graph,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Graph => Self::Dirty,
+            Self::Branches => Self::Graph,
+            Self::Worktrees => Self::Branches,
+            Self::Tags => Self::Worktrees,
+            Self::Dirty => Self::Tags,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Graph => "Graph",
+            Self::Branches => "Branches",
+            Self::Worktrees => "Worktrees",
+            Self::Tags => "Tags/CP",
+            Self::Dirty => "Dirty",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitTowerFocus {
+    Left,
+    Files,
+}
+
+#[derive(Debug, Clone)]
+pub struct GitTowerState {
+    pub pane: SftpPane,
+    pub target: GitTarget,
+    pub radar: GitRadar,
+    pub bundle: GitTowerBundle,
+    pub tab: GitTowerTab,
+    pub focus: GitTowerFocus,
+    pub selected: usize,
+    pub file_selected: usize,
+    pub filter: String,
+    pub filter_active: bool,
+    pub graph_all_branches: bool,
+    pub base_ref: Option<String>,
+    pub ref_diff: GitRefDiffSummary,
+    pub diff_request_id: u64,
+    pub loading: bool,
+}
+
+impl GitTowerState {
+    pub fn visible_graph_indices(&self) -> Vec<usize> {
+        let q = self.filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (0..self.bundle.graph.len()).collect();
+        }
+        self.bundle
+            .graph
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| {
+                g.sha.is_some()
+                    && (g.subject.to_ascii_lowercase().contains(&q)
+                        || g.decorations.to_ascii_lowercase().contains(&q)
+                        || g.author.to_ascii_lowercase().contains(&q)
+                        || g.sha
+                            .as_deref()
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                        || g.worktree_hint
+                            .as_deref()
+                            .is_some_and(|w| w.to_ascii_lowercase().contains(&q)))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn visible_branch_indices(&self) -> Vec<usize> {
+        let q = self.filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (0..self.bundle.branches.len()).collect();
+        }
+        self.bundle
+            .branches
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.name.to_ascii_lowercase().contains(&q)
+                    || b.subject.to_ascii_lowercase().contains(&q)
+                    || b.sha.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn visible_worktree_indices(&self) -> Vec<usize> {
+        let q = self.filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (0..self.bundle.worktrees.len()).collect();
+        }
+        self.bundle
+            .worktrees
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                w.branch.to_ascii_lowercase().contains(&q)
+                    || w.path.to_ascii_lowercase().contains(&q)
+                    || w.head_short.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn visible_tag_indices(&self) -> Vec<usize> {
+        let q = self.filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (0..self.bundle.tags.len()).collect();
+        }
+        self.bundle
+            .tags
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.name.to_ascii_lowercase().contains(&q)
+                    || t.subject.to_ascii_lowercase().contains(&q)
+                    || t.sha.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn visible_dirty_indices(&self) -> Vec<usize> {
+        let q = self.filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (0..self.radar.dirty_files.len()).collect();
+        }
+        self.radar
+            .dirty_files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.rel_path.to_ascii_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn selected_branch(&self) -> Option<&GitBranchInfo> {
+        let vis = self.visible_branch_indices();
+        let idx = *vis.get(self.selected)?;
+        self.bundle.branches.get(idx)
+    }
+
+    pub fn selected_worktree(&self) -> Option<&GitWorktreeInfo> {
+        let vis = self.visible_worktree_indices();
+        let idx = *vis.get(self.selected)?;
+        self.bundle.worktrees.get(idx)
+    }
+
+    pub fn selected_tag(&self) -> Option<&GitTagInfo> {
+        let vis = self.visible_tag_indices();
+        let idx = *vis.get(self.selected)?;
+        self.bundle.tags.get(idx)
+    }
+
+    pub fn selected_dirty(&self) -> Option<&GitDirtyFile> {
+        let vis = self.visible_dirty_indices();
+        let idx = *vis.get(self.selected)?;
+        self.radar.dirty_files.get(idx)
+    }
+
+    pub fn list_len(&self) -> usize {
+        match self.tab {
+            GitTowerTab::Graph => self.visible_graph_indices().len(),
+            GitTowerTab::Branches => self.visible_branch_indices().len(),
+            GitTowerTab::Worktrees => self.visible_worktree_indices().len(),
+            GitTowerTab::Tags => self.visible_tag_indices().len(),
+            GitTowerTab::Dirty => self.visible_dirty_indices().len(),
+        }
+    }
+
+    pub fn clamp_selection(&mut self) {
+        let len = self.list_len();
+        if self.selected >= len {
+            self.selected = len.saturating_sub(1);
+        }
+        if self.tab == GitTowerTab::Graph {
+            let vis = self.visible_graph_indices();
+            if !vis.is_empty()
+                && vis
+                    .get(self.selected)
+                    .and_then(|&i| self.bundle.graph.get(i))
+                    .is_some_and(|e| e.sha.is_none())
+                && let Some(pos) = vis
+                    .iter()
+                    .position(|&i| self.bundle.graph.get(i).is_some_and(|e| e.sha.is_some()))
+            {
+                self.selected = pos;
+            }
+        }
+        let flen = self.ref_diff.files.len();
+        if self.file_selected >= flen {
+            self.file_selected = flen.saturating_sub(1);
+        }
+        if self.tab == GitTowerTab::Dirty {
+            self.focus = GitTowerFocus::Left;
+        }
+    }
+
+    pub fn move_selection(&mut self, forward: bool) {
+        let len = self.list_len();
+        if len == 0 {
+            return;
+        }
+        if self.tab == GitTowerTab::Graph {
+            let vis = self.visible_graph_indices();
+            for step in 1..=len {
+                let candidate = if forward {
+                    (self.selected + step) % len
+                } else {
+                    (self.selected + len - step) % len
+                };
+                if vis
+                    .get(candidate)
+                    .and_then(|&i| self.bundle.graph.get(i))
+                    .is_some_and(|e| e.sha.is_some())
+                {
+                    self.selected = candidate;
+                    return;
+                }
+            }
+        } else if forward {
+            self.selected = (self.selected + 1) % len;
+        } else {
+            self.selected = (self.selected + len - 1) % len;
+        }
+    }
+
+    /// Reference name (SHA, branch, worktree ref, tag, or checkpoint ref) currently selected.
+    pub fn selected_ref_name(&self) -> Option<String> {
+        match self.tab {
+            GitTowerTab::Graph => {
+                let vis = self.visible_graph_indices();
+                let idx = *vis.get(self.selected)?;
+                self.bundle.graph.get(idx).and_then(|e| e.sha.clone())
+            }
+            GitTowerTab::Branches => self.selected_branch().map(|b| b.name.clone()),
+            GitTowerTab::Worktrees => self.selected_worktree().map(|w| {
+                if w.is_detached || w.is_bare || w.branch.starts_with('@') {
+                    w.head_short.clone()
+                } else {
+                    w.branch.clone()
+                }
+            }),
+            GitTowerTab::Tags => self.selected_tag().map(|t| {
+                if t.is_checkpoint {
+                    t.full_ref.clone()
+                } else {
+                    t.name.clone()
+                }
+            }),
+            GitTowerTab::Dirty => None,
+        }
+    }
+
+    /// Compute `(left_ref, right_ref, display_label, is_single_commit)` for the bottom inspector.
+    pub fn comparison_spec(&self) -> Option<(String, String, String, bool)> {
+        if let Some(base) = &self.base_ref {
+            let target = self.selected_ref_name()?;
+            return Some((
+                base.clone(),
+                target.clone(),
+                format!("{base}..{target}"),
+                false,
+            ));
+        }
+        match self.tab {
+            GitTowerTab::Graph => {
+                let sha = self.selected_ref_name()?;
+                Some((
+                    format!("{sha}^"),
+                    sha.clone(),
+                    format!("commit {sha}"),
+                    true,
+                ))
+            }
+            GitTowerTab::Branches => {
+                let br = self.selected_branch()?;
+                if br.is_current {
+                    Some((
+                        "HEAD^".to_string(),
+                        "HEAD".to_string(),
+                        format!("{} (HEAD^..HEAD)", br.name),
+                        true,
+                    ))
+                } else {
+                    Some((
+                        "HEAD".to_string(),
+                        br.name.clone(),
+                        format!("HEAD..{}", br.name),
+                        false,
+                    ))
+                }
+            }
+            GitTowerTab::Worktrees => {
+                let wt = self.selected_worktree()?;
+                let wt_ref = if wt.is_detached || wt.is_bare || wt.branch.starts_with('@') {
+                    wt.head_short.clone()
+                } else {
+                    wt.branch.clone()
+                };
+                if wt.is_current {
+                    Some((
+                        "HEAD^".to_string(),
+                        "HEAD".to_string(),
+                        format!("wt:{} (HEAD^..HEAD)", wt.branch),
+                        true,
+                    ))
+                } else {
+                    Some((
+                        "HEAD".to_string(),
+                        wt_ref,
+                        format!("HEAD..wt:{}", wt.branch),
+                        false,
+                    ))
+                }
+            }
+            GitTowerTab::Tags => {
+                let tag = self.selected_tag()?;
+                let left = if tag.is_checkpoint {
+                    tag.full_ref.clone()
+                } else {
+                    tag.name.clone()
+                };
+                Some((
+                    left,
+                    "HEAD".to_string(),
+                    format!("{}..HEAD", tag.name),
+                    false,
+                ))
+            }
+            GitTowerTab::Dirty => None,
+        }
+    }
+}
+
 pub enum Modal {
     None,
     Help(usize),
@@ -1065,6 +1493,7 @@ pub enum Modal {
     FileDiff(FileDiffState),
     Find(FindModalState),
     Staging(StagingModalState),
+    GitTower(Box<GitTowerState>),
     FileActionPicker(FileActionPickerState),
     ActionOutput(ActionOutputState),
     SnippetForm(SnippetFormState),
@@ -1135,6 +1564,10 @@ pub struct SftpState {
     pub local_panelized: Option<PanelizedView>,
     pub remote_panelized: Option<PanelizedView>,
     pub find_cancel: Option<Arc<AtomicBool>>,
+    pub local_git: Option<GitRadar>,
+    pub remote_git: Option<GitRadar>,
+    pub local_git_dir: Option<String>,
+    pub remote_git_dir: Option<String>,
     pub local_dir: PathBuf,
     pub right_local_dir: PathBuf,
     pub local_entries: Vec<FileEntry>,
@@ -1189,6 +1622,10 @@ impl SftpState {
             local_panelized: None,
             remote_panelized: None,
             find_cancel: None,
+            local_git: None,
+            remote_git: None,
+            local_git_dir: None,
+            remote_git_dir: None,
             right_local_dir: local_dir.clone(),
             local_dir,
             local_entries,
@@ -1260,7 +1697,12 @@ impl SftpState {
             .as_ref()
             .map(|p| p.entries.as_slice())
             .unwrap_or(&self.local_entries);
-        filter_entries(src, &self.local_filter, &self.local_dir_sizes)
+        filter_entries(
+            src,
+            &self.local_filter,
+            &self.local_dir_sizes,
+            self.local_git.as_ref(),
+        )
     }
 
     pub fn visible_remote_entries(&self) -> Vec<&FileEntry> {
@@ -1269,7 +1711,12 @@ impl SftpState {
             .as_ref()
             .map(|p| p.entries.as_slice())
             .unwrap_or(&self.remote_entries);
-        filter_entries(src, &self.remote_filter, &self.remote_dir_sizes)
+        filter_entries(
+            src,
+            &self.remote_filter,
+            &self.remote_dir_sizes,
+            self.remote_git.as_ref(),
+        )
     }
 
     pub fn has_remote(&self) -> bool {
@@ -1447,6 +1894,7 @@ fn filter_entries<'a>(
     entries: &'a [FileEntry],
     query: &str,
     dir_sizes: &HashMap<String, u64>,
+    git: Option<&GitRadar>,
 ) -> Vec<&'a FileEntry> {
     let q = query.trim();
     if q.is_empty() {
@@ -1454,6 +1902,7 @@ fn filter_entries<'a>(
     }
     let mut dirs_only = false;
     let mut files_only = false;
+    let mut git_filter: Option<String> = None;
     let mut size_filters: Vec<(bool, u64)> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
     let mut fuzzy_parts: Vec<&str> = Vec::new();
@@ -1463,6 +1912,13 @@ fn filter_entries<'a>(
             dirs_only = true;
         } else if tok.eq_ignore_ascii_case("f:") || tok.eq_ignore_ascii_case("type:f") {
             files_only = true;
+        } else if let Some(rest) = tok
+            .strip_prefix("g:")
+            .or_else(|| tok.strip_prefix("G:"))
+            .or_else(|| tok.strip_prefix("git:"))
+            .or_else(|| tok.strip_prefix("GIT:"))
+        {
+            git_filter = Some(rest.to_ascii_lowercase());
         } else if let Some(sf) = parse_size_filter_token(tok) {
             size_filters.push(sf);
         } else if let Some(ex) = tok.strip_prefix('!')
@@ -1488,6 +1944,12 @@ fn filter_entries<'a>(
             }
             if files_only && e.is_dir {
                 return None;
+            }
+            if let Some(ref gf) = git_filter {
+                let badge = git.and_then(|g| g.badge_for_path(&e.path))?;
+                if !badge.matches_filter(gf) {
+                    return None;
+                }
             }
             let sz = effective_entry_size(e, dir_sizes);
             for &(is_gt, thresh) in &size_filters {
@@ -1537,10 +1999,12 @@ pub struct UiRects {
     pub sftp_remote_offset: usize,
     pub tunnels_table: Rect,
     pub tunnels_offset: usize,
+    pub snippets_scope_bar: Rect,
     pub snippets_list: Rect,
     pub snippets_list_offset: usize,
     pub snippets_output: Rect,
     pub editor: EditorLayoutRect,
+    pub git_tower: GitTowerLayoutRect,
     /// Parts of the open dialog that do the same as a key when clicked.
     pub buttons: Vec<Button>,
 }
@@ -1563,6 +2027,20 @@ impl UiRects {
             return None;
         }
         let body_start = rect.y.saturating_add(2); // top border + table header
+        let body_end = rect.y.saturating_add(rect.height.saturating_sub(1)); // bottom border
+        if row >= body_start && row < body_end {
+            Some((row - body_start) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Convert a click inside a bordered list without a header row (1 top border) to a visible row index.
+    pub fn bordered_list_row(rect: Rect, col: u16, row: u16) -> Option<usize> {
+        if !Self::contains(rect, col, row) {
+            return None;
+        }
+        let body_start = rect.y.saturating_add(1); // top border only
         let body_end = rect.y.saturating_add(rect.height.saturating_sub(1)); // bottom border
         if row >= body_start && row < body_end {
             Some((row - body_start) as usize)
@@ -1637,6 +2115,7 @@ pub struct App {
 
     // Overlays & status
     pub modal: Modal,
+    pub git_tower_return: Option<Box<GitTowerState>>,
     pub status: StatusMessage,
     pub pending_suspend: Option<PendingSuspend>,
     /// Edited files currently being written to a host.
@@ -1758,6 +2237,7 @@ impl App {
             snippet_results: Vec::new(),
             snippet_output_scroll: 0,
             modal: Modal::None,
+            git_tower_return: None,
             status: StatusMessage {
                 level: StatusLevel::Info,
                 text: status_text,
@@ -2268,6 +2748,9 @@ impl App {
             ));
         }
         self.poll_preview_follow();
+        if self.active_tab == ActiveTab::Sftp {
+            self.ensure_git_radar_current();
+        }
     }
 
     fn poll_preview_follow(&mut self) {
@@ -2885,6 +3368,127 @@ impl App {
                     Err(err) => self.set_error(err),
                 }
             }
+            AppEvent::GitRadarLoaded { pane, dir, radar } => {
+                let current_dir = match pane {
+                    SftpPane::Local => self.sftp.local_dir.to_string_lossy().into_owned(),
+                    SftpPane::Remote if self.sftp.is_local_dual_pane() => {
+                        self.sftp.right_local_dir.to_string_lossy().into_owned()
+                    }
+                    SftpPane::Remote => self.sftp.remote_dir.clone(),
+                };
+                if current_dir != dir {
+                    return;
+                }
+                match pane {
+                    SftpPane::Local => self.sftp.local_git = radar.clone(),
+                    SftpPane::Remote => self.sftp.remote_git = radar.clone(),
+                }
+                if let Modal::GitTower(ref mut tower) = self.modal
+                    && tower.pane == pane
+                {
+                    tower.loading = false;
+                    if let Some(r) = radar {
+                        tower.radar = r;
+                        tower.clamp_selection();
+                    }
+                }
+            }
+            AppEvent::GitTowerBundleLoaded { pane, result } => {
+                let mut should_load_diff = false;
+                if let Modal::GitTower(ref mut tower) = self.modal
+                    && tower.pane == pane
+                {
+                    tower.loading = false;
+                    match result {
+                        Ok(bundle) => {
+                            tower.bundle = bundle;
+                            tower.clamp_selection();
+                            should_load_diff = tower.tab != GitTowerTab::Dirty;
+                        }
+                        Err(err) => {
+                            self.set_error(format!("Git Tower load failed: {err}"));
+                        }
+                    }
+                }
+                if should_load_diff {
+                    self.trigger_git_tower_ref_diff();
+                }
+            }
+            AppEvent::GitRefChangesLoaded {
+                request_id,
+                label,
+                right_ref,
+                result,
+            } => {
+                if let Modal::GitTower(ref mut tower) = self.modal
+                    && tower.diff_request_id == request_id
+                {
+                    match result {
+                        Ok(payload) => {
+                            tower.ref_diff = GitRefDiffSummary {
+                                label,
+                                left_ref: payload.resolved_left,
+                                right_ref,
+                                files: payload.files,
+                                commit_meta: payload.commit_meta,
+                                mini_graph: payload.mini_graph,
+                                loading: false,
+                                error: None,
+                            };
+                            tower.file_selected = 0;
+                        }
+                        Err(err) => {
+                            tower.ref_diff = GitRefDiffSummary {
+                                label,
+                                left_ref: String::new(),
+                                right_ref,
+                                files: Vec::new(),
+                                commit_meta: None,
+                                mini_graph: Vec::new(),
+                                loading: false,
+                                error: Some(err),
+                            };
+                        }
+                    }
+                }
+            }
+            AppEvent::GitDiffLoaded { result } => {
+                self.sftp.busy_label = None;
+                match result {
+                    Ok(diff) => {
+                        self.modal = Modal::FileDiff(diff);
+                    }
+                    Err(err) => {
+                        if let Some(tower) = self.git_tower_return.take() {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                        self.set_error(err);
+                    }
+                }
+            }
+            AppEvent::GitActionFinished {
+                pane,
+                message,
+                result,
+            } => {
+                match result {
+                    Ok(()) => self.set_success(message),
+                    Err(err) => self.set_error(format!("Git action failed: {err}")),
+                }
+                match pane {
+                    SftpPane::Local => {
+                        let _ = self.sftp.refresh_all_local();
+                    }
+                    SftpPane::Remote if self.sftp.is_local_dual_pane() => {
+                        let _ = self.sftp.refresh_all_local();
+                    }
+                    SftpPane::Remote => self.trigger_remote_refresh(),
+                }
+                self.refresh_git_radar(pane);
+                if matches!(self.modal, Modal::GitTower(_)) {
+                    self.refresh_git_tower_bundle();
+                }
+            }
             AppEvent::FindFinished {
                 pane,
                 label,
@@ -3374,6 +3978,141 @@ impl App {
                 }
                 self.modal = Modal::ActionOutput(state);
             }
+            Modal::GitTower(mut tower) => {
+                let col = mouse.column;
+                let row = mouse.row;
+                let gt = self.ui_rects.git_tower.clone();
+                let mut moved_ref = false;
+                let mut activate_enter = false;
+
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        if UiRects::contains(gt.files_table, col, row)
+                            && tower.tab != GitTowerTab::Dirty
+                        {
+                            tower.focus = GitTowerFocus::Files;
+                            if !tower.ref_diff.files.is_empty() {
+                                tower.file_selected = tower.file_selected.saturating_sub(1);
+                            }
+                        } else {
+                            tower.focus = GitTowerFocus::Left;
+                            tower.move_selection(false);
+                            moved_ref = tower.tab != GitTowerTab::Dirty;
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if UiRects::contains(gt.files_table, col, row)
+                            && tower.tab != GitTowerTab::Dirty
+                        {
+                            tower.focus = GitTowerFocus::Files;
+                            let flen = tower.ref_diff.files.len();
+                            if flen > 0 {
+                                tower.file_selected = (tower.file_selected + 1).min(flen - 1);
+                            }
+                        } else {
+                            tower.focus = GitTowerFocus::Left;
+                            tower.move_selection(true);
+                            moved_ref = tower.tab != GitTowerTab::Dirty;
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let now = Instant::now();
+                        let is_double = self.last_click.is_some_and(|(t, c, r)| {
+                            c == col
+                                && r == row
+                                && now.duration_since(t) <= Duration::from_millis(400)
+                        });
+                        self.last_click = if is_double {
+                            None
+                        } else {
+                            Some((now, col, row))
+                        };
+
+                        if let Some(&(_, tab)) = gt
+                            .tabs
+                            .iter()
+                            .find(|(rect, _)| UiRects::contains(*rect, col, row))
+                        {
+                            tower.filter_active = false;
+                            if tower.tab != tab {
+                                tower.tab = tab;
+                                tower.focus = GitTowerFocus::Left;
+                                tower.selected = 0;
+                                tower.clamp_selection();
+                                moved_ref = tower.tab != GitTowerTab::Dirty;
+                            } else {
+                                tower.focus = GitTowerFocus::Left;
+                            }
+                        } else if UiRects::contains(gt.filter_pill, col, row) {
+                            if tower.filter_active {
+                                tower.filter_active = false;
+                            } else if !tower.filter.is_empty() {
+                                tower.filter.clear();
+                                tower.selected = 0;
+                                tower.clamp_selection();
+                                moved_ref = tower.tab != GitTowerTab::Dirty;
+                            } else {
+                                tower.filter_active = true;
+                                tower.focus = GitTowerFocus::Left;
+                            }
+                        } else if UiRects::contains(gt.top_pane, col, row) {
+                            tower.filter_active = false;
+                            tower.focus = GitTowerFocus::Left;
+                            let rel_row = if gt.top_has_header {
+                                UiRects::table_body_row(gt.top_pane, col, row)
+                            } else {
+                                UiRects::bordered_list_row(gt.top_pane, col, row)
+                            };
+                            if let Some(rel_row) = rel_row {
+                                let idx = gt.top_offset + rel_row;
+                                let selectable = if tower.tab == GitTowerTab::Graph {
+                                    tower
+                                        .visible_graph_indices()
+                                        .get(idx)
+                                        .and_then(|&i| tower.bundle.graph.get(i))
+                                        .is_some_and(|e| e.sha.is_some())
+                                } else {
+                                    idx < tower.list_len()
+                                };
+                                if selectable {
+                                    let changed = tower.selected != idx;
+                                    tower.selected = idx;
+                                    tower.clamp_selection();
+                                    moved_ref = changed && tower.tab != GitTowerTab::Dirty;
+                                    if is_double {
+                                        activate_enter = true;
+                                    }
+                                }
+                            }
+                        } else if UiRects::contains(gt.files_table, col, row)
+                            && tower.tab != GitTowerTab::Dirty
+                        {
+                            tower.filter_active = false;
+                            tower.focus = GitTowerFocus::Files;
+                            if let Some(rel_row) =
+                                UiRects::bordered_list_row(gt.files_table, col, row)
+                            {
+                                let idx = gt.files_offset + rel_row;
+                                if idx < tower.ref_diff.files.len() {
+                                    tower.file_selected = idx;
+                                    if is_double {
+                                        activate_enter = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                self.modal = Modal::GitTower(tower);
+                if moved_ref {
+                    self.trigger_git_tower_ref_diff();
+                }
+                if activate_enter {
+                    self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+            }
             Modal::FileActionPicker(mut state) => {
                 let len = self.filtered_file_actions(&state).len();
                 if len > 0 {
@@ -3501,27 +4240,28 @@ impl App {
     }
 
     fn handle_mouse_left_click(&mut self, col: u16, row: u16, is_double: bool) {
-        // 1. Header tab bar clicks
+        // 1. Header tab bar clicks (Ratatui `Tabs` adds 1-col padding on both sides + 1-col "│" divider)
         if UiRects::contains(self.ui_rects.header, col, row) {
             let rel_x = col.saturating_sub(self.ui_rects.header.x);
-            let mut end = 0;
-            let [t0_end, t1_end, t2_end, t3_end] = self.tab_labels().map(|label| {
-                let start = if end == 0 { 0 } else { end + 3 };
-                end = start + crate::ui::text::width(&label) as u16;
-                end
+            let mut pos = 0u16;
+            let [t0, t1, t2, t3] = self.tab_labels().map(|label| {
+                let start = pos;
+                let end = start + crate::ui::text::width(&label) as u16 + 2;
+                pos = end + 1;
+                (start, end)
             });
 
-            if rel_x < t0_end {
+            if rel_x >= t0.0 && rel_x < t0.1 {
                 self.active_tab = ActiveTab::Hosts;
                 self.search_active = false;
-            } else if rel_x < t1_end {
+            } else if rel_x >= t1.0 && rel_x < t1.1 {
                 self.active_tab = ActiveTab::Sftp;
                 self.search_active = false;
-            } else if rel_x < t2_end {
+            } else if rel_x >= t2.0 && rel_x < t2.1 {
                 self.active_tab = ActiveTab::Tunnels;
                 self.search_active = false;
                 self.clamp_selections();
-            } else if rel_x < t3_end {
+            } else if rel_x >= t3.0 && rel_x < t3.1 {
                 self.active_tab = ActiveTab::Snippets;
                 self.search_active = false;
                 if !self.marked_hosts.is_empty() {
@@ -3629,7 +4369,10 @@ impl App {
                 }
             }
             ActiveTab::Snippets => {
-                if UiRects::contains(self.ui_rects.snippets_list, col, row) {
+                if UiRects::contains(self.ui_rects.snippets_scope_bar, col, row) {
+                    self.snippet_scope = self.snippet_scope.next(!self.marked_hosts.is_empty());
+                    self.set_info(format!("Target scope: {}", self.snippet_scope.label()));
+                } else if UiRects::contains(self.ui_rects.snippets_list, col, row) {
                     self.snippet_focus = SnippetFocus::List;
                     if let Some(rel_row) =
                         UiRects::table_body_row(self.ui_rects.snippets_list, col, row)
@@ -4159,6 +4902,9 @@ impl App {
             }
             KeyCode::Char('!') | KeyCode::Char(':') => {
                 self.open_file_action_picker_from_pane();
+            }
+            KeyCode::Char('G') => {
+                self.open_git_tower();
             }
             KeyCode::Char('o') => {
                 self.sftp.sort = self.sftp.sort.next();
@@ -5056,6 +5802,32 @@ impl App {
         }
     }
 
+    /// Files of the basket and the directory to name them from: the repository, or the pane without
+    /// one. Both are as Git knows them, with symbolic links resolved.
+    fn basket_paths(&self, is_remote: bool) -> (String, Vec<String>) {
+        let (items, radar) = if is_remote {
+            (&self.sftp.remote_staged, &self.sftp.remote_git)
+        } else {
+            (&self.sftp.local_staged, &self.sftp.local_git)
+        };
+        let Some(radar) = radar else {
+            let base = if is_remote {
+                self.sftp.remote_dir.clone()
+            } else {
+                self.sftp.local_dir.to_string_lossy().into_owned()
+            };
+            return (base, items.iter().map(|e| e.path.clone()).collect());
+        };
+        let real = |e: &FileEntry| {
+            if is_remote {
+                radar.real_path(&e.path)
+            } else {
+                radar.real_local_path(&e.path)
+            }
+        };
+        (radar.repo_root.clone(), items.iter().map(real).collect())
+    }
+
     fn handle_modal_key(&mut self, key: KeyEvent) {
         let modal = std::mem::replace(&mut self.modal, Modal::None);
         match modal {
@@ -5384,7 +6156,11 @@ impl App {
             Modal::FileDiff(mut diff) => {
                 let max_scroll = diff.display_len().saturating_sub(1);
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => {}
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        if let Some(tower) = self.git_tower_return.take() {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
                     KeyCode::Down | KeyCode::Char('j') => {
                         diff.scroll = (diff.scroll + 1).min(max_scroll);
                         self.modal = Modal::FileDiff(diff);
@@ -5576,6 +6352,69 @@ impl App {
                         }
                         self.modal = Modal::Staging(state);
                     }
+                    KeyCode::Char('@') => {
+                        let (base, paths) = self.basket_paths(state.is_remote);
+                        if !paths.is_empty() {
+                            let refs = git::build_ai_at_paths(&paths, &base);
+                            crate::editor::write_system_clipboard(&refs);
+                            self.set_success(format!(
+                                "Copied {} @ref(s) for AI prompt",
+                                paths.len()
+                            ));
+                        }
+                        self.modal = Modal::Staging(state);
+                    }
+                    KeyCode::Char('A') => {
+                        if state.is_remote {
+                            self.set_info(
+                                "AI Markdown bundle works on local staged files (use '@' for remote @refs)",
+                            );
+                        } else if !self.sftp.local_staged.is_empty() {
+                            let (base, paths) = self.basket_paths(false);
+                            let (bundle, inc, skipped) =
+                                git::build_local_ai_context_bundle(&paths, &base, 512 * 1024);
+                            if inc == 0 {
+                                self.set_error(
+                                    "No readable text files in Staging Area (skipped dirs/binaries)",
+                                );
+                            } else {
+                                let tok = git::format_token_estimate(bundle.len());
+                                crate::editor::write_system_clipboard(&bundle);
+                                let skip_note = if skipped > 0 {
+                                    format!(", {skipped} skipped")
+                                } else {
+                                    String::new()
+                                };
+                                self.set_success(format!(
+                                    "Copied AI context: {inc} file(s) ({tok}{skip_note})"
+                                ));
+                            }
+                        }
+                        self.modal = Modal::Staging(state);
+                    }
+                    KeyCode::Char('g') => {
+                        if state.is_remote {
+                            self.set_info(
+                                "Git diff context copy is available on local staged files",
+                            );
+                        } else if self.sftp.local_git.is_some() {
+                            let (repo_root, paths) = self.basket_paths(false);
+                            match git::build_local_git_diff_context(&repo_root, &paths) {
+                                Ok(diff_md) => {
+                                    let tok = git::format_token_estimate(diff_md.len());
+                                    crate::editor::write_system_clipboard(&diff_md);
+                                    self.set_success(format!(
+                                        "Copied git diff for {} staged item(s) ({tok})",
+                                        paths.len()
+                                    ));
+                                }
+                                Err(err) => self.set_error(err),
+                            }
+                        } else {
+                            self.set_error("Not inside a local Git repository");
+                        }
+                        self.modal = Modal::Staging(state);
+                    }
                     KeyCode::Char('c') => {
                         self.transfer_staged(state.is_remote, TransferOp::Copy);
                     }
@@ -5590,6 +6429,691 @@ impl App {
                     }
                     _ => {
                         self.modal = Modal::Staging(state);
+                    }
+                }
+            }
+            Modal::GitTower(mut tower) => {
+                if tower.filter_active {
+                    let mut changed = false;
+                    match key.code {
+                        KeyCode::Esc => {
+                            tower.filter_active = false;
+                            if !tower.filter.is_empty() {
+                                tower.filter.clear();
+                                tower.selected = 0;
+                                tower.clamp_selection();
+                                changed = true;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            tower.filter_active = false;
+                        }
+                        KeyCode::Backspace => {
+                            tower.filter.pop();
+                            tower.selected = 0;
+                            tower.clamp_selection();
+                            changed = true;
+                        }
+                        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            tower.filter.clear();
+                            tower.selected = 0;
+                            tower.clamp_selection();
+                            changed = true;
+                        }
+                        KeyCode::Char(c)
+                            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                && !key.modifiers.contains(KeyModifiers::ALT) =>
+                        {
+                            tower.filter.push(c);
+                            tower.selected = 0;
+                            tower.clamp_selection();
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                    let reload = changed && tower.tab != GitTowerTab::Dirty;
+                    self.modal = Modal::GitTower(tower);
+                    if reload {
+                        self.trigger_git_tower_ref_diff();
+                    }
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        if !tower.filter.is_empty() {
+                            tower.filter.clear();
+                            tower.selected = 0;
+                            tower.clamp_selection();
+                            let reload = tower.tab != GitTowerTab::Dirty;
+                            self.modal = Modal::GitTower(tower);
+                            if reload {
+                                self.trigger_git_tower_ref_diff();
+                            }
+                        }
+                    }
+                    KeyCode::Char('q') => {}
+                    KeyCode::Char('/') => {
+                        tower.filter_active = true;
+                        tower.focus = GitTowerFocus::Left;
+                        self.modal = Modal::GitTower(tower);
+                    }
+                    KeyCode::Char('1') => {
+                        tower.tab = GitTowerTab::Graph;
+                        tower.focus = GitTowerFocus::Left;
+                        tower.selected = 0;
+                        tower.clamp_selection();
+                        self.modal = Modal::GitTower(tower);
+                        self.trigger_git_tower_ref_diff();
+                    }
+                    KeyCode::Char('2') => {
+                        tower.tab = GitTowerTab::Branches;
+                        tower.focus = GitTowerFocus::Left;
+                        tower.selected = 0;
+                        tower.clamp_selection();
+                        self.modal = Modal::GitTower(tower);
+                        self.trigger_git_tower_ref_diff();
+                    }
+                    KeyCode::Char('3') => {
+                        tower.tab = GitTowerTab::Worktrees;
+                        tower.focus = GitTowerFocus::Left;
+                        tower.selected = 0;
+                        tower.clamp_selection();
+                        self.modal = Modal::GitTower(tower);
+                        self.trigger_git_tower_ref_diff();
+                    }
+                    KeyCode::Char('4') => {
+                        tower.tab = GitTowerTab::Tags;
+                        tower.focus = GitTowerFocus::Left;
+                        tower.selected = 0;
+                        tower.clamp_selection();
+                        self.modal = Modal::GitTower(tower);
+                        self.trigger_git_tower_ref_diff();
+                    }
+                    KeyCode::Char('5') => {
+                        tower.tab = GitTowerTab::Dirty;
+                        tower.focus = GitTowerFocus::Left;
+                        tower.selected = 0;
+                        tower.clamp_selection();
+                        self.modal = Modal::GitTower(tower);
+                    }
+                    KeyCode::Char(']') => {
+                        tower.tab = tower.tab.next();
+                        tower.focus = GitTowerFocus::Left;
+                        tower.selected = 0;
+                        tower.clamp_selection();
+                        self.modal = Modal::GitTower(tower);
+                        self.trigger_git_tower_ref_diff();
+                    }
+                    KeyCode::Char('[') => {
+                        tower.tab = tower.tab.prev();
+                        tower.focus = GitTowerFocus::Left;
+                        tower.selected = 0;
+                        tower.clamp_selection();
+                        self.modal = Modal::GitTower(tower);
+                        self.trigger_git_tower_ref_diff();
+                    }
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        if tower.tab != GitTowerTab::Dirty {
+                            tower.focus = match tower.focus {
+                                GitTowerFocus::Left => GitTowerFocus::Files,
+                                GitTowerFocus::Files => GitTowerFocus::Left,
+                            };
+                        }
+                        self.modal = Modal::GitTower(tower);
+                    }
+                    KeyCode::Char('a') if tower.tab == GitTowerTab::Graph => {
+                        tower.graph_all_branches = !tower.graph_all_branches;
+                        tower.selected = 0;
+                        tower.loading = true;
+                        let mode = if tower.graph_all_branches {
+                            "All branches"
+                        } else {
+                            "Current branch only"
+                        };
+                        self.set_info(format!("Git Graph scope: {mode}"));
+                        self.modal = Modal::GitTower(tower);
+                        self.refresh_git_tower_bundle();
+                    }
+                    KeyCode::Char('n') if tower.tab == GitTowerTab::Branches => {
+                        let start_point = tower.selected_branch().map(|b| b.name.clone());
+                        let prompt = match &start_point {
+                            Some(sp) => format!("Branch name (from '{sp}'):"),
+                            None => "Branch name (from HEAD):".to_string(),
+                        };
+                        let pane = tower.pane;
+                        let target = tower.target.clone();
+                        self.modal = Modal::input(
+                            "New Git Branch",
+                            prompt,
+                            "",
+                            InputAction::GitCreateBranch {
+                                pane,
+                                target,
+                                start_point,
+                            },
+                        );
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        tower.focus = GitTowerFocus::Left;
+                        self.modal = Modal::GitTower(tower);
+                    }
+                    KeyCode::Right | KeyCode::Char('l') if tower.tab != GitTowerTab::Dirty => {
+                        tower.focus = GitTowerFocus::Files;
+                        self.modal = Modal::GitTower(tower);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let mut reload_diff = false;
+                        match tower.focus {
+                            GitTowerFocus::Left => {
+                                tower.move_selection(true);
+                                reload_diff = tower.tab != GitTowerTab::Dirty;
+                            }
+                            GitTowerFocus::Files => {
+                                let flen = tower.ref_diff.files.len();
+                                if flen > 0 {
+                                    tower.file_selected = (tower.file_selected + 1) % flen;
+                                }
+                            }
+                        }
+                        self.modal = Modal::GitTower(tower);
+                        if reload_diff {
+                            self.trigger_git_tower_ref_diff();
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        let mut reload_diff = false;
+                        match tower.focus {
+                            GitTowerFocus::Left => {
+                                tower.move_selection(false);
+                                reload_diff = tower.tab != GitTowerTab::Dirty;
+                            }
+                            GitTowerFocus::Files => {
+                                let flen = tower.ref_diff.files.len();
+                                if flen > 0 {
+                                    tower.file_selected = (tower.file_selected + flen - 1) % flen;
+                                }
+                            }
+                        }
+                        self.modal = Modal::GitTower(tower);
+                        if reload_diff {
+                            self.trigger_git_tower_ref_diff();
+                        }
+                    }
+                    KeyCode::Char('b') if tower.tab != GitTowerTab::Dirty => {
+                        if let Some(sel_ref) = tower.selected_ref_name() {
+                            if tower.base_ref.as_deref() == Some(sel_ref.as_str()) {
+                                tower.base_ref = None;
+                                self.set_info("Cleared pinned Git base ref");
+                            } else {
+                                self.set_info(format!(
+                                    "Pinned base ref '{sel_ref}' — navigate to compare (B to clear)"
+                                ));
+                                tower.base_ref = Some(sel_ref);
+                            }
+                            self.modal = Modal::GitTower(tower);
+                            self.trigger_git_tower_ref_diff();
+                        } else {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Char('B') => {
+                        tower.base_ref = None;
+                        self.set_info("Cleared pinned Git base ref");
+                        self.modal = Modal::GitTower(tower);
+                        self.trigger_git_tower_ref_diff();
+                    }
+                    KeyCode::Char('K') => {
+                        let pane = tower.pane;
+                        let target = tower.target.clone();
+                        let label = tower.radar.branch.clone();
+                        tower.loading = true;
+                        self.modal = Modal::GitTower(tower);
+                        self.spawn_git_create_checkpoint(pane, target, label);
+                    }
+                    KeyCode::Char('=') if tower.tab == GitTowerTab::Worktrees => {
+                        if let Some(wt) = tower.selected_worktree().cloned() {
+                            if wt.is_bare {
+                                self.set_error("Cannot open a bare worktree in Files");
+                                self.modal = Modal::GitTower(tower);
+                            } else {
+                                self.open_worktree_dual_pane(
+                                    tower.target.is_remote(),
+                                    wt.path,
+                                    wt.branch,
+                                );
+                            }
+                        } else {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Char('r') => {
+                        tower.loading = true;
+                        let pane = tower.pane;
+                        self.modal = Modal::GitTower(tower);
+                        self.refresh_git_radar(pane);
+                        self.refresh_git_tower_bundle();
+                    }
+                    KeyCode::Char('F') => {
+                        if tower.tab == GitTowerTab::Dirty {
+                            if let Some(file) = tower.selected_dirty().cloned() {
+                                let target = tower.target.clone();
+                                self.git_tower_return = Some(tower);
+                                self.launch_git_head_diff(target, file.rel_path, file.abs_path);
+                            } else {
+                                self.modal = Modal::GitTower(tower);
+                            }
+                        } else if let Some(file) = tower
+                            .ref_diff
+                            .files
+                            .get(
+                                tower
+                                    .file_selected
+                                    .min(tower.ref_diff.files.len().saturating_sub(1)),
+                            )
+                            .cloned()
+                        {
+                            let target = tower.target.clone();
+                            let left = tower.ref_diff.left_ref.clone();
+                            let right = tower.ref_diff.right_ref.clone();
+                            self.git_tower_return = Some(tower);
+                            self.launch_git_refs_diff(target, left, right, file.rel_path);
+                        } else {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if tower.tab == GitTowerTab::Dirty {
+                            if let Some(file) = tower.selected_dirty().cloned() {
+                                let target = tower.target.clone();
+                                self.git_tower_return = Some(tower);
+                                self.launch_git_head_diff(target, file.rel_path, file.abs_path);
+                            } else {
+                                self.modal = Modal::GitTower(tower);
+                            }
+                        } else if tower.focus == GitTowerFocus::Files {
+                            if let Some(file) = tower
+                                .ref_diff
+                                .files
+                                .get(
+                                    tower
+                                        .file_selected
+                                        .min(tower.ref_diff.files.len().saturating_sub(1)),
+                                )
+                                .cloned()
+                            {
+                                let target = tower.target.clone();
+                                let left = tower.ref_diff.left_ref.clone();
+                                let right = tower.ref_diff.right_ref.clone();
+                                self.git_tower_return = Some(tower);
+                                self.launch_git_refs_diff(target, left, right, file.rel_path);
+                            } else {
+                                self.modal = Modal::GitTower(tower);
+                            }
+                        } else if tower.tab == GitTowerTab::Worktrees {
+                            if let Some(wt) = tower.selected_worktree().cloned() {
+                                if wt.is_bare {
+                                    self.set_error("Cannot jump into a bare worktree");
+                                    self.modal = Modal::GitTower(tower);
+                                } else {
+                                    self.jump_to_worktree(
+                                        tower.pane,
+                                        tower.target.is_remote(),
+                                        wt.path,
+                                        wt.branch,
+                                    );
+                                }
+                            } else {
+                                self.modal = Modal::GitTower(tower);
+                            }
+                        } else {
+                            if !tower.ref_diff.files.is_empty() {
+                                tower.focus = GitTowerFocus::Files;
+                            }
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Char('e') if tower.tab == GitTowerTab::Dirty => {
+                        if let Some(file) = tower.selected_dirty().cloned() {
+                            let name = file
+                                .rel_path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&file.rel_path)
+                                .to_string();
+                            if tower.target.is_remote() {
+                                self.trigger_mini_edit_remote(file.abs_path, name);
+                            } else {
+                                self.open_local_file_in_mini_editor(
+                                    PathBuf::from(&file.abs_path),
+                                    name,
+                                );
+                            }
+                        } else {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Char('s') | KeyCode::Char(' ') if tower.tab == GitTowerTab::Dirty => {
+                        if let Some(file) = tower.selected_dirty().cloned() {
+                            let pane = tower.pane;
+                            let target = tower.target.clone();
+                            tower.loading = true;
+                            self.modal = Modal::GitTower(tower);
+                            self.spawn_git_stage_toggle(pane, target, file.rel_path, file.staged);
+                        } else {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Char('u') if tower.tab == GitTowerTab::Dirty => {
+                        if let Some(file) = tower.selected_dirty().cloned() {
+                            let is_untracked = file.badge == git::GitFileBadge::Untracked;
+                            let verb = if is_untracked {
+                                "Delete untracked file"
+                            } else {
+                                "Revert changes to HEAD for"
+                            };
+                            let (title, guard) = match &tower.target {
+                                GitTarget::Remote { alias, .. }
+                                    if self.is_protected_alias(alias) =>
+                                {
+                                    (
+                                        format!("⚠ Protected Host — Revert {}", file.rel_path),
+                                        ConfirmGuard::type_alias(alias),
+                                    )
+                                }
+                                _ => ("Confirm Git Revert".to_string(), ConfirmGuard::YOnly),
+                            };
+                            let pane = tower.pane;
+                            let target = tower.target.clone();
+                            self.modal = Modal::Confirm {
+                                title,
+                                message: format!("{verb} '{}'?", file.rel_path),
+                                guard,
+                                action: DeleteAction::GitRevertFile {
+                                    pane,
+                                    target,
+                                    rel_path: file.rel_path,
+                                    abs_path: file.abs_path,
+                                    is_untracked,
+                                },
+                            };
+                        } else {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Char('c') if tower.tab == GitTowerTab::Branches => {
+                        if let Some(br) = tower.selected_branch().cloned() {
+                            if br.is_current {
+                                self.set_info(format!("Already on branch '{}'", br.name));
+                                self.modal = Modal::GitTower(tower);
+                            } else if br.is_remote {
+                                self.set_info(
+                                "Select a local branch to checkout (remote branch shown read-only)",
+                            );
+                                self.modal = Modal::GitTower(tower);
+                            } else if let Some(wt) = &br.worktree_path {
+                                self.set_info(format!(
+                                    "Branch '{}' is checked out in worktree {wt}",
+                                    br.name
+                                ));
+                                self.modal = Modal::GitTower(tower);
+                            } else {
+                                let protected_alias = match &tower.target {
+                                    GitTarget::Remote { alias, .. }
+                                        if self.is_protected_alias(alias) =>
+                                    {
+                                        Some(alias.clone())
+                                    }
+                                    _ => None,
+                                };
+                                let pane = tower.pane;
+                                let target = tower.target.clone();
+                                if let Some(alias) = protected_alias {
+                                    self.modal = Modal::Confirm {
+                                        title: format!("⚠ Protected Host — Checkout {}", br.name),
+                                        message: format!(
+                                            "Checkout branch '{}' on protected host '{alias}'?",
+                                            br.name
+                                        ),
+                                        guard: ConfirmGuard::type_alias(&alias),
+                                        action: DeleteAction::GitCheckoutBranch {
+                                            pane,
+                                            target,
+                                            branch: br.name,
+                                        },
+                                    };
+                                } else if tower.radar.dirty_count() > 0 {
+                                    self.modal = Modal::Confirm {
+                                        title: "Checkout Branch (Dirty Tree)".to_string(),
+                                        message: format!(
+                                            "Working tree has {} uncommitted change(s). Checkout '{}'?",
+                                            tower.radar.dirty_count(),
+                                            br.name
+                                        ),
+                                        guard: ConfirmGuard::YOnly,
+                                        action: DeleteAction::GitCheckoutBranch {
+                                            pane,
+                                            target,
+                                            branch: br.name,
+                                        },
+                                    };
+                                } else {
+                                    tower.loading = true;
+                                    self.modal = Modal::GitTower(tower);
+                                    self.spawn_git_checkout(pane, target, br.name);
+                                }
+                            }
+                        } else {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Char('d') if tower.tab == GitTowerTab::Branches => {
+                        if let Some(br) = tower.selected_branch().cloned() {
+                            if br.is_current {
+                                self.set_error("Cannot delete the currently checked-out branch");
+                                self.modal = Modal::GitTower(tower);
+                            } else if br.is_remote {
+                                self.set_error("Remote tracking branches cannot be deleted here");
+                                self.modal = Modal::GitTower(tower);
+                            } else if br.worktree_path.is_some() {
+                                self.set_error(
+                                    "Remove the branch's worktree first before deleting it",
+                                );
+                                self.modal = Modal::GitTower(tower);
+                            } else {
+                                let force = !br.merged_into_head;
+                                let (title, guard) = match &tower.target {
+                                    GitTarget::Remote { alias, .. }
+                                        if self.is_protected_alias(alias) =>
+                                    {
+                                        (
+                                            format!("⚠ Protected Host — Delete Branch {}", br.name),
+                                            ConfirmGuard::type_alias(alias),
+                                        )
+                                    }
+                                    _ => (
+                                        if force {
+                                            "Force-Delete Unmerged Branch".to_string()
+                                        } else {
+                                            "Delete Merged Branch".to_string()
+                                        },
+                                        ConfirmGuard::YOnly,
+                                    ),
+                                };
+                                let msg = if force {
+                                    format!(
+                                        "Branch '{}' is NOT merged into HEAD. Force-delete with `git branch -D`?",
+                                        br.name
+                                    )
+                                } else {
+                                    format!("Delete merged local branch '{}'?", br.name)
+                                };
+                                let pane = tower.pane;
+                                let target = tower.target.clone();
+                                self.modal = Modal::Confirm {
+                                    title,
+                                    message: msg,
+                                    guard,
+                                    action: DeleteAction::GitDeleteBranch {
+                                        pane,
+                                        target,
+                                        branch: br.name,
+                                        force,
+                                    },
+                                };
+                            }
+                        } else {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Char('d') if tower.tab == GitTowerTab::Worktrees => {
+                        if let Some(wt) = tower.selected_worktree().cloned() {
+                            if wt.is_current {
+                                self.set_error("Cannot remove the currently active worktree");
+                                self.modal = Modal::GitTower(tower);
+                            } else if wt.is_bare {
+                                self.set_error("Cannot remove the main bare repository");
+                                self.modal = Modal::GitTower(tower);
+                            } else {
+                                let dirty = wt.dirty_count.unwrap_or(0);
+                                let force = dirty > 0;
+                                let (title, guard) = match &tower.target {
+                                    GitTarget::Remote { alias, .. }
+                                        if self.is_protected_alias(alias) =>
+                                    {
+                                        (
+                                            format!(
+                                                "⚠ Protected Host — Remove Worktree {}",
+                                                wt.branch
+                                            ),
+                                            ConfirmGuard::type_alias(alias),
+                                        )
+                                    }
+                                    _ => (
+                                        if force {
+                                            "Force-Remove Dirty Worktree".to_string()
+                                        } else {
+                                            "Remove Git Worktree".to_string()
+                                        },
+                                        ConfirmGuard::YOnly,
+                                    ),
+                                };
+                                let msg = if force {
+                                    format!(
+                                        "Worktree '{}' ({}) has {dirty} uncommitted change(s). Force-remove with `--force`?",
+                                        wt.path, wt.branch
+                                    )
+                                } else {
+                                    format!("Remove worktree '{}' ({})?", wt.path, wt.branch)
+                                };
+                                let pane = tower.pane;
+                                let target = tower.target.clone();
+                                self.modal = Modal::Confirm {
+                                    title,
+                                    message: msg,
+                                    guard,
+                                    action: DeleteAction::GitRemoveWorktree {
+                                        pane,
+                                        target,
+                                        wt_path: wt.path,
+                                        force,
+                                    },
+                                };
+                            }
+                        } else {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Char('d') if tower.tab == GitTowerTab::Tags => {
+                        if let Some(tag) = tower.selected_tag().cloned() {
+                            if !tag.is_checkpoint {
+                                self.set_info(
+                                "Only Ethyr [CP] checkpoints can be deleted here (Git tags are read-only)",
+                            );
+                                self.modal = Modal::GitTower(tower);
+                            } else {
+                                let pane = tower.pane;
+                                let target = tower.target.clone();
+                                self.modal = Modal::Confirm {
+                                    title: "Delete Git Checkpoint".to_string(),
+                                    message: format!("Delete checkpoint '{}'?", tag.name),
+                                    guard: ConfirmGuard::YOnly,
+                                    action: DeleteAction::GitDeleteCheckpoint {
+                                        pane,
+                                        target,
+                                        full_ref: tag.full_ref,
+                                        name: tag.name,
+                                    },
+                                };
+                            }
+                        } else {
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Char('R') if tower.tab == GitTowerTab::Tags => {
+                        if let Some(tag) = tower.selected_tag().cloned()
+                            && let Some(file) = tower
+                                .ref_diff
+                                .files
+                                .get(
+                                    tower
+                                        .file_selected
+                                        .min(tower.ref_diff.files.len().saturating_sub(1)),
+                                )
+                                .cloned()
+                        {
+                            let git_ref = if tag.is_checkpoint {
+                                tag.full_ref.clone()
+                            } else {
+                                tag.name.clone()
+                            };
+                            let (title, guard) = match &tower.target {
+                                GitTarget::Remote { alias, .. }
+                                    if self.is_protected_alias(alias) =>
+                                {
+                                    (
+                                        format!("⚠ Protected Host — Restore {}", file.rel_path),
+                                        ConfirmGuard::type_alias(alias),
+                                    )
+                                }
+                                _ => (
+                                    "Restore File from Snapshot/Tag".to_string(),
+                                    ConfirmGuard::YOnly,
+                                ),
+                            };
+                            let pane = tower.pane;
+                            let target = tower.target.clone();
+                            self.modal = Modal::Confirm {
+                                title,
+                                message: format!(
+                                    "Overwrite '{}' in working tree with version from '{}'?",
+                                    file.rel_path, tag.name
+                                ),
+                                guard,
+                                action: DeleteAction::GitRestoreFileFromRef {
+                                    pane,
+                                    target,
+                                    git_ref,
+                                    rel_path: file.rel_path,
+                                },
+                            };
+                        } else {
+                            self.set_info("Select a tag/checkpoint with changed files to restore");
+                            self.modal = Modal::GitTower(tower);
+                        }
+                    }
+                    KeyCode::Char('p') => {
+                        if tower.tab == GitTowerTab::Dirty {
+                            self.panelize_git_dirty(tower.pane, &tower.radar);
+                        } else {
+                            self.panelize_git_ref_changes(
+                                tower.pane,
+                                &tower.radar.repo_root,
+                                &tower.ref_diff,
+                            );
+                        }
+                    }
+                    _ => {
+                        self.modal = Modal::GitTower(tower);
                     }
                 }
             }
@@ -6505,6 +8029,114 @@ impl App {
             DeleteAction::RunFileAction { name, command, ctx } => {
                 self.execute_file_action(name, command, ctx)
             }
+            DeleteAction::GitRevertFile {
+                pane,
+                target,
+                rel_path,
+                abs_path,
+                is_untracked,
+            } => {
+                let tx = self.event_tx.clone();
+                let label = if is_untracked {
+                    format!("Removed untracked '{rel_path}'")
+                } else {
+                    format!("Reverted '{rel_path}' to HEAD")
+                };
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let result =
+                            git::revert_file(&target, &rel_path, &abs_path, is_untracked).await;
+                        let _ = tx.send(AppEvent::GitActionFinished {
+                            pane,
+                            message: label,
+                            result,
+                        });
+                    });
+                }
+            }
+            DeleteAction::GitCheckoutBranch {
+                pane,
+                target,
+                branch,
+            } => {
+                self.spawn_git_checkout(pane, target, branch);
+            }
+            DeleteAction::GitDeleteBranch {
+                pane,
+                target,
+                branch,
+                force,
+            } => {
+                let tx = self.event_tx.clone();
+                let message = format!("Deleted branch '{branch}'");
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let result = git::delete_branch(&target, &branch, force).await;
+                        let _ = tx.send(AppEvent::GitActionFinished {
+                            pane,
+                            message,
+                            result,
+                        });
+                    });
+                }
+            }
+            DeleteAction::GitRemoveWorktree {
+                pane,
+                target,
+                wt_path,
+                force,
+            } => {
+                let tx = self.event_tx.clone();
+                let message = format!("Removed worktree '{wt_path}'");
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let result = git::remove_worktree(&target, &wt_path, force).await;
+                        let _ = tx.send(AppEvent::GitActionFinished {
+                            pane,
+                            message,
+                            result,
+                        });
+                    });
+                }
+            }
+            DeleteAction::GitDeleteCheckpoint {
+                pane,
+                target,
+                full_ref,
+                name,
+            } => {
+                let tx = self.event_tx.clone();
+                let message = format!("Deleted checkpoint '{name}'");
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let result = git::delete_checkpoint(&target, &full_ref).await;
+                        let _ = tx.send(AppEvent::GitActionFinished {
+                            pane,
+                            message,
+                            result,
+                        });
+                    });
+                }
+            }
+            DeleteAction::GitRestoreFileFromRef {
+                pane,
+                target,
+                git_ref,
+                rel_path,
+            } => {
+                let tx = self.event_tx.clone();
+                let message = format!("Restored '{rel_path}' from '{git_ref}'");
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let result = git::restore_file_from_ref(&target, &git_ref, &rel_path).await;
+                        let _ = tx.send(AppEvent::GitActionFinished {
+                            pane,
+                            message,
+                            result,
+                        });
+                    });
+                }
+            }
             DeleteAction::Host { alias } => match writer::delete_host(&self.config_path, &alias) {
                 Ok(_) => {
                     self.reload_config();
@@ -6932,6 +8564,30 @@ impl App {
                     self.set_info(format!("No marked entries matched '{value}'"));
                 } else {
                     self.set_info(format!("Unselected {count} entry(ies) matching '{value}'"));
+                }
+            }
+            InputAction::GitCreateBranch {
+                pane,
+                target,
+                start_point,
+            } => {
+                let name = value.trim().to_string();
+                if name.is_empty() || name.contains(char::is_whitespace) {
+                    self.set_error("Invalid branch name (must be non-empty without spaces)");
+                    return;
+                }
+                let tx = self.event_tx.clone();
+                let msg = format!("Created & checked out branch '{name}'");
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let result =
+                            git::create_branch(&target, &name, start_point.as_deref()).await;
+                        let _ = tx.send(AppEvent::GitActionFinished {
+                            pane,
+                            message: msg,
+                            result,
+                        });
+                    });
                 }
             }
         }
@@ -8620,6 +10276,507 @@ impl App {
         }
     }
 
+    fn git_target_for_pane(&self, pane: SftpPane) -> Option<GitTarget> {
+        match pane {
+            SftpPane::Local => Some(GitTarget::Local {
+                dir: self.sftp.local_dir.to_string_lossy().into_owned(),
+            }),
+            SftpPane::Remote if self.sftp.is_local_dual_pane() => Some(GitTarget::Local {
+                dir: self.sftp.right_local_dir.to_string_lossy().into_owned(),
+            }),
+            SftpPane::Remote => {
+                if self.sftp.remote_client.is_none() || self.sftp.remote_dir.is_empty() {
+                    return None;
+                }
+                let alias = self
+                    .sftp
+                    .remote_alias
+                    .clone()
+                    .unwrap_or_else(|| "remote".to_string());
+                let ssh_target = self
+                    .sftp
+                    .remote_target
+                    .clone()
+                    .unwrap_or_else(|| self.resolve_ssh_target(&alias));
+                let control_path = self
+                    .control_masters
+                    .socket_for(&ssh_target)
+                    .map(Path::to_path_buf);
+                Some(GitTarget::Remote {
+                    alias,
+                    ssh_target,
+                    config_path: self.custom_config_arg.clone(),
+                    control_path,
+                    host_key_policy: self.host_key_policy(),
+                    dir: self.sftp.remote_dir.clone(),
+                })
+            }
+        }
+    }
+
+    pub fn ensure_git_radar_current(&mut self) {
+        let local_dir = self.sftp.local_dir.to_string_lossy().into_owned();
+        if self.sftp.local_git_dir.as_deref() != Some(local_dir.as_str()) {
+            self.refresh_git_radar(SftpPane::Local);
+        }
+        if self.sftp.is_local_dual_pane() {
+            let right_dir = self.sftp.right_local_dir.to_string_lossy().into_owned();
+            if self.sftp.remote_git_dir.as_deref() != Some(right_dir.as_str()) {
+                self.refresh_git_radar(SftpPane::Remote);
+            }
+        } else if self.sftp.remote_client.is_some() && !self.sftp.remote_dir.is_empty() {
+            let rdir = self.sftp.remote_dir.clone();
+            if self.sftp.remote_git_dir.as_deref() != Some(rdir.as_str()) {
+                self.refresh_git_radar(SftpPane::Remote);
+            }
+        } else if self.sftp.remote_git.is_some() || self.sftp.remote_git_dir.is_some() {
+            self.sftp.remote_git = None;
+            self.sftp.remote_git_dir = None;
+        }
+    }
+
+    pub fn refresh_git_radar(&mut self, pane: SftpPane) {
+        let Some(target) = self.git_target_for_pane(pane) else {
+            if pane == SftpPane::Remote {
+                self.sftp.remote_git = None;
+                self.sftp.remote_git_dir = None;
+            }
+            return;
+        };
+        let dir = target.dir().to_string();
+        match pane {
+            SftpPane::Local => self.sftp.local_git_dir = Some(dir.clone()),
+            SftpPane::Remote => self.sftp.remote_git_dir = Some(dir.clone()),
+        }
+        let tx = self.event_tx.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let radar = git::fetch_git_radar(&target).await;
+                let _ = tx.send(AppEvent::GitRadarLoaded { pane, dir, radar });
+            });
+        }
+    }
+
+    fn active_git_radar(&self) -> Option<&GitRadar> {
+        match self.sftp.active_pane {
+            SftpPane::Local => self.sftp.local_git.as_ref(),
+            SftpPane::Remote => self.sftp.remote_git.as_ref(),
+        }
+    }
+
+    fn open_git_tower(&mut self) {
+        let pane = self.sftp.active_pane;
+        let Some(target) = self.git_target_for_pane(pane) else {
+            self.set_error("No active directory for Git Control Tower");
+            return;
+        };
+        let Some(radar) = self.active_git_radar().cloned() else {
+            self.refresh_git_radar(pane);
+            self.set_info("Not inside a Git repository (refreshing status…)");
+            return;
+        };
+        self.modal = Modal::GitTower(Box::new(GitTowerState {
+            pane,
+            target,
+            radar,
+            bundle: GitTowerBundle::default(),
+            tab: GitTowerTab::Graph,
+            focus: GitTowerFocus::Left,
+            selected: 0,
+            file_selected: 0,
+            filter: String::new(),
+            filter_active: false,
+            graph_all_branches: true,
+            base_ref: None,
+            ref_diff: GitRefDiffSummary::default(),
+            diff_request_id: 0,
+            loading: true,
+        }));
+        self.refresh_git_radar(pane);
+        self.refresh_git_tower_bundle();
+    }
+
+    fn refresh_git_tower_bundle(&mut self) {
+        let (pane, target, all_branches) = match &self.modal {
+            Modal::GitTower(t) => (t.pane, t.target.clone(), t.graph_all_branches),
+            _ => return,
+        };
+        let tx = self.event_tx.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let result = git::fetch_tower_bundle(&target, all_branches).await;
+                let _ = tx.send(AppEvent::GitTowerBundleLoaded { pane, result });
+            });
+        }
+    }
+
+    fn trigger_git_tower_ref_diff(&mut self) {
+        let (target, left_ref, right_ref, label, is_single_commit, req_id) = match &mut self.modal {
+            Modal::GitTower(t) => {
+                if t.tab == GitTowerTab::Dirty {
+                    return;
+                }
+                let Some((left_ref, right_ref, label, is_single_commit)) = t.comparison_spec()
+                else {
+                    t.ref_diff = GitRefDiffSummary::default();
+                    return;
+                };
+                t.diff_request_id += 1;
+                let req_id = t.diff_request_id;
+                t.ref_diff = GitRefDiffSummary {
+                    label: label.clone(),
+                    left_ref: left_ref.clone(),
+                    right_ref: right_ref.clone(),
+                    files: Vec::new(),
+                    commit_meta: None,
+                    mini_graph: Vec::new(),
+                    loading: true,
+                    error: None,
+                };
+                t.file_selected = 0;
+                (
+                    t.target.clone(),
+                    left_ref,
+                    right_ref,
+                    label,
+                    is_single_commit,
+                    req_id,
+                )
+            }
+            _ => return,
+        };
+        let tx = self.event_tx.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let result =
+                    git::fetch_ref_changes(&target, &left_ref, &right_ref, is_single_commit).await;
+                let _ = tx.send(AppEvent::GitRefChangesLoaded {
+                    request_id: req_id,
+                    label,
+                    right_ref,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn launch_git_refs_diff(
+        &mut self,
+        target: GitTarget,
+        left_ref: String,
+        right_ref: String,
+        rel_path: String,
+    ) {
+        self.sftp.busy_label = Some(format!("Git diff {left_ref}..{right_ref}: {rel_path}…"));
+        let tx = self.event_tx.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let result = async {
+                    let left = git::read_file_at_ref(&target, &left_ref, &rel_path).await?;
+                    let right = git::read_file_at_ref(&target, &right_ref, &rel_path).await?;
+                    Ok(FileDiffState::from_texts(
+                        format!("{left_ref}:{rel_path}"),
+                        format!("{right_ref}:{rel_path}"),
+                        &left,
+                        &right,
+                    ))
+                }
+                .await;
+                let _ = tx.send(AppEvent::GitDiffLoaded { result });
+            });
+        }
+    }
+
+    fn spawn_git_checkout(&mut self, pane: SftpPane, target: GitTarget, branch: String) {
+        let tx = self.event_tx.clone();
+        let message = format!("Checked out branch '{branch}'");
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let result = git::checkout_branch(&target, &branch).await;
+                let _ = tx.send(AppEvent::GitActionFinished {
+                    pane,
+                    message,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn spawn_git_create_checkpoint(&mut self, pane: SftpPane, target: GitTarget, label: String) {
+        let tx = self.event_tx.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                match git::create_checkpoint(&target, &label).await {
+                    Ok(cp_name) => {
+                        let _ = tx.send(AppEvent::GitActionFinished {
+                            pane,
+                            message: format!("Saved checkpoint '{cp_name}' (see [4] Tags/CP)"),
+                            result: Ok(()),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(AppEvent::GitActionFinished {
+                            pane,
+                            message: String::new(),
+                            result: Err(err),
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn jump_to_worktree(
+        &mut self,
+        pane: SftpPane,
+        is_remote: bool,
+        wt_path: String,
+        branch: String,
+    ) {
+        if is_remote {
+            self.load_remote_dir(wt_path);
+            self.set_success(format!("Opened remote worktree ({branch})"));
+            return;
+        }
+        let target_dir = PathBuf::from(&wt_path);
+        if !target_dir.is_dir() {
+            self.set_error(format!("Worktree path not found: {wt_path}"));
+            return;
+        }
+        if pane == SftpPane::Remote && self.sftp.is_local_dual_pane() {
+            self.sftp.right_local_dir = target_dir;
+            self.sftp.remote_panelized = None;
+            self.sftp.remote_filter.clear();
+            self.sftp.remote_selected = 0;
+            if let Err(err) = self.sftp.refresh_right_local() {
+                self.set_error(err.to_string());
+            } else {
+                self.refresh_git_radar(SftpPane::Remote);
+                self.set_success(format!("Jumped right pane to worktree ({branch})"));
+            }
+        } else {
+            self.sftp.local_dir = target_dir;
+            self.sftp.local_panelized = None;
+            self.sftp.local_filter.clear();
+            self.sftp.local_selected = 0;
+            if let Err(err) = self.sftp.refresh_local() {
+                self.set_error(err.to_string());
+            } else {
+                self.refresh_git_radar(SftpPane::Local);
+                self.set_success(format!("Jumped to worktree ({branch})"));
+            }
+        }
+    }
+
+    fn open_worktree_dual_pane(&mut self, is_remote: bool, wt_path: String, branch: String) {
+        if is_remote {
+            self.load_remote_dir(wt_path);
+            self.set_success(format!("Opened remote worktree ({branch}) in right pane"));
+            return;
+        }
+        if self.sftp.has_remote() {
+            self.set_error("Disconnect SFTP ('x') to compare two local worktrees side-by-side");
+            return;
+        }
+        let target_dir = PathBuf::from(&wt_path);
+        if !target_dir.is_dir() {
+            self.set_error(format!("Worktree path not found: {wt_path}"));
+            return;
+        }
+        if !self.sftp.local_dual_pane {
+            let _ = self.sftp.enable_local_dual_pane();
+        }
+        self.sftp.right_local_dir = target_dir;
+        self.sftp.remote_panelized = None;
+        self.sftp.remote_filter.clear();
+        self.sftp.remote_selected = 0;
+        self.sftp.diff_mode = true;
+        if let Err(err) = self.sftp.refresh_right_local() {
+            self.set_error(err.to_string());
+        } else {
+            self.refresh_git_radar(SftpPane::Remote);
+            self.set_success(format!(
+                "Opened worktree ({branch}) in Dual-Pane Diff — press F to compare files"
+            ));
+        }
+    }
+
+    fn panelize_git_ref_changes(
+        &mut self,
+        pane: SftpPane,
+        repo_root: &str,
+        diff: &GitRefDiffSummary,
+    ) {
+        if diff.files.is_empty() {
+            self.set_info("No changed files to panelize");
+            return;
+        }
+        let root = repo_root.trim_end_matches('/');
+        let entries: Vec<FileEntry> = diff
+            .files
+            .iter()
+            .map(|f| {
+                let abs = format!("{root}/{}", f.rel_path.trim_start_matches('/'));
+                let p = Path::new(&abs);
+                let size = p.metadata().map(|m| m.len()).unwrap_or(0);
+                let is_dir = p.is_dir();
+                FileEntry {
+                    name: f.rel_path.clone(),
+                    path: abs,
+                    is_dir,
+                    is_symlink: false,
+                    is_parent: false,
+                    size,
+                    modified: None,
+                    mode: 0o644,
+                    permissions: f.status.to_string(),
+                }
+            })
+            .collect();
+        let count = entries.len();
+        let view = PanelizedView {
+            label: format!("git {}", diff.label),
+            entries,
+            truncated: false,
+        };
+        match pane {
+            SftpPane::Local => {
+                self.sftp.local_panelized = Some(view);
+                self.sftp.local_filter.clear();
+                self.sftp.local_selected = 0;
+            }
+            SftpPane::Remote => {
+                self.sftp.remote_panelized = Some(view);
+                self.sftp.remote_filter.clear();
+                self.sftp.remote_selected = 0;
+            }
+        }
+        self.set_success(format!(
+            "Panelized {count} changed file(s) from {}",
+            diff.label
+        ));
+    }
+
+    fn try_trigger_git_head_diff_for_selected(&mut self) -> bool {
+        let pane = self.sftp.active_pane;
+        let entry = match pane {
+            SftpPane::Local => self.sftp.selected_local().cloned(),
+            SftpPane::Remote => self.sftp.selected_remote().cloned(),
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        if entry.is_dir || entry.is_parent {
+            return false;
+        }
+        let Some(radar) = self.active_git_radar().cloned() else {
+            return false;
+        };
+        let Some(rel_path) = radar.rel_path_for(&entry.path) else {
+            return false;
+        };
+        let Some(target) = self.git_target_for_pane(pane) else {
+            return false;
+        };
+        self.launch_git_head_diff(target, rel_path, entry.path);
+        true
+    }
+
+    fn launch_git_head_diff(&mut self, target: GitTarget, rel_path: String, abs_path: String) {
+        self.sftp.busy_label = Some(format!("Git diff HEAD:{rel_path}…"));
+        let tx = self.event_tx.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let result = async {
+                    let left = git::read_file_at_ref(&target, "HEAD", &rel_path).await?;
+                    let right = git::read_working_file(&target, &abs_path).await?;
+                    Ok(FileDiffState::from_texts(
+                        format!("HEAD:{rel_path}"),
+                        format!("Working:{rel_path}"),
+                        &left,
+                        &right,
+                    ))
+                }
+                .await;
+                let _ = tx.send(AppEvent::GitDiffLoaded { result });
+            });
+        }
+    }
+
+    fn spawn_git_stage_toggle(
+        &mut self,
+        pane: SftpPane,
+        target: GitTarget,
+        rel_path: String,
+        currently_staged: bool,
+    ) {
+        let tx = self.event_tx.clone();
+        let message = if currently_staged {
+            format!("Unstaged '{rel_path}'")
+        } else {
+            format!("Staged '{rel_path}'")
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let result = if currently_staged {
+                    git::unstage_file(&target, &rel_path).await
+                } else {
+                    git::stage_file(&target, &rel_path).await
+                };
+                let _ = tx.send(AppEvent::GitActionFinished {
+                    pane,
+                    message,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn panelize_git_dirty(&mut self, pane: SftpPane, radar: &GitRadar) {
+        if radar.dirty_files.is_empty() {
+            self.set_info("Working tree is clean — nothing to panelize");
+            return;
+        }
+        let entries: Vec<FileEntry> = radar
+            .dirty_files
+            .iter()
+            .map(|f| {
+                let p = Path::new(&f.abs_path);
+                let size = p.metadata().map(|m| m.len()).unwrap_or(0);
+                FileEntry {
+                    name: f.rel_path.clone(),
+                    path: f.abs_path.clone(),
+                    is_dir: p.is_dir(),
+                    is_symlink: false,
+                    is_parent: false,
+                    size,
+                    modified: None,
+                    mode: 0o644,
+                    permissions: format!("{}{}", f.index_status, f.worktree_status),
+                }
+            })
+            .collect();
+        let count = entries.len();
+        let view = PanelizedView {
+            label: format!("git dirty ({})", radar.branch),
+            entries,
+            truncated: false,
+        };
+        match pane {
+            SftpPane::Local => {
+                self.sftp.local_panelized = Some(view);
+                self.sftp.local_filter.clear();
+                self.sftp.local_selected = 0;
+            }
+            SftpPane::Remote => {
+                self.sftp.remote_panelized = Some(view);
+                self.sftp.remote_filter.clear();
+                self.sftp.remote_selected = 0;
+            }
+        }
+        self.set_success(format!("Panelized {count} Git-dirty file(s)"));
+    }
+
     fn prepare_transfer_for_items(
         &mut self,
         op: TransferOp,
@@ -8862,7 +11019,12 @@ impl App {
 
     fn trigger_file_diff(&mut self) {
         if !self.sftp.is_dual_pane() {
-            self.set_error("Open local dual-pane ('p') or connect SFTP to diff two files");
+            if self.try_trigger_git_head_diff_for_selected() {
+                return;
+            }
+            self.set_error(
+                "Open local dual-pane ('p'), connect SFTP, or select a Git-modified file to diff",
+            );
             return;
         }
         let left_sel = self.sftp.selected_local().cloned();
@@ -8879,6 +11041,8 @@ impl App {
                     .cloned()
                 {
                     (l, r)
+                } else if self.try_trigger_git_head_diff_for_selected() {
+                    return;
                 } else {
                     self.set_error("Select a file in both panes (or matching filename opposite)");
                     return;
@@ -8893,12 +11057,17 @@ impl App {
                     .cloned()
                 {
                     (l, r)
+                } else if self.try_trigger_git_head_diff_for_selected() {
+                    return;
                 } else {
                     self.set_error("Select a file in both panes (or matching filename opposite)");
                     return;
                 }
             }
             _ => {
+                if self.try_trigger_git_head_diff_for_selected() {
+                    return;
+                }
                 self.set_error("Select a file in both panes to compare contents");
                 return;
             }
@@ -9703,6 +11872,7 @@ impl App {
             ActionId::FilesDirSize => self.trigger_dir_size(),
             ActionId::FilesWhaleMode => self.toggle_whale_mode(),
             ActionId::FilesRunAction => self.open_file_action_picker_from_pane(),
+            ActionId::FilesGitTower => self.open_git_tower(),
             ActionId::FilesStageToggle => self.toggle_stage_active(),
             ActionId::FilesOpenStaging => self.open_staging_modal(),
             ActionId::FilesQuitCd => self.trigger_quit_cd(),
@@ -11620,5 +13790,70 @@ mod tests {
             app.status.text
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"\xe0# r\xe9seau\n");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_basket_names_files_from_the_repository_even_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(dir.path().join("repo/src")).unwrap();
+        std::fs::create_dir(dir.path().join("repo-old")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("repo"), &link).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&link)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let entry = |path: PathBuf| {
+            std::fs::write(&path, "one\n").unwrap();
+            FileEntry {
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
+                is_dir: false,
+                is_symlink: false,
+                is_parent: false,
+                size: 4,
+                mode: 0o644,
+                permissions: "-rw-r--r--".into(),
+                modified: None,
+            }
+        };
+        let old = entry(dir.path().join("repo-old/x.rs"));
+        let cfg = dir.path().join("config");
+        std::fs::write(&cfg, "Host web\n").unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.sftp.local_dir = link.join("src");
+        app.sftp.local_git = crate::git::fetch_local_git_radar_blocking(&app.sftp.local_dir);
+        // `app.rs` was put in the basket from the directory above.
+        app.sftp.local_staged = vec![
+            entry(link.join("src/a.rs")),
+            entry(link.join("app.rs")),
+            old.clone(),
+        ];
+        let refs = |app: &App, is_remote| {
+            let (base, paths) = app.basket_paths(is_remote);
+            crate::git::build_ai_at_paths(&paths, &base)
+        };
+        assert_eq!(
+            refs(&app, false),
+            format!("@src/a.rs @app.rs @{}", old.path)
+        );
+        let (base, paths) = app.basket_paths(false);
+        let (md, included, _) = crate::git::build_local_ai_context_bundle(&paths, &base, 1024);
+        assert_eq!(included, 3);
+        assert!(
+            md.contains("### `src/a.rs`") && md.contains("### `app.rs`"),
+            "{md}"
+        );
+
+        // A server gives no way to resolve links but the directory shown.
+        app.sftp.remote_git = app.sftp.local_git.clone();
+        app.sftp.remote_staged = app.sftp.local_staged[..1].to_vec();
+        assert_eq!(refs(&app, true), "@src/a.rs");
+
+        app.sftp.local_git = None;
+        app.sftp.local_staged.truncate(1);
+        assert_eq!(refs(&app, false), "@a.rs");
     }
 }

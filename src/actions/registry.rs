@@ -118,6 +118,7 @@ pub enum ActionId {
     FilesStageToggle,
     FilesOpenStaging,
     FilesRunAction,
+    FilesGitTower,
     FilesQuitCd,
     FilesRsyncSync,
     FilesDisconnect,
@@ -216,6 +217,7 @@ impl ActionId {
             Self::FilesStageToggle => "stage_toggle",
             Self::FilesOpenStaging => "open_staging",
             Self::FilesRunAction => "run_action",
+            Self::FilesGitTower => "git_tower",
             Self::FilesQuitCd => "quit_cd",
             Self::FilesRsyncSync => "rsync",
             Self::FilesDisconnect => "disconnect",
@@ -583,6 +585,7 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
         | ActionId::FilesStageToggle
         | ActionId::FilesOpenStaging
         | ActionId::FilesRunAction
+        | ActionId::FilesGitTower
         | ActionId::FilesQuitCd => ActionAvailability::available(),
         ActionId::FilesDisconnect => match remote_alias {
             Some(a) => ActionAvailability::available_with(format!("Disconnect SFTP ({a})")),
@@ -1227,6 +1230,14 @@ static ACTIONS: &[ActionSpec] = &[
         category: "Files",
         scope: ActionScope::Files,
         default_key: "!",
+    },
+    ActionSpec {
+        id: ActionId::FilesGitTower,
+        label: "Git Control Tower (G)",
+        keywords: "git status dirty diff graph branch tag worktree ai review tower",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "G",
     },
     ActionSpec {
         id: ActionId::FilesQuitCd,

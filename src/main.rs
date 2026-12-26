@@ -6,6 +6,7 @@ mod config;
 mod doctor;
 mod editor;
 mod fsutil;
+mod git;
 mod sftp;
 mod ssh;
 mod text_encoding;

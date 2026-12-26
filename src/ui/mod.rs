@@ -1,5 +1,6 @@
 pub mod bookmarks;
 pub mod editor_view;
+pub mod git_tower;
 pub mod help;
 pub mod history;
 pub mod hosts;
@@ -76,6 +77,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     app.ui_rects.buttons.clear();
     if let crate::app::Modal::MiniEditor(ed) = &mut app.modal {
         app.ui_rects.editor = editor_view::render_mini_editor(frame, ed);
+    } else if let crate::app::Modal::GitTower(state) = &app.modal {
+        app.ui_rects.git_tower = git_tower::render_git_tower_modal(frame, state);
     } else {
         if matches!(app.modal, crate::app::Modal::Help(_)) {
             app.ui_rects.help_max_scroll = help::max_scroll(frame.area(), app);
@@ -213,6 +216,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::FilesChmod, "chmod"),
             act(ActionId::FilesToggleDiff, "Diff"),
             act(ActionId::FilesContentDiff, "FDiff"),
+            act(ActionId::FilesGitTower, "Git"),
             act(ActionId::FilesDirSize, "Size"),
             act(ActionId::FilesCopyPath, "Path"),
             act(ActionId::FilesAttach, "Attach"),
@@ -247,6 +251,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::FilesChmod, "chmod"),
             act(ActionId::FilesToggleDiff, "Diff"),
             act(ActionId::FilesContentDiff, "FDiff"),
+            act(ActionId::FilesGitTower, "Git"),
             act(ActionId::FilesDirSize, "Size"),
             act(ActionId::FilesCopyPath, "Path"),
             act(ActionId::FilesGotoPath, "cd"),
@@ -273,6 +278,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::OpenBookmarks, "Bm"),
             act(ActionId::AddBookmark, "+Bm"),
             act(ActionId::FilesExternalEdit, "$ED"),
+            act(ActionId::FilesGitTower, "Git"),
             act(ActionId::FilesDirSize, "Size"),
             act(ActionId::FilesCopyPath, "Path"),
             act(ActionId::FilesFilter, "Filter"),
@@ -1533,5 +1539,397 @@ mod tests {
         assert_eq!(app.snippet_kind_filter, crate::app::SnippetKindFilter::Host);
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
         assert_eq!(app.snippet_kind_filter, crate::app::SnippetKindFilter::File);
+    }
+
+    #[test]
+    fn git_radar_filter_and_ai_review_tower_render_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        let init = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root.path())
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        init(&["init", "-b", "main"]);
+        std::fs::write(root.path().join("app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.path().join("clean.txt"), "unchanged\n").unwrap();
+        init(&["add", "."]);
+        init(&["commit", "-m", "initial"]);
+        init(&["tag", "v0.1"]);
+
+        // Create an AI agent branch off main with a commit so branch tree & divergence mini-graph appear
+        init(&["checkout", "-b", "agent/ui"]);
+        std::fs::write(root.path().join("ui.rs"), "// agent ui work\n").unwrap();
+        init(&["add", "ui.rs"]);
+        init(&["commit", "-m", "agent ui refactor"]);
+        init(&["checkout", "main"]);
+
+        // Simulate an AI agent modifying app.rs and dropping a sensitive .env file
+        std::fs::write(
+            root.path().join("app.rs"),
+            "fn main() { println!(\"hi\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join(".env"), "API_KEY=secret\n").unwrap();
+
+        let cfg = root.path().join("ssh_config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.show_hidden = true;
+        app.sftp.local_dir = root.path().to_path_buf();
+        app.sftp.refresh_local().unwrap();
+        app.sftp.local_git = crate::git::fetch_local_git_radar_blocking(root.path());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let main_txt = buffer_text(&terminal);
+        assert!(main_txt.contains("[main *"), "{main_txt}");
+        assert!(main_txt.contains("v0.1"), "{main_txt}");
+
+        // Filter with `g:` isolates only Git-dirty files (excludes clean.txt)
+        app.sftp.local_filter = "g:".to_string();
+        let vis: Vec<&str> = app
+            .sftp
+            .visible_local_entries()
+            .into_iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert!(vis.contains(&"app.rs"), "{vis:?}");
+        assert!(vis.contains(&".env"), "{vis:?}");
+        assert!(!vis.contains(&"clean.txt"), "{vis:?}");
+
+        // Press 'G' -> opens redesigned full-width Git Control Tower
+        app.sftp.local_filter.clear();
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        assert!(matches!(app.modal, Modal::GitTower(_)));
+
+        // Inject loaded tower bundle + ref diff payload (sync test helper)
+        let bundle = crate::git::fetch_local_tower_bundle_blocking(root.path()).unwrap();
+        if let Modal::GitTower(ref mut tower) = app.modal {
+            tower.bundle = bundle;
+            tower.loading = false;
+            tower.clamp_selection();
+            if let Some((left, right, label, is_single)) = tower.comparison_spec()
+                && let Some(payload) = crate::git::fetch_local_ref_changes_blocking(
+                    root.path(),
+                    &left,
+                    &right,
+                    is_single,
+                )
+            {
+                tower.ref_diff = crate::git::GitRefDiffSummary {
+                    label,
+                    left_ref: payload.resolved_left,
+                    right_ref: right,
+                    files: payload.files,
+                    commit_meta: payload.commit_meta,
+                    mini_graph: payload.mini_graph,
+                    loading: false,
+                    error: None,
+                };
+            }
+        }
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let graph_txt = buffer_text(&terminal);
+        assert!(graph_txt.contains("Git Control Tower"), "{graph_txt}");
+        assert!(graph_txt.contains("[1] Graph"), "{graph_txt}");
+        assert!(graph_txt.contains("Commit Details"), "{graph_txt}");
+        assert!(graph_txt.contains("agent ui refactor"), "{graph_txt}");
+
+        // Switch to [2] Branches -> verify branch tree, divergence gauge (+1), and Mini-Graph
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        if let Modal::GitTower(ref mut tower) = app.modal
+            && let Some((left, right, label, is_single)) = tower.comparison_spec()
+            && let Some(payload) =
+                crate::git::fetch_local_ref_changes_blocking(root.path(), &left, &right, is_single)
+        {
+            tower.ref_diff = crate::git::GitRefDiffSummary {
+                label,
+                left_ref: payload.resolved_left,
+                right_ref: right,
+                files: payload.files,
+                commit_meta: payload.commit_meta,
+                mini_graph: payload.mini_graph,
+                loading: false,
+                error: None,
+            };
+        }
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let br_txt = buffer_text(&terminal);
+        assert!(br_txt.contains("↑Ahead ↓Behind"), "{br_txt}");
+        assert!(br_txt.contains("agent/ui"), "{br_txt}");
+        assert!(br_txt.contains("↑1"), "{br_txt}");
+        assert!(br_txt.contains("Mini-Graph: HEAD..agent/ui"), "{br_txt}");
+        assert!(br_txt.contains("ui.rs"), "{br_txt}");
+
+        // Test live '/' filter on Branches
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "agent".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        if let Modal::GitTower(ref tower) = app.modal {
+            assert_eq!(tower.visible_branch_indices().len(), 1);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)); // clears filter
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("Worktrees"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("v0.1"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        if let Modal::GitTower(ref tower) = app.modal {
+            assert_eq!(tower.base_ref.as_deref(), Some("v0.1"));
+        }
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let dirty_txt = buffer_text(&terminal);
+        assert!(dirty_txt.contains("SENSITIVE"), "{dirty_txt}");
+
+        // Press 'p' on Dirty -> panelizes dirty files into [2] Files
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.sftp.local_panelized.is_some());
+
+        // Stage app.rs and verify AI Context actions ('@' and 'A') in Staging modal
+        app.sftp.local_panelized = None;
+        app.sftp.refresh_local().unwrap();
+        app.sftp.local_selected = app
+            .sftp
+            .visible_local_entries()
+            .iter()
+            .position(|e| e.name == "app.rs")
+            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Modal::Staging(_)));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let st_txt = buffer_text(&terminal);
+        assert!(st_txt.contains("AI ctx"), "{st_txt}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert!(
+            app.status.text.contains("Copied AI context"),
+            "{}",
+            app.status.text
+        );
+    }
+
+    #[test]
+    fn git_tower_and_header_tabs_switch_with_mouse() {
+        use crate::app::{GitTowerFocus, GitTowerTab, Modal};
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = root.path().join("ssh_config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+        let backend = TestBackend::new(130, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let click = |app: &mut App, col: u16, row: u16| {
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+
+        // 1. Verify clicking all 4 main header tabs (including right edge of [4] Snippets)
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let find_text = |term: &Terminal<TestBackend>, needle: &str| -> (u16, u16) {
+            let buf = term.backend().buffer();
+            for y in 0..buf.area.height {
+                let mut line = String::new();
+                for x in 0..buf.area.width {
+                    line.push_str(buf[(x, y)].symbol());
+                }
+                if let Some(byte_idx) = line.find(needle) {
+                    let col = crate::ui::text::width(&line[..byte_idx]) as u16;
+                    return (col, y);
+                }
+            }
+            panic!("text {needle:?} not found in rendered buffer");
+        };
+
+        for (needle, expected) in [
+            ("[2] Files", ActiveTab::Sftp),
+            ("[3] Tunnels", ActiveTab::Tunnels),
+            ("[4] Snippets", ActiveTab::Snippets),
+            ("[1] Hosts", ActiveTab::Hosts),
+        ] {
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            let (col, row) = find_text(&terminal, needle);
+            // Click both the start and the end of the tab label
+            click(&mut app, col, row);
+            assert_eq!(app.active_tab, expected, "clicking start of {needle:?}");
+            app.active_tab = if expected == ActiveTab::Hosts {
+                ActiveTab::Sftp
+            } else {
+                ActiveTab::Hosts
+            };
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            click(&mut app, col + needle.len() as u16 - 1, row);
+            assert_eq!(app.active_tab, expected, "clicking end of {needle:?}");
+        }
+
+        // 2. Clicking Target Scope bar in [4] Snippets cycles scope
+        app.active_tab = ActiveTab::Snippets;
+        let initial_scope = app.snippet_scope;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let scope_bar = app.ui_rects.snippets_scope_bar;
+        click(&mut app, scope_bar.x + 2, scope_bar.y + 1);
+        assert_ne!(app.snippet_scope, initial_scope);
+
+        // 3. Git Control Tower: clicking all 5 tabs, filter pill, top rows, and files rows
+        let repo = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(repo.path().join("a.rs"), "fn a() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+        run_git(&["checkout", "-b", "feat/mouse"]);
+        std::fs::write(repo.path().join("b.rs"), "fn b() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "add b"]);
+
+        let radar = crate::git::fetch_local_git_radar_blocking(repo.path()).unwrap();
+        let bundle = crate::git::fetch_local_tower_bundle_blocking(repo.path()).unwrap();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = repo.path().to_path_buf();
+        app.sftp.local_git = Some(radar);
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        if let Modal::GitTower(ref mut tower) = app.modal {
+            tower.bundle = bundle;
+            tower.loading = false;
+            tower.filter_active = true; // Tab clicks must still work even while filtering!
+            tower.ref_diff = crate::git::GitRefDiffSummary {
+                label: "HEAD~1..HEAD".to_string(),
+                left_ref: "HEAD~1".to_string(),
+                right_ref: "HEAD".to_string(),
+                files: vec![
+                    crate::git::GitRefFileChange {
+                        status: 'A',
+                        rel_path: "b.rs".to_string(),
+                        added: Some(1),
+                        removed: Some(0),
+                        sensitive: false,
+                    },
+                    crate::git::GitRefFileChange {
+                        status: 'M',
+                        rel_path: "a.rs".to_string(),
+                        added: Some(2),
+                        removed: Some(1),
+                        sensitive: false,
+                    },
+                ],
+                commit_meta: None,
+                mini_graph: Vec::new(),
+                loading: false,
+                error: None,
+            };
+        }
+
+        for (needle, expected_tab) in [
+            ("[2] Branches", GitTowerTab::Branches),
+            ("[3] Worktrees", GitTowerTab::Worktrees),
+            ("[4] Tags/CP", GitTowerTab::Tags),
+            ("[5] Dirty", GitTowerTab::Dirty),
+            ("[1] Graph", GitTowerTab::Graph),
+            ("[2] Branches", GitTowerTab::Branches),
+        ] {
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            let (col, row) = find_text(&terminal, needle);
+            click(&mut app, col + 2, row);
+            if let Modal::GitTower(ref tower) = app.modal {
+                assert_eq!(tower.tab, expected_tab, "clicking {needle:?}");
+                assert!(!tower.filter_active);
+            } else {
+                panic!("expected GitTower modal");
+            }
+        }
+
+        // Click filter pill -> activates filter
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let fp = app.ui_rects.git_tower.filter_pill;
+        click(&mut app, fp.x + 1, fp.y);
+        if let Modal::GitTower(ref tower) = app.modal {
+            assert!(tower.filter_active);
+        }
+
+        // Click second row in Branches table -> exits filter, focuses Left, selects row 1
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let top = app.ui_rects.git_tower.top_pane;
+        click(&mut app, top.x + 4, top.y + 3); // top border (0), header (1), row 0 (2), row 1 (3)
+        if let Modal::GitTower(ref tower) = app.modal {
+            assert!(!tower.filter_active);
+            assert_eq!(tower.focus, GitTowerFocus::Left);
+            assert_eq!(tower.selected, 1);
+        }
+
+        // Populate ref_diff files after branch click triggered async reload, then click Changed Files row 1
+        if let Modal::GitTower(ref mut tower) = app.modal {
+            tower.ref_diff.loading = false;
+            tower.ref_diff.files = vec![
+                crate::git::GitRefFileChange {
+                    status: 'A',
+                    rel_path: "b.rs".to_string(),
+                    added: Some(1),
+                    removed: Some(0),
+                    sensitive: false,
+                },
+                crate::git::GitRefFileChange {
+                    status: 'M',
+                    rel_path: "a.rs".to_string(),
+                    added: Some(2),
+                    removed: Some(1),
+                    sensitive: false,
+                },
+            ];
+        }
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let files = app.ui_rects.git_tower.files_table;
+        click(&mut app, files.x + 4, files.y + 2); // top border (0), row 0 (1), row 1 (2)
+        if let Modal::GitTower(ref tower) = app.modal {
+            assert_eq!(tower.focus, GitTowerFocus::Files);
+            assert_eq!(tower.file_selected, 1);
+        }
+
+        // Hover-scroll up over Changed Files moves file_selected back to 0 without changing top selection
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: files.x + 4,
+            row: files.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        if let Modal::GitTower(ref tower) = app.modal {
+            assert_eq!(tower.focus, GitTowerFocus::Files);
+            assert_eq!(tower.file_selected, 0);
+            assert_eq!(tower.selected, 1);
+        }
     }
 }
