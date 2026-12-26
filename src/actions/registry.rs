@@ -114,6 +114,11 @@ pub enum ActionId {
     FilesToggleDiff,
     FilesContentDiff,
     FilesDirSize,
+    FilesWhaleMode,
+    FilesStageToggle,
+    FilesOpenStaging,
+    FilesRunAction,
+    FilesQuitCd,
     FilesRsyncSync,
     FilesDisconnect,
     FilesSsh,
@@ -207,6 +212,11 @@ impl ActionId {
             Self::FilesToggleDiff => "diff",
             Self::FilesContentDiff => "file_diff",
             Self::FilesDirSize => "dir_size",
+            Self::FilesWhaleMode => "whale_mode",
+            Self::FilesStageToggle => "stage_toggle",
+            Self::FilesOpenStaging => "open_staging",
+            Self::FilesRunAction => "run_action",
+            Self::FilesQuitCd => "quit_cd",
             Self::FilesRsyncSync => "rsync",
             Self::FilesDisconnect => "disconnect",
             Self::FilesSsh => "ssh",
@@ -568,7 +578,12 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
                 ActionAvailability::unavailable("Connect SFTP or open local dual-pane ('p') first")
             }
         }
-        ActionId::FilesDirSize => ActionAvailability::available(),
+        ActionId::FilesDirSize
+        | ActionId::FilesWhaleMode
+        | ActionId::FilesStageToggle
+        | ActionId::FilesOpenStaging
+        | ActionId::FilesRunAction
+        | ActionId::FilesQuitCd => ActionAvailability::available(),
         ActionId::FilesDisconnect => match remote_alias {
             Some(a) => ActionAvailability::available_with(format!("Disconnect SFTP ({a})")),
             None => ActionAvailability::unavailable("No active SFTP connection"),
@@ -1180,6 +1195,46 @@ static ACTIONS: &[ActionSpec] = &[
         category: "Files",
         scope: ActionScope::Files,
         default_key: "S",
+    },
+    ActionSpec {
+        id: ActionId::FilesWhaleMode,
+        label: "Toggle Whale Spotting (visual disk usage bars + size sort)",
+        keywords: "whale disk usage bars space du size broot",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "w",
+    },
+    ActionSpec {
+        id: ActionId::FilesStageToggle,
+        label: "Stage / Unstage items in multi-directory basket",
+        keywords: "stage basket collect multi-directory mark broot",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "t",
+    },
+    ActionSpec {
+        id: ActionId::FilesOpenStaging,
+        label: "Open Staging Area (multi-directory basket)",
+        keywords: "staging area basket batch copy move delete broot",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "ctrl+t",
+    },
+    ActionSpec {
+        id: ActionId::FilesRunAction,
+        label: "Run File Action / Snippet (!)",
+        keywords: "action snippet verb shell command tar archive checksum broot",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "!",
+    },
+    ActionSpec {
+        id: ActionId::FilesQuitCd,
+        label: "Quit and print active local directory for shell cd",
+        keywords: "cd quit shell directory print-dir broot",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "alt+enter",
     },
     ActionSpec {
         id: ActionId::FilesRsyncSync,

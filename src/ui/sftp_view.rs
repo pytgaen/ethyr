@@ -10,7 +10,10 @@ use crate::actions::ActionId;
 use crate::app::{App, SftpPane};
 use crate::sftp::sync::{DiffStatus, PaneDiffSummary, compute_pane_diff};
 use crate::sftp::sync_run::SyncState;
-use crate::sftp::{FileEntry, FileTotal, TransferOp, TransferProgress, TransferSize, format_size};
+use crate::sftp::{
+    FileEntry, FileTotal, TransferOp, TransferProgress, TransferSize, effective_entry_size,
+    format_size,
+};
 use crate::ui::text::{column_widths, truncate_middle, width};
 use crate::ui::{compact_bar, is_compact, theme};
 
@@ -53,6 +56,22 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         format!(" [{} marked]", app.sftp.local_marked.len())
     };
 
+    let local_staged_paths: HashSet<String> = app
+        .sftp
+        .local_staged
+        .iter()
+        .map(|e| e.path.clone())
+        .collect();
+    let remote_staged_paths: HashSet<String> = if local_dual {
+        local_staged_paths.clone()
+    } else {
+        app.sftp
+            .remote_staged
+            .iter()
+            .map(|e| e.path.clone())
+            .collect()
+    };
+
     if dual_pane {
         let remote_entries = app.sftp.visible_remote_entries();
         let remote_sel_badge = if app.sftp.remote_marked.is_empty() {
@@ -66,13 +85,38 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             chunks[1].width / 2
         };
+        let local_whale_badge = if app.sftp.whale_mode {
+            let total: u64 = app
+                .sftp
+                .local_entries
+                .iter()
+                .map(|e| effective_entry_size(e, &app.sftp.local_dir_sizes))
+                .sum();
+            format!(" [WHALE • {}]", format_size(total))
+        } else {
+            String::new()
+        };
+        let remote_whale_badge = if app.sftp.whale_mode {
+            let total: u64 = app
+                .sftp
+                .remote_entries
+                .iter()
+                .map(|e| effective_entry_size(e, &app.sftp.remote_dir_sizes))
+                .sum();
+            format!(" [WHALE • {}]", format_size(total))
+        } else {
+            String::new()
+        };
+        let local_badge_full = format!("{local_sel_badge}{local_whale_badge}");
+        let remote_badge_full = format!("{remote_sel_badge}{remote_whale_badge}");
+
         let remote_title = if let Some(pv) = &app.sftp.remote_panelized {
             let prefix = if local_dual {
                 " Local (Right) "
             } else {
                 " Remote "
             };
-            panelized_title(prefix, pv, &remote_sel_badge, pane_width)
+            panelized_title(prefix, pv, &remote_badge_full, pane_width)
         } else if local_dual {
             pane_title(
                 if narrow {
@@ -81,7 +125,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                     " Local (Right): "
                 },
                 &app.sftp.right_local_dir.display().to_string(),
-                &remote_sel_badge,
+                &remote_badge_full,
                 pane_width,
             )
         } else {
@@ -101,7 +145,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         format!(" Remote ({alias}{prod_badge}): ")
                     },
                     &app.sftp.remote_dir,
-                    &remote_sel_badge,
+                    &remote_badge_full,
                     pane_width,
                 ),
                 Some(alias) => format!(" Remote ({alias}): disconnected "),
@@ -121,7 +165,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                     app.ui_rects.sftp_local = chunks[1];
                     app.ui_rects.sftp_remote = Rect::default();
                     let local_title = if let Some(pv) = &app.sftp.local_panelized {
-                        panelized_title(" Local ", pv, &local_sel_badge, chunks[1].width)
+                        panelized_title(" Local ", pv, &local_badge_full, chunks[1].width)
                     } else {
                         pane_title(
                             if local_dual {
@@ -130,7 +174,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                                 " Local [Tab→Remote]: "
                             },
                             &app.sftp.local_dir.display().to_string(),
-                            &local_sel_badge,
+                            &local_badge_full,
                             chunks[1].width,
                         )
                     };
@@ -140,9 +184,11 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         &local_title,
                         &local_entries,
                         &app.sftp.local_marked,
+                        &local_staged_paths,
                         &app.sftp.local_dir_sizes,
                         &app.sftp.dir_size_pending,
                         diff_summary.as_ref().map(|d| &d.local),
+                        app.sftp.whale_mode,
                         app.sftp.local_selected,
                         true,
                         None,
@@ -158,9 +204,11 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         &remote_title,
                         &remote_entries,
                         &app.sftp.remote_marked,
+                        &remote_staged_paths,
                         &app.sftp.remote_dir_sizes,
                         &app.sftp.dir_size_pending,
                         diff_summary.as_ref().map(|d| &d.remote),
+                        app.sftp.whale_mode,
                         app.sftp.remote_selected,
                         true,
                         empty_hint,
@@ -183,7 +231,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     " Local "
                 };
-                panelized_title(prefix, pv, &local_sel_badge, panes[0].width)
+                panelized_title(prefix, pv, &local_badge_full, panes[0].width)
             } else {
                 pane_title(
                     if local_dual {
@@ -192,7 +240,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         " Local: "
                     },
                     &app.sftp.local_dir.display().to_string(),
-                    &local_sel_badge,
+                    &local_badge_full,
                     panes[0].width,
                 )
             };
@@ -202,9 +250,11 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 &local_title,
                 &local_entries,
                 &app.sftp.local_marked,
+                &local_staged_paths,
                 &app.sftp.local_dir_sizes,
                 &app.sftp.dir_size_pending,
                 diff_summary.as_ref().map(|d| &d.local),
+                app.sftp.whale_mode,
                 app.sftp.local_selected,
                 app.sftp.active_pane == SftpPane::Local,
                 None,
@@ -216,9 +266,11 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 &remote_title,
                 &remote_entries,
                 &app.sftp.remote_marked,
+                &remote_staged_paths,
                 &app.sftp.remote_dir_sizes,
                 &app.sftp.dir_size_pending,
                 diff_summary.as_ref().map(|d| &d.remote),
+                app.sftp.whale_mode,
                 app.sftp.remote_selected,
                 app.sftp.active_pane == SftpPane::Remote,
                 empty_hint,
@@ -233,13 +285,25 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         app.ui_rects.sftp_remote = Rect::default();
         app.ui_rects.sftp_remote_offset = 0;
 
+        let whale_badge = if app.sftp.whale_mode {
+            let total: u64 = app
+                .sftp
+                .local_entries
+                .iter()
+                .map(|e| effective_entry_size(e, &app.sftp.local_dir_sizes))
+                .sum();
+            format!(" [WHALE • {}]", format_size(total))
+        } else {
+            String::new()
+        };
+        let badge_full = format!("{local_sel_badge}{whale_badge}");
         let local_title = if let Some(pv) = &app.sftp.local_panelized {
-            panelized_title(" Local Files ", pv, &local_sel_badge, chunks[1].width)
+            panelized_title(" Local Files ", pv, &badge_full, chunks[1].width)
         } else {
             pane_title(
                 " Local Files: ",
                 &app.sftp.local_dir.display().to_string(),
-                &local_sel_badge,
+                &badge_full,
                 chunks[1].width,
             )
         };
@@ -249,9 +313,11 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
             &local_title,
             &local_entries,
             &app.sftp.local_marked,
+            &local_staged_paths,
             &app.sftp.local_dir_sizes,
             &app.sftp.dir_size_pending,
             None,
+            app.sftp.whale_mode,
             app.sftp.local_selected,
             true,
             None,
@@ -314,6 +380,7 @@ fn render_sftp_toolbar(
             k(ActionId::FilesToggleHidden)
         ),
     ];
+
     if dual_pane {
         settings.push(match diff {
             Some(d) => format!(
@@ -328,6 +395,16 @@ fn render_sftp_toolbar(
     } else {
         settings.push(format!("Dual [{}]: Off", k(ActionId::FilesToggleDualPane)));
         settings.push("[1] Hosts → f: connect remote".to_string());
+    }
+    let staged_total = app.sftp.local_staged.len() + app.sftp.remote_staged.len();
+    if staged_total > 0 {
+        settings.insert(
+            0,
+            format!(
+                "★ Staged [{}]: {staged_total}",
+                k(ActionId::FilesOpenStaging)
+            ),
+        );
     }
     let active_query = app.sftp.active_filter();
 
@@ -461,9 +538,11 @@ fn render_pane(
     title: &str,
     entries: &[&FileEntry],
     marked: &HashSet<String>,
+    staged: &HashSet<String>,
     dir_sizes: &HashMap<String, u64>,
     dir_size_pending: &HashSet<String>,
     diff_map: Option<&HashMap<String, DiffStatus>>,
+    whale_mode: bool,
     selected: usize,
     active: bool,
     empty_hint: Option<&str>,
@@ -489,11 +568,24 @@ fn render_pane(
     }
 
     let show_modified = area.width >= 60;
-    let show_perms = area.width >= 48;
+    let show_whale_bar = whale_mode && area.width >= 48;
+    let show_perms = !whale_mode && area.width >= 48;
     let show_size = area.width >= 36;
+    let pane_total_bytes: u64 = if show_whale_bar {
+        entries
+            .iter()
+            .map(|e| effective_entry_size(e, dir_sizes))
+            .sum()
+    } else {
+        0
+    };
 
     let mut header_cells = vec![Cell::from(" "), Cell::from("Name")];
     let mut widths = vec![Constraint::Length(2), Constraint::Fill(1)];
+    if show_whale_bar {
+        header_cells.push(Cell::from("Usage"));
+        widths.push(Constraint::Length(14));
+    }
     if show_size {
         header_cells.push(Cell::from("Size"));
         widths.push(Constraint::Length(9));
@@ -521,12 +613,19 @@ fn render_pane(
         .iter()
         .map(|e| {
             let is_marked = !e.is_parent && marked.contains(&e.path);
+            let is_staged = !e.is_parent && staged.contains(&e.path);
             let diff_status = diff_map.and_then(|m| m.get(&e.path).copied());
 
             let mark_cell = if is_marked {
                 Cell::from("✓").style(
                     Style::default()
                         .fg(theme::accent_green())
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else if is_staged {
+                Cell::from("★").style(
+                    Style::default()
+                        .fg(theme::accent_yellow())
                         .add_modifier(Modifier::BOLD),
                 )
             } else if let Some(ds) = diff_status {
@@ -608,6 +707,37 @@ fn render_pane(
                 .unwrap_or_else(|| "—".to_string());
 
             let mut cells = vec![mark_cell, Cell::from(display_name).style(name_style)];
+            if show_whale_bar {
+                let usage_cell = if e.is_parent {
+                    Cell::from("").style(theme::muted_style())
+                } else if e.is_dir && dir_size_pending.contains(&e.path) {
+                    Cell::from("counting…").style(Style::default().fg(theme::accent_yellow()))
+                } else {
+                    let sz = effective_entry_size(e, dir_sizes);
+                    let ratio = if pane_total_bytes > 0 {
+                        (sz as f64 / pane_total_bytes as f64).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let pct = (ratio * 100.0).round() as u8;
+                    let filled = ((ratio * 8.0).round() as usize).min(8);
+                    let bar = format!(
+                        "{}{} {:>3}%",
+                        "█".repeat(filled),
+                        "░".repeat(8 - filled),
+                        pct
+                    );
+                    let bar_color = if pct >= 50 {
+                        theme::accent_red()
+                    } else if pct >= 20 {
+                        theme::accent_yellow()
+                    } else {
+                        theme::accent_teal()
+                    };
+                    Cell::from(bar).style(Style::default().fg(bar_color))
+                };
+                cells.push(usage_cell);
+            }
             if show_size {
                 cells.push(Cell::from(size_str).style(size_style));
             }

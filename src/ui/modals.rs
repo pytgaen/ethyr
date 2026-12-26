@@ -6,14 +6,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::app::{
-    App, Button, ConfirmGuard, CopyKeyModalState, CopyOptionsState, FilePreviewState,
-    FindModalState, HostFormState, HostKeyDiagModalState, InputAction, InputModalState,
-    InteractiveAuthModalState, Modal, OverwriteGuardState, RemoteTmuxModalState, SnippetFormState,
-    TunnelFormState,
+    ActionOutputState, App, Button, ConfirmGuard, CopyKeyModalState, CopyOptionsState,
+    FileActionPickerState, FilePreviewState, FindModalState, HostFormState, HostKeyDiagModalState,
+    InputAction, InputModalState, InteractiveAuthModalState, Modal, OverwriteGuardState,
+    RemoteTmuxModalState, SnippetFormState, StagingModalState, TunnelFormState,
 };
 use crate::sftp::diff::{DiffRow, FileDiffState, SideKind};
 use crate::sftp::format_size;
 use crate::sftp::sync::{RsyncJob, SyncDirection};
+use crate::ssh::snippets::{SnippetExecStatus, SnippetKind, expand_file_command};
 use crate::ui::editor_view::highlight_line_spans;
 use crate::ui::text::{truncate_middle, width, wrapped_rows};
 use crate::ui::{bookmarks, help, history, palette, settings, sync, theme};
@@ -97,6 +98,9 @@ pub fn render_modal(frame: &mut Frame, app: &App, modal: &Modal) -> Vec<Button> 
         Modal::FilePreview(preview) => render_file_preview_modal(frame, preview),
         Modal::FileDiff(diff) => render_file_diff_modal(frame, diff),
         Modal::Find(state) => render_find_modal(frame, state),
+        Modal::Staging(state) => render_staging_modal(frame, state, app),
+        Modal::FileActionPicker(state) => render_file_action_picker_modal(frame, state, app),
+        Modal::ActionOutput(state) => render_action_output_modal(frame, state),
         Modal::SnippetForm(form) => render_snippet_form(frame, form),
         Modal::SyncConfirm(job) => {
             return render_sync_confirm_modal(frame, job, app.is_protected_alias(&job.host_alias));
@@ -459,7 +463,7 @@ fn render_file_preview_modal(frame: &mut Frame, preview: &FilePreviewState) {
         ""
     };
     let mode_badge = if preview.hex_mode {
-        " [HEX]"
+        " [HEX]".to_string()
     } else {
         preview.syntax_badge()
     };
@@ -954,14 +958,439 @@ fn render_find_modal(frame: &mut Frame, state: &FindModalState) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn render_staging_modal(frame: &mut Frame, state: &StagingModalState, app: &App) {
+    let full = frame.area();
+    let height = full.height.saturating_sub(6).clamp(12, 26);
+    let area = centered_rect(82, height, full);
+    frame.render_widget(Clear, area);
+
+    let items = if state.is_remote {
+        &app.sftp.remote_staged
+    } else {
+        &app.sftp.local_staged
+    };
+    let scope_label = if state.is_remote {
+        format!(
+            "Remote: {}",
+            app.sftp.remote_alias.as_deref().unwrap_or("disconnected")
+        )
+    } else {
+        "Local".to_string()
+    };
+    let total_bytes: u64 = items.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+    let title = format!(
+        " Staging Area — {} item(s) ({scope_label}, {}) ",
+        items.len(),
+        format_size(total_bytes)
+    );
+
+    let block = Block::default()
+        .title(title)
+        .title_style(theme::title_style())
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::accent_yellow()))
+        .style(Style::default().bg(theme::bg_surface()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(inner);
+
+    if items.is_empty() {
+        let empty = vec![
+            Line::raw(""),
+            Line::from(Span::styled(
+                format!("  No {scope_label} items staged yet."),
+                theme::muted_style(),
+            )),
+            Line::from(vec![
+                Span::styled("  Press ", theme::muted_style()),
+                Span::styled("t", theme::key_badge_style()),
+                Span::styled(
+                    " in [2] Files to collect files across directories.",
+                    theme::muted_style(),
+                ),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(empty), chunks[0]);
+    } else {
+        let visible_rows = chunks[0].height as usize;
+        let sel = state.selected.min(items.len().saturating_sub(1));
+        let start = if sel >= visible_rows {
+            sel + 1 - visible_rows
+        } else {
+            0
+        };
+        let end = (start + visible_rows).min(items.len());
+        let path_room = (chunks[0].width as usize).saturating_sub(16);
+
+        let lines: Vec<Line> = items[start..end]
+            .iter()
+            .enumerate()
+            .map(|(offset, e)| {
+                let idx = start + offset;
+                let active = idx == sel;
+                let prefix = if active { "▸ " } else { "  " };
+                let icon = if e.is_dir { "▸ " } else { "  " };
+                let size_str = if e.is_dir {
+                    "<DIR>".to_string()
+                } else {
+                    format_size(e.size)
+                };
+                let bg = if active {
+                    theme::bg_highlight()
+                } else {
+                    theme::bg_surface()
+                };
+                let path_txt = truncate_middle(&e.path, path_room);
+                let pad = path_room.saturating_sub(width(&path_txt));
+                Line::from(vec![
+                    Span::styled(
+                        format!("{prefix}{icon}{path_txt}{}", " ".repeat(pad)),
+                        Style::default()
+                            .fg(if active {
+                                theme::accent_yellow()
+                            } else if e.is_dir {
+                                theme::accent_blue()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .bg(bg),
+                    ),
+                    Span::styled(
+                        format!("  {size_str:>8} "),
+                        Style::default().fg(theme::text_muted()).bg(bg),
+                    ),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), chunks[0]);
+    }
+
+    let mut footer_spans = vec![
+        Span::styled(" c", theme::key_badge_style()),
+        Span::styled(" Copy  ", theme::muted_style()),
+        Span::styled("m", theme::key_badge_style()),
+        Span::styled(" Move  ", theme::muted_style()),
+        Span::styled("!", theme::key_badge_style()),
+        Span::styled(" Action  ", theme::muted_style()),
+        Span::styled("Y", theme::key_badge_style()),
+        Span::styled(" Paths  ", theme::muted_style()),
+        Span::styled("d", theme::key_badge_style()),
+        Span::styled(" Unstage  ", theme::muted_style()),
+        Span::styled("D", theme::key_badge_style()),
+        Span::styled(" Del  ", theme::muted_style()),
+        Span::styled("X", theme::key_badge_style()),
+        Span::styled(" Clear  ", theme::muted_style()),
+    ];
+    if app.sftp.has_remote() {
+        footer_spans.push(Span::styled("Tab", theme::key_badge_style()));
+        footer_spans.push(Span::styled(" L/R  ", theme::muted_style()));
+    }
+    footer_spans.push(Span::styled("Esc", theme::key_badge_style()));
+    footer_spans.push(Span::styled(" Close", theme::muted_style()));
+    frame.render_widget(Paragraph::new(Line::from(footer_spans)), chunks[1]);
+}
+
+fn render_file_action_picker_modal(frame: &mut Frame, state: &FileActionPickerState, app: &App) {
+    let full = frame.area();
+    let height = full.height.saturating_sub(6).clamp(15, 26);
+    let area = centered_rect(84, height, full);
+    frame.render_widget(Clear, area);
+
+    let scope = if state.ctx.is_remote {
+        format!(
+            "Remote: {}",
+            state.ctx.host_alias.as_deref().unwrap_or("remote")
+        )
+    } else {
+        "Local".to_string()
+    };
+    let target_label = if state.ctx.files.len() > 1 {
+        format!("{} items", state.ctx.files.len())
+    } else {
+        state.ctx.primary_name.clone()
+    };
+    let title = format!(" Run Action / Snippet ({scope} — {target_label}) ");
+    let block = Block::default()
+        .title(title)
+        .title_style(theme::title_style())
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::accent_mauve()))
+        .style(Style::default().bg(theme::bg_surface()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(4),
+            Constraint::Length(2),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let ext_badge = if state.show_all_ext {
+        "[all ext]"
+    } else {
+        "[matching ext]"
+    };
+    let query_line = Line::from(vec![
+        Span::styled(
+            " > ",
+            Style::default()
+                .fg(theme::accent_yellow())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{}▌", state.query),
+            Style::default()
+                .fg(theme::text_primary())
+                .bg(theme::bg_highlight()),
+        ),
+        Span::styled(
+            format!("   {ext_badge}  (filter or type !cmd for ad-hoc)"),
+            theme::muted_style(),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(query_line), chunks[0]);
+
+    let matches = app.filtered_file_actions(state);
+    let ad_hoc = state.query.trim().strip_prefix('!').map(str::trim);
+
+    let resolved_preview = if let Some(cmd) = ad_hoc
+        && !cmd.is_empty()
+    {
+        expand_file_command(cmd, &state.ctx)
+    } else if let Some(&idx) = matches.get(state.selected.min(matches.len().saturating_sub(1)))
+        && let Some(snip) = app.snippets.snippets.get(idx)
+    {
+        expand_file_command(&snip.command, &state.ctx)
+    } else if !state.query.trim().is_empty() {
+        expand_file_command(state.query.trim(), &state.ctx)
+    } else {
+        String::new()
+    };
+
+    if matches.is_empty() {
+        let mut empty_lines = vec![Line::from(Span::styled(
+            "  No matching File/Any actions.",
+            theme::muted_style(),
+        ))];
+        if !state.query.trim().is_empty() {
+            empty_lines.push(Line::from(vec![
+                Span::styled("  Press ", theme::muted_style()),
+                Span::styled("Ctrl+r", theme::key_badge_style()),
+                Span::styled(
+                    " (or prefix with '!' + Enter) to run your typed command directly.",
+                    theme::muted_style(),
+                ),
+            ]));
+        } else {
+            empty_lines.push(Line::from(vec![
+                Span::styled("  Press ", theme::muted_style()),
+                Span::styled("Ctrl+n", theme::key_badge_style()),
+                Span::styled(" to add a new File action, or ", theme::muted_style()),
+                Span::styled("Tab", theme::key_badge_style()),
+                Span::styled(" to show all extensions.", theme::muted_style()),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(empty_lines), chunks[1]);
+    } else {
+        let visible_rows = chunks[1].height as usize;
+        let sel = state.selected.min(matches.len().saturating_sub(1));
+        let start = if sel >= visible_rows {
+            sel + 1 - visible_rows
+        } else {
+            0
+        };
+        let end = (start + visible_rows).min(matches.len());
+        let cmd_room = (chunks[1].width as usize).saturating_sub(36);
+
+        let rows: Vec<Line> = matches[start..end]
+            .iter()
+            .enumerate()
+            .filter_map(|(off, &idx)| {
+                let s = app.snippets.snippets.get(idx)?;
+                let is_sel = start + off == sel;
+                let bg = if is_sel {
+                    theme::bg_highlight()
+                } else {
+                    theme::bg_surface()
+                };
+                let kind_col = match s.kind {
+                    SnippetKind::File => theme::accent_teal(),
+                    SnippetKind::Any => theme::accent_mauve(),
+                    SnippetKind::Host => theme::accent_blue(),
+                };
+                let prefix = if is_sel { "▸ " } else { "  " };
+                let name_trunc = truncate_middle(&s.name, 24);
+                let pad = 24usize.saturating_sub(width(&name_trunc));
+                let cmd_trunc = truncate_middle(&s.command, cmd_room);
+                Some(Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(theme::accent_yellow()).bg(bg)),
+                    Span::styled(
+                        format!("[{}] ", s.kind.label()),
+                        Style::default().fg(kind_col).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{name_trunc}{}  ", " ".repeat(pad)),
+                        Style::default()
+                            .fg(if is_sel {
+                                theme::accent_yellow()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .bg(bg)
+                            .add_modifier(if is_sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(
+                        cmd_trunc.into_owned(),
+                        Style::default().fg(theme::text_muted()).bg(bg),
+                    ),
+                ]))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), chunks[1]);
+    }
+
+    let preview_room = (chunks[2].width as usize).saturating_sub(14);
+    let preview_line = Line::from(vec![
+        Span::styled(" Resolved: $ ", Style::default().fg(theme::accent_green())),
+        Span::styled(
+            truncate_middle(&resolved_preview, preview_room).into_owned(),
+            Style::default().fg(theme::accent_teal()),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(preview_line), chunks[2]);
+
+    let footer = Line::from(vec![
+        Span::styled(" Enter", theme::key_badge_style()),
+        Span::styled(" run  ", theme::muted_style()),
+        Span::styled("Ctrl+r", theme::key_badge_style()),
+        Span::styled(" run ad-hoc  ", theme::muted_style()),
+        Span::styled("Tab", theme::key_badge_style()),
+        Span::styled(" ext filter  ", theme::muted_style()),
+        Span::styled("Ctrl+n", theme::key_badge_style()),
+        Span::styled(" new action  ", theme::muted_style()),
+        Span::styled("Esc", theme::key_badge_style()),
+        Span::styled(" cancel", theme::muted_style()),
+    ]);
+    frame.render_widget(Paragraph::new(footer), chunks[3]);
+}
+
+fn render_action_output_modal(frame: &mut Frame, state: &ActionOutputState) {
+    let full = frame.area();
+    let height = full.height.saturating_sub(4).max(12);
+    let area = centered_rect(88, height, full);
+    frame.render_widget(Clear, area);
+
+    let (status_badge, border_col) = match &state.status {
+        SnippetExecStatus::Running => (" [Running…]".to_string(), theme::accent_yellow()),
+        SnippetExecStatus::Done {
+            exit_code: 0,
+            duration_ms,
+            ..
+        } => (
+            format!(" [✓ exit 0 • {duration_ms}ms]"),
+            theme::accent_green(),
+        ),
+        SnippetExecStatus::Done {
+            exit_code,
+            duration_ms,
+            ..
+        } => (
+            format!(" [✗ exit {exit_code} • {duration_ms}ms]"),
+            theme::accent_red(),
+        ),
+        SnippetExecStatus::Error { duration_ms, .. } => {
+            (format!(" [✗ error • {duration_ms}ms]"), theme::accent_red())
+        }
+    };
+    let title = format!(
+        " Action Output ({}): {}{status_badge} ",
+        state.scope_label, state.name
+    );
+    let block = Block::default()
+        .title(title)
+        .title_style(theme::title_style())
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_col))
+        .style(Style::default().bg(theme::bg_surface()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let cmd_room = (chunks[0].width as usize).saturating_sub(5);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" $ ", Style::default().fg(theme::accent_green())),
+            Span::styled(
+                truncate_middle(&state.command, cmd_room).into_owned(),
+                Style::default().fg(theme::accent_teal()),
+            ),
+        ])),
+        chunks[0],
+    );
+
+    let body_text = match &state.status {
+        SnippetExecStatus::Running => "Running command…".to_string(),
+        SnippetExecStatus::Done { output, .. } => output.clone(),
+        SnippetExecStatus::Error { message, .. } => message.clone(),
+    };
+    let all_lines: Vec<&str> = body_text.lines().collect();
+    let visible_rows = chunks[1].height as usize;
+    let start = state.scroll.min(all_lines.len().saturating_sub(1));
+    let end = (start + visible_rows).min(all_lines.len());
+    let rendered: Vec<Line> = all_lines[start..end]
+        .iter()
+        .map(|l| {
+            Line::from(Span::styled(
+                format!(" {l}"),
+                Style::default().fg(theme::text_primary()),
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rendered), chunks[1]);
+
+    let footer = Line::from(vec![
+        Span::styled(
+            format!(" Line {}/{}  ", start + 1, all_lines.len().max(1)),
+            Style::default().fg(theme::accent_teal()),
+        ),
+        Span::styled("j/k", theme::key_badge_style()),
+        Span::styled(" scroll  ", theme::muted_style()),
+        Span::styled("Y", theme::key_badge_style()),
+        Span::styled(" copy output  ", theme::muted_style()),
+        Span::styled("Esc/q", theme::key_badge_style()),
+        Span::styled(" close", theme::muted_style()),
+    ]);
+    frame.render_widget(Paragraph::new(footer), chunks[2]);
+}
+
 fn render_snippet_form(frame: &mut Frame, form: &SnippetFormState) {
-    let area = centered_rect(68, 13, frame.area());
+    let area = centered_rect(74, 19, frame.area());
     frame.render_widget(Clear, area);
 
     let title = if form.edit_index.is_some() {
-        " Edit Snippet "
+        " Edit Snippet / File Action "
     } else {
-        " New Snippet "
+        " New Snippet / File Action "
     };
     let block = Block::default()
         .title(title)
@@ -972,18 +1401,8 @@ fn render_snippet_form(frame: &mut Frame, form: &SnippetFormState) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let fields = [
-        ("Name*", &form.name, "e.g. Nginx Status"),
-        (
-            "Command*",
-            &form.command,
-            "e.g. systemctl status nginx --no-pager",
-        ),
-        ("Description", &form.description, "optional short note"),
-    ];
-
     let mut lines: Vec<Line> = Vec::new();
-    for (idx, (label, val, placeholder)) in fields.iter().enumerate() {
+    let draw_text = |lines: &mut Vec<Line>, idx: usize, label: &str, val: &str, ph: &str| {
         let active = idx == form.field_idx;
         let ls = if active {
             Style::default()
@@ -993,7 +1412,10 @@ fn render_snippet_form(frame: &mut Frame, form: &SnippetFormState) {
             theme::muted_style()
         };
         let value_span = if val.is_empty() && !active {
-            Span::styled(*placeholder, Style::default().fg(theme::border_inactive()))
+            Span::styled(
+                ph.to_string(),
+                Style::default().fg(theme::border_inactive()),
+            )
         } else if active {
             Span::styled(
                 format!("{val}▌"),
@@ -1002,7 +1424,7 @@ fn render_snippet_form(frame: &mut Frame, form: &SnippetFormState) {
                     .bg(theme::bg_highlight()),
             )
         } else {
-            Span::styled((*val).clone(), Style::default().fg(theme::text_primary()))
+            Span::styled(val.to_string(), Style::default().fg(theme::text_primary()))
         };
         lines.push(Line::from(vec![
             Span::styled(if active { "▸ " } else { "  " }, ls),
@@ -1010,7 +1432,104 @@ fn render_snippet_form(frame: &mut Frame, form: &SnippetFormState) {
             value_span,
         ]));
         lines.push(Line::raw(""));
-    }
+    };
+
+    draw_text(
+        &mut lines,
+        0,
+        "Name*",
+        &form.name,
+        "e.g. Compress (.tar.gz)",
+    );
+    draw_text(
+        &mut lines,
+        1,
+        "Command*",
+        &form.command,
+        "e.g. tar -czf {stem}.tar.gz {files}",
+    );
+
+    // Field 2: Kind selector
+    let kind_active = form.field_idx == 2;
+    let kind_ls = if kind_active {
+        Style::default()
+            .fg(theme::accent_yellow())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        theme::muted_style()
+    };
+    lines.push(Line::from(vec![
+        Span::styled(if kind_active { "▸ " } else { "  " }, kind_ls),
+        Span::styled(format!("{:<14}", "Kind"), kind_ls),
+        Span::styled(
+            format!("◀ {} ▶", form.kind.label()),
+            Style::default()
+                .fg(theme::accent_mauve())
+                .bg(if kind_active {
+                    theme::bg_highlight()
+                } else {
+                    theme::bg_surface()
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  (←/→: Host / File / Any)", theme::muted_style()),
+    ]));
+    lines.push(Line::raw(""));
+
+    draw_text(
+        &mut lines,
+        3,
+        "Extensions",
+        &form.ext_filter,
+        "optional for File actions, e.g. tar.gz,tgz,zip",
+    );
+
+    // Field 4: Confirm checkbox
+    let conf_active = form.field_idx == 4;
+    let conf_ls = if conf_active {
+        Style::default()
+            .fg(theme::accent_yellow())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        theme::muted_style()
+    };
+    lines.push(Line::from(vec![
+        Span::styled(if conf_active { "▸ " } else { "  " }, conf_ls),
+        Span::styled(format!("{:<14}", "Confirm"), conf_ls),
+        Span::styled(
+            if form.confirm {
+                "[x] Ask before running"
+            } else {
+                "[ ] Run immediately"
+            },
+            Style::default()
+                .fg(if form.confirm {
+                    theme::accent_yellow()
+                } else {
+                    theme::text_primary()
+                })
+                .bg(if conf_active {
+                    theme::bg_highlight()
+                } else {
+                    theme::bg_surface()
+                }),
+        ),
+        Span::styled("  (Space)", theme::muted_style()),
+    ]));
+    lines.push(Line::raw(""));
+
+    draw_text(
+        &mut lines,
+        5,
+        "Description",
+        &form.description,
+        "optional short note",
+    );
+
+    lines.push(Line::from(Span::styled(
+        "  File placeholders: {path} {name} {stem} {dir} {other_dir} {files}",
+        Style::default().fg(theme::accent_teal()),
+    )));
 
     if let Some(err) = &form.error {
         lines.push(Line::from(Span::styled(
@@ -1023,6 +1542,8 @@ fn render_snippet_form(frame: &mut Frame, form: &SnippetFormState) {
         lines.push(Line::from(vec![
             Span::styled("  Tab/↑↓", theme::key_badge_style()),
             Span::styled(" field  ", theme::muted_style()),
+            Span::styled("←/→/Space", theme::key_badge_style()),
+            Span::styled(" toggle  ", theme::muted_style()),
             Span::styled("Enter", theme::key_badge_style()),
             Span::styled(" save  ", theme::muted_style()),
             Span::styled("Esc", theme::key_badge_style()),

@@ -216,14 +216,14 @@ _ethyr_completions() {
             ;;
         setup)
             if [[ -z "$cmd2" ]]; then
-                COMPREPLY=( $(compgen -W "config completion" -- "$cur") )
+                COMPREPLY=( $(compgen -W "config shell completion" -- "$cur") )
                 return 0
             fi
             case "$cmd2" in
                 config)
                     COMPREPLY=( $(compgen -W "init edit show validate" -- "$cur") )
                     ;;
-                completion)
+                shell|completion)
                     COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
                     ;;
             esac
@@ -419,6 +419,7 @@ _ethyr() {
                     local -a setup_cmds
                     setup_cmds=(
                         'config:Manage user preferences & keybindings (config.toml)'
+                        'shell:Print the shell setup (completion and `ety`)'
                         'completion:Generate dynamic shell completion script'
                     )
                     _arguments -C \
@@ -433,7 +434,7 @@ _ethyr() {
                                 config)
                                     _arguments '1:action:(init edit show validate)'
                                     ;;
-                                completion)
+                                shell|completion)
                                     _arguments '1:shell:(bash zsh fish)'
                                     ;;
                             esac
@@ -603,14 +604,106 @@ complete -c ethyr -n '__ethyr_in_sub2 session cluster' -s l -l user -x -d 'Overr
 complete -c ethyr -n '__ethyr_in_sub2 session cluster' -s s -l session -x -d 'Remote tmux session name'
 complete -c ethyr -n '__ethyr_in_sub2 session cluster' -l no-sync -d 'Disable synchronize-panes'
 
-# setup config | completion
+# setup config | shell | completion
+complete -c ethyr -n '__ethyr_at_sub1 setup' -a shell -d 'Print the shell setup (completion and ety)'
 complete -c ethyr -n '__ethyr_in_sub2 setup config' -a 'init edit show validate' -d 'Config action'
 complete -c ethyr -n '__ethyr_in_sub2 setup completion' -a 'bash zsh fish' -d 'Target shell'
+complete -c ethyr -n '__ethyr_in_sub2 setup shell' -a 'bash zsh fish' -d 'Target shell'
+"#;
+
+/// Everything a shell profile needs: the completion script, and `ety`, a short name for ethyr that
+/// also moves the shell to the directory chosen with Alt+Enter.
+pub fn generate_shell_setup(shell: ShellKind) -> String {
+    let (before, ety) = match shell {
+        ShellKind::Bash => ("", BASH_ETY),
+        // Without a framework or a line of their own, zsh users have no `compdef`.
+        ShellKind::Zsh => (
+            "(( $+functions[compdef] )) || { autoload -Uz compinit && compinit -i }\n",
+            ZSH_ETY,
+        ),
+        ShellKind::Fish => ("", FISH_ETY),
+    };
+    format!("{before}{}\n{ety}", generate_completion(shell))
+}
+
+const BASH_ETY: &str = r#"# `ety` is ethyr, and Alt+Enter in Files leaves the shell in the directory shown.
+# Install: eval "$(ethyr setup shell bash)". An `ety` of your own is left alone.
+case "$(type ety 2>/dev/null)" in
+    '' | *ethyr*)
+        function ety {
+            local tmp dir rc
+            tmp="$(mktemp -t ethyr-cd.XXXXXX)" || return 1
+            ethyr --print-dir "$tmp" "$@"
+            rc=$?
+            dir="$(cat "$tmp")"
+            rm -f "$tmp"
+            if [ -n "$dir" ] && [ -d "$dir" ]; then
+                cd -- "$dir" || return
+            fi
+            return "$rc"
+        }
+        complete -F _ethyr_completions ety
+        ;;
+esac
+"#;
+
+const ZSH_ETY: &str = r#"# `ety` is ethyr, and Alt+Enter in Files leaves the shell in the directory shown.
+# Install: eval "$(ethyr setup shell zsh)". An `ety` of your own is left alone.
+case "$(whence -f ety 2>/dev/null)" in
+    '' | *ethyr*)
+        function ety {
+            local tmp dir rc
+            tmp="$(mktemp -t ethyr-cd.XXXXXX)" || return 1
+            ethyr --print-dir "$tmp" "$@"
+            rc=$?
+            dir="$(cat "$tmp")"
+            rm -f "$tmp"
+            if [ -n "$dir" ] && [ -d "$dir" ]; then
+                cd -- "$dir" || return
+            fi
+            return "$rc"
+        }
+        compdef _ethyr ety
+        ;;
+esac
+"#;
+
+const FISH_ETY: &str = r#"# `ety` is ethyr, and Alt+Enter in Files leaves the shell in the directory shown.
+# Install: ethyr setup shell fish | source. An `ety` of your own is left alone.
+if not type -q ety; or functions ety 2>/dev/null | string match -q '*ethyr*'
+    function ety --wraps ethyr --description 'ethyr, short, and followed by the shell'
+        set -l tmp (mktemp -t ethyr-cd.XXXXXX)
+        or return 1
+        ethyr --print-dir "$tmp" $argv
+        set -l rc $status
+        set -l dir (cat "$tmp")
+        rm -f "$tmp"
+        if test -n "$dir"; and test -d "$dir"
+            cd "$dir"
+        end
+        return $rc
+    end
+end
 "#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_setup_holds_the_completion_and_the_short_name() {
+        for (shell, completes_ety) in [
+            (ShellKind::Bash, "complete -F _ethyr_completions ety"),
+            (ShellKind::Zsh, "compdef _ethyr ety"),
+            (ShellKind::Fish, "function ety --wraps ethyr"),
+        ] {
+            let script = generate_shell_setup(shell);
+            assert!(script.contains(generate_completion(shell)));
+            assert!(script.contains("ethyr --print-dir"));
+            assert!(script.contains(completes_ety));
+            assert!(!generate_completion(shell).contains("function ety"));
+        }
+    }
 
     #[test]
     fn generates_dynamic_completions_for_all_shells() {

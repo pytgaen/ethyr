@@ -68,6 +68,10 @@ struct Cli {
     #[arg(long = "theme", value_enum, global = true)]
     theme: Option<ui::theme::ThemeName>,
 
+    /// Write the active local directory to this file when exiting via Alt+Enter (shell cd helper)
+    #[arg(long = "print-dir", global = true)]
+    print_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Option<CliCommand>,
 }
@@ -262,7 +266,13 @@ enum SetupAction {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Generate dynamic shell completion script (`bash`, `zsh`, or `fish`)
+    /// Print the setup of your shell: completion, and `ety`, a short `ethyr` that your shell follows (Alt+Enter)
+    Shell {
+        /// Target shell (`bash`, `zsh`, or `fish`)
+        #[arg(value_enum)]
+        shell: completions::ShellKind,
+    },
+    /// Generate only the dynamic completion script (`bash`, `zsh`, or `fish`)
     Completion {
         /// Target shell
         #[arg(value_enum)]
@@ -522,6 +532,12 @@ async fn main() -> anyhow::Result<()> {
             action: SetupAction::Completion { shell },
         }) => {
             print!("{}", completions::generate_completion(shell));
+            return Ok(());
+        }
+        Some(CliCommand::Setup {
+            action: SetupAction::Shell { shell },
+        }) => {
+            print!("{}", completions::generate_shell_setup(shell));
             return Ok(());
         }
         _ => {}
@@ -1262,7 +1278,12 @@ async fn main() -> anyhow::Result<()> {
         Some(session) => session
             .command(&app)?
             .map_or(Ok(()), session::replace_process),
-        None => Ok(()),
+        None => {
+            if let (Some(out_file), Some(dir)) = (cli.print_dir, app.exit_cd_dir) {
+                let _ = std::fs::write(out_file, format!("{}\n", dir.display()));
+            }
+            Ok(())
+        }
     }
 }
 

@@ -38,8 +38,8 @@ use crate::sftp::sync::{RsyncJob, SyncDirection};
 use crate::sftp::sync_run::{self, SshLink, SyncEnd, SyncEvent, SyncPhase, SyncState};
 use crate::sftp::{
     FileEntry, FollowDelta, PreserveAttrs, SftpSort, TransferDirection, TransferOp,
-    TransferProgress, glob_match, join_remote_path, local, parent_remote_path, parse_octal_mode,
-    sort_entries,
+    TransferProgress, effective_entry_size, glob_match, join_remote_path, local,
+    parent_remote_path, parse_octal_mode, parse_size_filter_token, sort_entries_with_sizes,
 };
 use crate::ssh::control_master::{self, ControlMasterManager};
 use crate::ssh::keys::{self, SshPublicKey};
@@ -47,7 +47,10 @@ use crate::ssh::known_hosts::{self, HostKeyDiagnostic};
 use crate::ssh::options::HostKeyPolicy;
 use crate::ssh::ping::{self, PingStatus};
 use crate::ssh::route::{self, RouteKind, RoutePolicy};
-use crate::ssh::snippets::{self, Snippet, SnippetExecStatus, SnippetHostResult, SnippetStore};
+use crate::ssh::snippets::{
+    self, FileActionContext, Snippet, SnippetExecStatus, SnippetHostResult, SnippetKind,
+    SnippetStore, expand_file_command,
+};
 use crate::ssh::tailscale::{self, TailscaleDiscovery};
 use crate::ssh::telemetry::{self, HostTelemetry, TelemetryState};
 use crate::ssh::tmux::{self, RemoteTmuxSession};
@@ -99,6 +102,40 @@ impl SnippetScope {
 pub enum SnippetFocus {
     List,
     Output,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SnippetKindFilter {
+    #[default]
+    All,
+    Host,
+    File,
+}
+
+impl SnippetKindFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Host,
+            Self::Host => Self::File,
+            Self::File => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Host => "Host",
+            Self::File => "File",
+        }
+    }
+
+    pub fn matches(self, kind: SnippetKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Host => kind.matches_host(),
+            Self::File => kind.matches_file(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +251,11 @@ pub enum AppEvent {
     SnippetResult {
         run_id: u64,
         alias: String,
+        status: SnippetExecStatus,
+    },
+    FileActionFinished {
+        run_id: u64,
+        is_remote: bool,
         status: SnippetExecStatus,
     },
     RemoteTmuxLoaded {
@@ -521,17 +563,8 @@ impl FilePreviewState {
         st
     }
 
-    pub fn syntax_badge(&self) -> &'static str {
-        match self.syntax {
-            SyntaxKind::SshConfig => " [SSH]",
-            SyntaxKind::Yaml => " [YAML]",
-            SyntaxKind::Toml => " [TOML]",
-            SyntaxKind::Json => " [JSON]",
-            SyntaxKind::Ini => " [INI]",
-            SyntaxKind::Shell => " [SH]",
-            SyntaxKind::Nginx => " [CONF]",
-            SyntaxKind::Plain => " [TEXT]",
-        }
+    pub fn syntax_badge(&self) -> String {
+        format!(" [{}]", self.syntax.label())
     }
 
     pub fn rebuild_lines(&mut self) {
@@ -673,19 +706,25 @@ pub struct SnippetFormState {
     pub edit_index: Option<usize>,
     pub name: String,
     pub command: String,
+    pub kind: SnippetKind,
+    pub ext_filter: String,
+    pub confirm: bool,
     pub description: String,
     pub field_idx: usize,
     pub error: Option<String>,
 }
 
 impl SnippetFormState {
-    pub const FIELD_COUNT: usize = 3;
+    pub const FIELD_COUNT: usize = 6;
 
-    pub fn new_snippet() -> Self {
+    pub fn new_with_kind(kind: SnippetKind) -> Self {
         Self {
             edit_index: None,
             name: String::new(),
             command: String::new(),
+            kind,
+            ext_filter: String::new(),
+            confirm: false,
             description: String::new(),
             field_idx: 0,
             error: None,
@@ -697,19 +736,42 @@ impl SnippetFormState {
             edit_index: Some(index),
             name: snippet.name.clone(),
             command: snippet.command.clone(),
+            kind: snippet.kind,
+            ext_filter: snippet.ext_filter.clone(),
+            confirm: snippet.confirm,
             description: snippet.description.clone(),
             field_idx: 0,
             error: None,
         }
     }
 
-    pub fn field_mut(&mut self, idx: usize) -> &mut String {
+    pub fn text_field_mut(&mut self, idx: usize) -> Option<&mut String> {
         match idx {
-            0 => &mut self.name,
-            1 => &mut self.command,
-            _ => &mut self.description,
+            0 => Some(&mut self.name),
+            1 => Some(&mut self.command),
+            3 => Some(&mut self.ext_filter),
+            5 => Some(&mut self.description),
+            _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct FileActionPickerState {
+    pub ctx: FileActionContext,
+    pub query: String,
+    pub selected: usize,
+    pub show_all_ext: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionOutputState {
+    pub run_id: u64,
+    pub name: String,
+    pub scope_label: String,
+    pub command: String,
+    pub status: SnippetExecStatus,
+    pub scroll: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -755,6 +817,11 @@ pub enum DeleteAction {
     RunSnippet {
         snippet: Snippet,
         targets: Vec<SshHost>,
+    },
+    RunFileAction {
+        name: String,
+        command: String,
+        ctx: FileActionContext,
     },
     ProtectedMove {
         direction: TransferDirection,
@@ -975,6 +1042,12 @@ impl FindModalState {
     pub const FIELD_COUNT: usize = 5;
 }
 
+#[derive(Debug, Clone)]
+pub struct StagingModalState {
+    pub is_remote: bool,
+    pub selected: usize,
+}
+
 pub enum Modal {
     None,
     Help(usize),
@@ -991,6 +1064,9 @@ pub enum Modal {
     FilePreview(FilePreviewState),
     FileDiff(FileDiffState),
     Find(FindModalState),
+    Staging(StagingModalState),
+    FileActionPicker(FileActionPickerState),
+    ActionOutput(ActionOutputState),
     SnippetForm(SnippetFormState),
     SyncConfirm(RsyncJob),
     /// Shows `App::sync`.
@@ -1043,12 +1119,15 @@ pub struct SftpState {
     pub show_hidden: bool,
     pub local_dual_pane: bool,
     pub diff_mode: bool,
+    pub whale_mode: bool,
     pub sort: SftpSort,
     pub filter_active: bool,
     pub local_filter: String,
     pub remote_filter: String,
     pub local_marked: HashSet<String>,
     pub remote_marked: HashSet<String>,
+    pub local_staged: Vec<FileEntry>,
+    pub remote_staged: Vec<FileEntry>,
     pub local_dir_sizes: HashMap<String, u64>,
     pub remote_dir_sizes: HashMap<String, u64>,
     pub dir_size_pending: HashSet<String>,
@@ -1094,12 +1173,15 @@ impl SftpState {
             show_hidden: false,
             local_dual_pane: false,
             diff_mode: false,
+            whale_mode: false,
             sort,
             filter_active: false,
             local_filter: String::new(),
             remote_filter: String::new(),
             local_marked: HashSet::new(),
             remote_marked: HashSet::new(),
+            local_staged: Vec::new(),
+            remote_staged: Vec::new(),
             local_dir_sizes: HashMap::new(),
             remote_dir_sizes: HashMap::new(),
             dir_size_pending: HashSet::new(),
@@ -1127,6 +1209,37 @@ impl SftpState {
         }
     }
 
+    pub fn toggle_stage_entries(
+        &mut self,
+        is_remote: bool,
+        entries: Vec<FileEntry>,
+    ) -> (usize, usize) {
+        let basket = if is_remote {
+            &mut self.remote_staged
+        } else {
+            &mut self.local_staged
+        };
+        let all_present = !entries.is_empty()
+            && entries
+                .iter()
+                .all(|e| basket.iter().any(|s| s.path == e.path));
+        if all_present {
+            let remove_paths: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+            let before = basket.len();
+            basket.retain(|s| !remove_paths.contains(s.path.as_str()));
+            (0, before - basket.len())
+        } else {
+            let mut added = 0;
+            for e in entries {
+                if !e.is_parent && !basket.iter().any(|s| s.path == e.path) {
+                    basket.push(e);
+                    added += 1;
+                }
+            }
+            (added, 0)
+        }
+    }
+
     pub fn active_filter(&self) -> &str {
         match self.active_pane {
             SftpPane::Local => &self.local_filter,
@@ -1147,7 +1260,7 @@ impl SftpState {
             .as_ref()
             .map(|p| p.entries.as_slice())
             .unwrap_or(&self.local_entries);
-        filter_entries(src, &self.local_filter)
+        filter_entries(src, &self.local_filter, &self.local_dir_sizes)
     }
 
     pub fn visible_remote_entries(&self) -> Vec<&FileEntry> {
@@ -1156,7 +1269,7 @@ impl SftpState {
             .as_ref()
             .map(|p| p.entries.as_slice())
             .unwrap_or(&self.remote_entries);
-        filter_entries(src, &self.remote_filter)
+        filter_entries(src, &self.remote_filter, &self.remote_dir_sizes)
     }
 
     pub fn has_remote(&self) -> bool {
@@ -1253,8 +1366,18 @@ impl SftpState {
     }
 
     pub fn apply_sort(&mut self) {
-        sort_entries(&mut self.local_entries, self.sort);
-        sort_entries(&mut self.remote_entries, self.sort);
+        sort_entries_with_sizes(
+            &mut self.local_entries,
+            self.sort,
+            &self.local_dir_sizes,
+            self.whale_mode,
+        );
+        sort_entries_with_sizes(
+            &mut self.remote_entries,
+            self.sort,
+            &self.remote_dir_sizes,
+            self.whale_mode,
+        );
         self.clamp_selections();
     }
 
@@ -1320,16 +1443,81 @@ impl SftpState {
     }
 }
 
-fn filter_entries<'a>(entries: &'a [FileEntry], query: &str) -> Vec<&'a FileEntry> {
+fn filter_entries<'a>(
+    entries: &'a [FileEntry],
+    query: &str,
+    dir_sizes: &HashMap<String, u64>,
+) -> Vec<&'a FileEntry> {
     let q = query.trim();
     if q.is_empty() {
         return entries.iter().collect();
     }
+    let mut dirs_only = false;
+    let mut files_only = false;
+    let mut size_filters: Vec<(bool, u64)> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
+    let mut fuzzy_parts: Vec<&str> = Vec::new();
+
+    for tok in q.split_whitespace() {
+        if tok.eq_ignore_ascii_case("d:") || tok.eq_ignore_ascii_case("type:d") {
+            dirs_only = true;
+        } else if tok.eq_ignore_ascii_case("f:") || tok.eq_ignore_ascii_case("type:f") {
+            files_only = true;
+        } else if let Some(sf) = parse_size_filter_token(tok) {
+            size_filters.push(sf);
+        } else if let Some(ex) = tok.strip_prefix('!')
+            && !ex.is_empty()
+        {
+            excludes.push(ex.to_lowercase());
+        } else {
+            fuzzy_parts.push(tok);
+        }
+    }
+
+    let fuzzy_query = fuzzy_parts.join(" ");
     let matcher = SkimMatcherV2::default();
-    entries
+    let mut scored: Vec<(i64, usize, &'a FileEntry)> = entries
         .iter()
-        .filter(|e| !e.is_parent && matcher.fuzzy_match(&e.name, q).is_some())
-        .collect()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            if e.is_parent {
+                return None;
+            }
+            if dirs_only && !e.is_dir {
+                return None;
+            }
+            if files_only && e.is_dir {
+                return None;
+            }
+            let sz = effective_entry_size(e, dir_sizes);
+            for &(is_gt, thresh) in &size_filters {
+                if is_gt && sz < thresh {
+                    return None;
+                }
+                if !is_gt && sz > thresh {
+                    return None;
+                }
+            }
+            let name_lower = e.name.to_lowercase();
+            for ex in &excludes {
+                if name_lower.contains(ex.as_str()) {
+                    return None;
+                }
+            }
+            if fuzzy_query.is_empty() {
+                Some((0, idx, e))
+            } else {
+                matcher
+                    .fuzzy_match(&e.name, &fuzzy_query)
+                    .map(|score| (score, idx, e))
+            }
+        })
+        .collect();
+
+    if !fuzzy_query.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.into_iter().map(|(_, _, e)| e).collect()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1386,6 +1574,7 @@ impl UiRects {
 
 pub struct App {
     pub should_quit: bool,
+    pub exit_cd_dir: Option<PathBuf>,
     pub standalone_editor: bool,
     pub standalone_files: bool,
     pub active_tab: ActiveTab,
@@ -1438,6 +1627,7 @@ pub struct App {
     // Snippets tab state
     pub snippets: SnippetStore,
     pub snippet_selected: usize,
+    pub snippet_kind_filter: SnippetKindFilter,
     pub snippet_scope: SnippetScope,
     pub snippet_focus: SnippetFocus,
     pub snippet_run_id: u64,
@@ -1516,6 +1706,7 @@ impl App {
 
         let mut app = Self {
             should_quit: false,
+            exit_cd_dir: None,
             standalone_editor: false,
             standalone_files: false,
             active_tab: ActiveTab::Hosts,
@@ -1559,6 +1750,7 @@ impl App {
             tunnel_selected: 0,
             snippets,
             snippet_selected: 0,
+            snippet_kind_filter: SnippetKindFilter::All,
             snippet_scope: SnippetScope::SelectedHost,
             snippet_focus: SnippetFocus::List,
             snippet_run_id: 0,
@@ -1780,15 +1972,72 @@ impl App {
         if self.tunnel_selected >= tunnel_len {
             self.tunnel_selected = tunnel_len.saturating_sub(1);
         }
-        let snip_len = self.snippets.snippets.len();
+        let snip_len = self.visible_snippet_indices().len();
         if self.snippet_selected >= snip_len {
             self.snippet_selected = snip_len.saturating_sub(1);
         }
         self.sftp.clamp_selections();
     }
 
+    pub fn visible_snippet_indices(&self) -> Vec<usize> {
+        self.snippets
+            .snippets
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.snippet_kind_filter.matches(s.kind))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn selected_snippet_index(&self) -> Option<usize> {
+        let visible = self.visible_snippet_indices();
+        visible.get(self.snippet_selected).copied()
+    }
+
     pub fn selected_snippet(&self) -> Option<&Snippet> {
-        self.snippets.snippets.get(self.snippet_selected)
+        let idx = self.selected_snippet_index()?;
+        self.snippets.snippets.get(idx)
+    }
+
+    pub fn filtered_file_actions(&self, state: &FileActionPickerState) -> Vec<usize> {
+        let raw_query = state.query.trim();
+        let needle = raw_query.strip_prefix('!').unwrap_or(raw_query).trim();
+        let matcher = SkimMatcherV2::default();
+        let mut scored: Vec<(i64, usize)> = self
+            .snippets
+            .snippets
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind.matches_file())
+            .filter(|(_, s)| {
+                state.show_all_ext
+                    || s.ext_filter.trim().is_empty()
+                    || s.matches_filename(&state.ctx.primary_name)
+                    || state
+                        .ctx
+                        .files
+                        .iter()
+                        .any(|p| s.matches_filename(p.rsplit('/').next().unwrap_or(p)))
+            })
+            .filter_map(|(idx, s)| {
+                if needle.is_empty() {
+                    // Prefer extension-specific actions over generic ones when query is empty.
+                    let bonus = if !s.ext_filter.trim().is_empty()
+                        && s.matches_filename(&state.ctx.primary_name)
+                    {
+                        20
+                    } else {
+                        0
+                    };
+                    return Some((bonus, idx));
+                }
+                let hay = format!("{} {} {}", s.name, s.command, s.description);
+                let score = matcher.fuzzy_match(&hay, needle)?;
+                Some((score, idx))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, i)| i).collect()
     }
 
     pub fn snippet_target_hosts(&self) -> Vec<SshHost> {
@@ -2132,6 +2381,44 @@ impl App {
                         })
                         .count();
                     self.set_success(format!("Snippet finished: {ok_count}/{total} succeeded"));
+                }
+            }
+            AppEvent::FileActionFinished {
+                run_id,
+                is_remote,
+                status,
+            } => {
+                if let Modal::ActionOutput(ref mut out) = self.modal
+                    && out.run_id == run_id
+                {
+                    out.status = status.clone();
+                }
+                match &status {
+                    SnippetExecStatus::Done {
+                        exit_code: 0,
+                        duration_ms,
+                        ..
+                    } => {
+                        self.set_success(format!("Action finished (exit 0, {duration_ms}ms)"));
+                    }
+                    SnippetExecStatus::Done {
+                        exit_code,
+                        duration_ms,
+                        ..
+                    } => {
+                        self.set_error(format!(
+                            "Action failed (exit {exit_code}, {duration_ms}ms)"
+                        ));
+                    }
+                    SnippetExecStatus::Error { message, .. } => {
+                        self.set_error(format!("Action error: {message}"));
+                    }
+                    SnippetExecStatus::Running => {}
+                }
+                if is_remote {
+                    self.trigger_remote_refresh();
+                } else {
+                    let _ = self.sftp.refresh_all_local();
                 }
             }
             AppEvent::RemoteTmuxLoaded { alias, result } => {
@@ -2550,6 +2837,9 @@ impl App {
                             self.sftp.remote_dir_sizes.insert(path, sz);
                         }
                     }
+                    if self.sftp.whale_mode || self.sftp.sort == SftpSort::SizeDesc {
+                        self.sftp.apply_sort();
+                    }
                 }
                 if self.sftp.dir_size_pending.is_empty() {
                     self.sftp.dir_size_cancel = None;
@@ -2577,6 +2867,9 @@ impl App {
                             map.insert(path, sz);
                         }
                         if count > 0 {
+                            if self.sftp.whale_mode || self.sftp.sort == SftpSort::SizeDesc {
+                                self.sftp.apply_sort();
+                            }
                             self.set_success(format!("Computed size for {count} directory(ies)"));
                         }
                     }
@@ -3073,6 +3366,29 @@ impl App {
                 }
                 self.modal = Modal::MiniEditor(editor);
             }
+            Modal::ActionOutput(mut state) => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => state.scroll = state.scroll.saturating_sub(3),
+                    MouseEventKind::ScrollDown => state.scroll = state.scroll.saturating_add(3),
+                    _ => {}
+                }
+                self.modal = Modal::ActionOutput(state);
+            }
+            Modal::FileActionPicker(mut state) => {
+                let len = self.filtered_file_actions(&state).len();
+                if len > 0 {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            state.selected = state.selected.saturating_sub(1);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            state.selected = (state.selected + 1).min(len - 1);
+                        }
+                        _ => {}
+                    }
+                }
+                self.modal = Modal::FileActionPicker(state);
+            }
             Modal::RemoteTmux(mut state) => {
                 let len = state.sessions.len();
                 if len > 0 {
@@ -3150,7 +3466,7 @@ impl App {
                     }
                 } else {
                     self.snippet_focus = SnippetFocus::List;
-                    let len = self.snippets.snippets.len();
+                    let len = self.visible_snippet_indices().len();
                     if len > 0 {
                         if up {
                             self.snippet_selected = self.snippet_selected.saturating_sub(1);
@@ -3319,7 +3635,7 @@ impl App {
                         UiRects::table_body_row(self.ui_rects.snippets_list, col, row)
                     {
                         let idx = self.ui_rects.snippets_list_offset + rel_row;
-                        if idx < self.snippets.snippets.len() {
+                        if idx < self.visible_snippet_indices().len() {
                             self.snippet_selected = idx;
                             if is_double {
                                 self.trigger_run_snippet();
@@ -3760,6 +4076,16 @@ impl App {
             self.swap_local_panes();
             return;
         }
+        // Open multi-directory Staging Area with Ctrl+t
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t') {
+            self.open_staging_modal();
+            return;
+        }
+        // Quit & print active local directory for shell cd wrapper (Alt+Enter)
+        if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Enter {
+            self.trigger_quit_cd();
+            return;
+        }
 
         let dual_pane = self.sftp.is_dual_pane();
         let right_local = self.sftp.is_local_dual_pane();
@@ -3831,6 +4157,9 @@ impl App {
             KeyCode::Char('f') => {
                 self.open_find_modal();
             }
+            KeyCode::Char('!') | KeyCode::Char(':') => {
+                self.open_file_action_picker_from_pane();
+            }
             KeyCode::Char('o') => {
                 self.sftp.sort = self.sftp.sort.next();
                 self.sftp.apply_sort();
@@ -3853,6 +4182,12 @@ impl App {
             }
             KeyCode::Char('S') => {
                 self.trigger_dir_size();
+            }
+            KeyCode::Char('w') => {
+                self.toggle_whale_mode();
+            }
+            KeyCode::Char('t') => {
+                self.toggle_stage_active();
             }
             KeyCode::Char('y') if self.sync.is_some() => self.modal = Modal::SyncRun,
             KeyCode::Char('y') if right_local => {
@@ -4493,6 +4828,7 @@ impl App {
                     self.sftp.remote_target = None;
                     self.sftp.remote_entries.clear();
                     self.sftp.remote_marked.clear();
+                    self.sftp.remote_staged.clear();
                     self.sftp.remote_filter.clear();
                     self.sftp.remote_panelized = None;
                     self.sftp.remote_dir_sizes.clear();
@@ -4633,7 +4969,7 @@ impl App {
     }
 
     fn handle_snippets_key(&mut self, key: KeyEvent) {
-        let len = self.snippets.snippets.len();
+        let len = self.visible_snippet_indices().len();
         match key.code {
             KeyCode::Tab => {
                 self.snippet_focus = match self.snippet_focus {
@@ -4644,6 +4980,15 @@ impl App {
             KeyCode::Char('t') => {
                 self.snippet_scope = self.snippet_scope.next(!self.marked_hosts.is_empty());
                 self.set_info(format!("Target scope: {}", self.snippet_scope.label()));
+            }
+            KeyCode::Char('f') => {
+                self.snippet_kind_filter = self.snippet_kind_filter.next();
+                self.snippet_selected = 0;
+                self.clamp_selections();
+                self.set_info(format!(
+                    "Snippets filter: {}",
+                    self.snippet_kind_filter.label()
+                ));
             }
             KeyCode::Down | KeyCode::Char('j') => match self.snippet_focus {
                 SnippetFocus::List => {
@@ -4675,24 +5020,30 @@ impl App {
                 self.trigger_run_snippet();
             }
             KeyCode::Char('a') => {
-                self.modal = Modal::SnippetForm(SnippetFormState::new_snippet());
+                let default_kind = match self.snippet_kind_filter {
+                    SnippetKindFilter::File => SnippetKind::File,
+                    _ => SnippetKind::Host,
+                };
+                self.modal = Modal::SnippetForm(SnippetFormState::new_with_kind(default_kind));
             }
             KeyCode::Char('e') => {
-                if let Some(snippet) = self.selected_snippet().cloned() {
-                    self.modal = Modal::SnippetForm(SnippetFormState::edit_snippet(
-                        self.snippet_selected,
-                        &snippet,
-                    ));
+                if let Some(real_idx) = self.selected_snippet_index()
+                    && let Some(snippet) = self.snippets.snippets.get(real_idx).cloned()
+                {
+                    self.modal =
+                        Modal::SnippetForm(SnippetFormState::edit_snippet(real_idx, &snippet));
                 }
             }
             KeyCode::Char('d') => {
-                if let Some(snippet) = self.selected_snippet().cloned() {
+                if let Some(real_idx) = self.selected_snippet_index()
+                    && let Some(snippet) = self.snippets.snippets.get(real_idx).cloned()
+                {
                     self.modal = Modal::Confirm {
                         title: "Delete Snippet".to_string(),
                         message: format!("Delete snippet '{}'?", snippet.name),
                         guard: ConfirmGuard::YOnly,
                         action: DeleteAction::Snippet {
-                            index: self.snippet_selected,
+                            index: real_idx,
                             name: snippet.name,
                         },
                     };
@@ -5159,6 +5510,261 @@ impl App {
                     self.modal = Modal::Find(state);
                 }
             },
+            Modal::Staging(mut state) => {
+                let len = if state.is_remote {
+                    self.sftp.remote_staged.len()
+                } else {
+                    self.sftp.local_staged.len()
+                };
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {}
+                    KeyCode::Tab if self.sftp.has_remote() => {
+                        state.is_remote = !state.is_remote;
+                        state.selected = 0;
+                        self.modal = Modal::Staging(state);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 {
+                            state.selected = (state.selected + 1) % len;
+                        }
+                        self.modal = Modal::Staging(state);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if len > 0 {
+                            state.selected = (state.selected + len - 1) % len;
+                        }
+                        self.modal = Modal::Staging(state);
+                    }
+                    KeyCode::Char('d') | KeyCode::Backspace | KeyCode::Delete => {
+                        let basket = if state.is_remote {
+                            &mut self.sftp.remote_staged
+                        } else {
+                            &mut self.sftp.local_staged
+                        };
+                        if !basket.is_empty() {
+                            let idx = state.selected.min(basket.len() - 1);
+                            basket.remove(idx);
+                            if state.selected >= basket.len() && !basket.is_empty() {
+                                state.selected = basket.len() - 1;
+                            }
+                        }
+                        self.modal = Modal::Staging(state);
+                    }
+                    KeyCode::Char('X') => {
+                        if state.is_remote {
+                            self.sftp.remote_staged.clear();
+                        } else {
+                            self.sftp.local_staged.clear();
+                        }
+                        state.selected = 0;
+                        self.set_info("Cleared Staging Area");
+                        self.modal = Modal::Staging(state);
+                    }
+                    KeyCode::Char('Y') => {
+                        let items = if state.is_remote {
+                            &self.sftp.remote_staged
+                        } else {
+                            &self.sftp.local_staged
+                        };
+                        if !items.is_empty() {
+                            let paths: Vec<&str> = items.iter().map(|e| e.path.as_str()).collect();
+                            crate::editor::write_system_clipboard(&paths.join("\n"));
+                            self.set_success(format!(
+                                "Copied {} staged path(s) to clipboard",
+                                paths.len()
+                            ));
+                        }
+                        self.modal = Modal::Staging(state);
+                    }
+                    KeyCode::Char('c') => {
+                        self.transfer_staged(state.is_remote, TransferOp::Copy);
+                    }
+                    KeyCode::Char('m') => {
+                        self.transfer_staged(state.is_remote, TransferOp::Move);
+                    }
+                    KeyCode::Char('D') => {
+                        self.delete_staged(state.is_remote);
+                    }
+                    KeyCode::Char('!') | KeyCode::Char(':') => {
+                        self.open_file_action_picker_from_staged(state.is_remote);
+                    }
+                    _ => {
+                        self.modal = Modal::Staging(state);
+                    }
+                }
+            }
+            Modal::FileActionPicker(mut state) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match key.code {
+                        KeyCode::Char('n') => {
+                            self.modal = Modal::SnippetForm(SnippetFormState::new_with_kind(
+                                SnippetKind::File,
+                            ));
+                            return;
+                        }
+                        KeyCode::Char('u') => {
+                            state.query.clear();
+                            state.selected = 0;
+                            self.modal = Modal::FileActionPicker(state);
+                            return;
+                        }
+                        KeyCode::Char('j') => {
+                            let len = self.filtered_file_actions(&state).len();
+                            if len > 0 {
+                                state.selected = (state.selected + 1) % len;
+                            }
+                            self.modal = Modal::FileActionPicker(state);
+                            return;
+                        }
+                        KeyCode::Char('k') => {
+                            let len = self.filtered_file_actions(&state).len();
+                            if len > 0 {
+                                state.selected = (state.selected + len - 1) % len;
+                            }
+                            self.modal = Modal::FileActionPicker(state);
+                            return;
+                        }
+                        KeyCode::Char('r') => {
+                            let raw = state.query.trim();
+                            let cmd_tpl = raw.strip_prefix('!').unwrap_or(raw).trim();
+                            if cmd_tpl.is_empty() {
+                                self.set_info("Type a command first (e.g. !stat {path})");
+                                self.modal = Modal::FileActionPicker(state);
+                            } else {
+                                let resolved = expand_file_command(cmd_tpl, &state.ctx);
+                                self.confirm_or_run_file_action(
+                                    "Ad-hoc command".to_string(),
+                                    resolved,
+                                    state.ctx,
+                                    false,
+                                );
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Tab => {
+                        state.show_all_ext = !state.show_all_ext;
+                        state.selected = 0;
+                        self.modal = Modal::FileActionPicker(state);
+                    }
+                    KeyCode::Down => {
+                        let len = self.filtered_file_actions(&state).len();
+                        if len > 0 {
+                            state.selected = (state.selected + 1) % len;
+                        }
+                        self.modal = Modal::FileActionPicker(state);
+                    }
+                    KeyCode::Up => {
+                        let len = self.filtered_file_actions(&state).len();
+                        if len > 0 {
+                            state.selected = (state.selected + len - 1) % len;
+                        }
+                        self.modal = Modal::FileActionPicker(state);
+                    }
+                    KeyCode::Backspace => {
+                        state.query.pop();
+                        state.selected = 0;
+                        self.modal = Modal::FileActionPicker(state);
+                    }
+                    KeyCode::Enter => {
+                        let raw = state.query.trim();
+                        if let Some(ad_hoc) = raw.strip_prefix('!').map(str::trim)
+                            && !ad_hoc.is_empty()
+                        {
+                            let resolved = expand_file_command(ad_hoc, &state.ctx);
+                            self.confirm_or_run_file_action(
+                                "Ad-hoc command".to_string(),
+                                resolved,
+                                state.ctx,
+                                false,
+                            );
+                            return;
+                        }
+                        let matches = self.filtered_file_actions(&state);
+                        if let Some(&idx) =
+                            matches.get(state.selected.min(matches.len().saturating_sub(1)))
+                            && let Some(snip) = self.snippets.snippets.get(idx).cloned()
+                        {
+                            let resolved = expand_file_command(&snip.command, &state.ctx);
+                            self.confirm_or_run_file_action(
+                                snip.name,
+                                resolved,
+                                state.ctx,
+                                snip.confirm,
+                            );
+                        } else if !raw.is_empty() {
+                            let resolved = expand_file_command(raw, &state.ctx);
+                            self.confirm_or_run_file_action(
+                                "Ad-hoc command".to_string(),
+                                resolved,
+                                state.ctx,
+                                false,
+                            );
+                        } else {
+                            self.modal = Modal::FileActionPicker(state);
+                        }
+                    }
+                    KeyCode::Char(c) => {
+                        state.query.push(c);
+                        state.selected = 0;
+                        self.modal = Modal::FileActionPicker(state);
+                    }
+                    _ => {
+                        self.modal = Modal::FileActionPicker(state);
+                    }
+                }
+            }
+            Modal::ActionOutput(mut state) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.scroll = state.scroll.saturating_add(1);
+                    self.modal = Modal::ActionOutput(state);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.scroll = state.scroll.saturating_sub(1);
+                    self.modal = Modal::ActionOutput(state);
+                }
+                KeyCode::PageDown => {
+                    state.scroll = state.scroll.saturating_add(15);
+                    self.modal = Modal::ActionOutput(state);
+                }
+                KeyCode::PageUp => {
+                    state.scroll = state.scroll.saturating_sub(15);
+                    self.modal = Modal::ActionOutput(state);
+                }
+                KeyCode::Char('g') | KeyCode::Home => {
+                    state.scroll = 0;
+                    self.modal = Modal::ActionOutput(state);
+                }
+                KeyCode::Char('G') | KeyCode::End => {
+                    let lines = match &state.status {
+                        SnippetExecStatus::Done { output, .. } => output.lines().count(),
+                        SnippetExecStatus::Error { message, .. } => message.lines().count(),
+                        SnippetExecStatus::Running => 1,
+                    };
+                    state.scroll = lines.saturating_sub(1);
+                    self.modal = Modal::ActionOutput(state);
+                }
+                KeyCode::Char('Y') => {
+                    let text = match &state.status {
+                        SnippetExecStatus::Done { output, .. } => output.clone(),
+                        SnippetExecStatus::Error { message, .. } => message.clone(),
+                        SnippetExecStatus::Running => String::new(),
+                    };
+                    if !text.is_empty() {
+                        crate::editor::write_system_clipboard(&text);
+                        self.set_success("Copied action output to clipboard");
+                    }
+                    self.modal = Modal::ActionOutput(state);
+                }
+                _ => {
+                    self.modal = Modal::ActionOutput(state);
+                }
+            },
             Modal::HostForm(mut form) => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Tab | KeyCode::Down => {
@@ -5407,8 +6013,22 @@ impl App {
                         % SnippetFormState::FIELD_COUNT;
                     self.modal = Modal::SnippetForm(form);
                 }
+                KeyCode::Left if form.field_idx == 2 => {
+                    form.kind = form.kind.prev();
+                    self.modal = Modal::SnippetForm(form);
+                }
+                KeyCode::Right | KeyCode::Char(' ') if form.field_idx == 2 => {
+                    form.kind = form.kind.next();
+                    self.modal = Modal::SnippetForm(form);
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if form.field_idx == 4 => {
+                    form.confirm = !form.confirm;
+                    self.modal = Modal::SnippetForm(form);
+                }
                 KeyCode::Backspace => {
-                    form.field_mut(form.field_idx).pop();
+                    if let Some(buf) = form.text_field_mut(form.field_idx) {
+                        buf.pop();
+                    }
                     form.error = None;
                     self.modal = Modal::SnippetForm(form);
                 }
@@ -5416,6 +6036,7 @@ impl App {
                     let name = form.name.trim().to_string();
                     let command = form.command.trim().to_string();
                     let description = form.description.trim().to_string();
+                    let ext_filter = form.ext_filter.trim().to_string();
                     if name.is_empty() || command.is_empty() {
                         form.error = Some("Name and Command are required".to_string());
                         self.modal = Modal::SnippetForm(form);
@@ -5425,6 +6046,9 @@ impl App {
                         name: name.clone(),
                         command,
                         description,
+                        kind: form.kind,
+                        ext_filter,
+                        confirm: form.confirm,
                     };
                     if let Some(idx) = form.edit_index
                         && idx < self.snippets.snippets.len()
@@ -5432,15 +6056,19 @@ impl App {
                         self.snippets.snippets[idx] = item;
                     } else {
                         self.snippets.snippets.push(item);
-                        self.snippet_selected = self.snippets.snippets.len().saturating_sub(1);
+                        let vis_len = self.visible_snippet_indices().len();
+                        self.snippet_selected = vis_len.saturating_sub(1);
                     }
+                    self.clamp_selections();
                     match self.snippets.save() {
                         Ok(()) => self.set_success(format!("Saved snippet '{name}'")),
                         Err(err) => self.set_error(format!("Failed to save snippets: {err}")),
                     }
                 }
                 KeyCode::Char(c) => {
-                    form.field_mut(form.field_idx).push(c);
+                    if let Some(buf) = form.text_field_mut(form.field_idx) {
+                        buf.push(c);
+                    }
                     form.error = None;
                     self.modal = Modal::SnippetForm(form);
                 }
@@ -5874,6 +6502,9 @@ impl App {
         match action {
             DeleteAction::Rsync { job } => self.start_sync(job),
             DeleteAction::RunSnippet { snippet, targets } => self.run_snippet(snippet, targets),
+            DeleteAction::RunFileAction { name, command, ctx } => {
+                self.execute_file_action(name, command, ctx)
+            }
             DeleteAction::Host { alias } => match writer::delete_host(&self.config_path, &alias) {
                 Ok(_) => {
                     self.reload_config();
@@ -6663,6 +7294,13 @@ impl App {
             self.set_error("No snippet selected");
             return;
         };
+        if !snippet.kind.matches_host() {
+            self.set_info(format!(
+                "'{}' is a File action — press '!' in [2] Files (or edit Kind to Any/Host)",
+                snippet.name
+            ));
+            return;
+        }
         let targets = self.snippet_target_hosts();
         if targets.is_empty() {
             self.set_error("No target hosts available");
@@ -6676,7 +7314,7 @@ impl App {
             .collect();
         // "All visible" follows the search box: easy to forget what it currently covers.
         let wide = self.snippet_scope == SnippetScope::AllVisible && targets.len() > 1;
-        if protected.is_empty() && !wide {
+        if protected.is_empty() && !wide && !snippet.confirm {
             self.run_snippet(snippet, targets);
             return;
         }
@@ -7615,19 +8253,510 @@ impl App {
     }
 
     fn trigger_dir_size(&mut self) {
+        self.trigger_dir_size_internal(false);
+    }
+
+    fn toggle_whale_mode(&mut self) {
+        self.sftp.whale_mode = !self.sftp.whale_mode;
+        if self.sftp.whale_mode {
+            self.sftp.sort = SftpSort::SizeDesc;
+            self.sftp.apply_sort();
+            self.trigger_dir_size_internal(true);
+            self.set_info("Whale Spotting ON (Usage bars + Size ↓ — Ctrl+x cancels du)");
+        } else {
+            self.sftp.apply_sort();
+            self.set_info("Whale Spotting OFF");
+        }
+    }
+
+    fn trigger_quit_cd(&mut self) {
+        let dir = if self.sftp.active_pane == SftpPane::Remote && self.sftp.is_local_dual_pane() {
+            self.sftp.right_local_dir.clone()
+        } else {
+            self.sftp.local_dir.clone()
+        };
+        self.exit_cd_dir = Some(dir);
+        self.quit_unless_busy();
+    }
+
+    fn toggle_stage_active(&mut self) {
+        let is_remote_pane =
+            self.sftp.active_pane == SftpPane::Remote && !self.sftp.is_local_dual_pane();
+        let targets = match self.sftp.active_pane {
+            SftpPane::Local => self.sftp.marked_or_selected_local(),
+            SftpPane::Remote => self.sftp.marked_or_selected_remote(),
+        };
+        if targets.is_empty() {
+            self.set_info("Select an entry to stage");
+            return;
+        }
+        let (added, removed) = self.sftp.toggle_stage_entries(is_remote_pane, targets);
+        let total = if is_remote_pane {
+            self.sftp.remote_staged.len()
+        } else {
+            self.sftp.local_staged.len()
+        };
+        if added > 0 {
+            self.set_success(format!(
+                "Staged {added} item(s) ({total} total — Ctrl+t to open Staging Area)"
+            ));
+        } else if removed > 0 {
+            self.set_info(format!("Unstaged {removed} item(s) ({total} remaining)"));
+        }
+    }
+
+    fn open_staging_modal(&mut self) {
+        let is_remote = self.sftp.has_remote()
+            && self.sftp.active_pane == SftpPane::Remote
+            && (!self.sftp.remote_staged.is_empty() || self.sftp.local_staged.is_empty());
+        self.modal = Modal::Staging(StagingModalState {
+            is_remote,
+            selected: 0,
+        });
+    }
+
+    fn transfer_staged(&mut self, from_remote: bool, op: TransferOp) {
+        let items = if from_remote {
+            self.sftp.remote_staged.clone()
+        } else {
+            self.sftp.local_staged.clone()
+        };
+        if items.is_empty() {
+            self.set_info("Staging Area is empty");
+            return;
+        }
+        if !self.sftp.is_dual_pane() {
+            self.set_error("Open local dual-pane ('p') or connect SFTP to transfer staged items");
+            return;
+        }
+        let Some(state) = self.prepare_transfer_for_items(op, from_remote, items) else {
+            return;
+        };
+        self.start_or_guard_transfer(
+            state.direction,
+            state.op,
+            state.items,
+            state.destination_label,
+            state.conflicts,
+            state.protected_alias,
+            state.preserve,
+        );
+    }
+
+    fn delete_staged(&mut self, from_remote: bool) {
+        let targets = if from_remote {
+            self.sftp.remote_staged.clone()
+        } else {
+            self.sftp.local_staged.clone()
+        };
+        if targets.is_empty() {
+            self.set_info("Staging Area is empty");
+            return;
+        }
+        if !from_remote {
+            self.modal = Modal::Confirm {
+                title: "Delete Staged Local Items".to_string(),
+                message: deletion_question("staged local", &targets),
+                guard: ConfirmGuard::YOnly,
+                action: DeleteAction::LocalEntries {
+                    entries: targets
+                        .into_iter()
+                        .map(|e| (PathBuf::from(e.path), e.name, e.is_dir))
+                        .collect(),
+                },
+            };
+        } else {
+            let alias = self.sftp.remote_alias.clone().unwrap_or_default();
+            let question = deletion_question("staged remote", &targets);
+            let protected = self.is_protected_alias(&alias);
+            self.modal = Modal::Confirm {
+                title: if protected {
+                    "⚠ Protected Host — Delete Staged Remote".to_string()
+                } else {
+                    "Delete Staged Remote Items".to_string()
+                },
+                message: if protected {
+                    format!("⚠ '{alias}' is a protected host.\n{question}")
+                } else {
+                    question
+                },
+                guard: self.guard_for_host(&alias),
+                action: DeleteAction::RemoteEntries {
+                    entries: targets.into_iter().map(|e| (e.path, e.name)).collect(),
+                },
+            };
+        }
+    }
+
+    fn open_file_action_picker_from_pane(&mut self) {
+        let is_remote = self.sftp.has_remote() && self.sftp.active_pane == SftpPane::Remote;
+        let (dir, other_dir, entries, host_alias, ssh_target) = if is_remote {
+            let entries = self.sftp.marked_or_selected_remote();
+            (
+                self.sftp.remote_dir.clone(),
+                Some(self.sftp.local_dir.to_string_lossy().into_owned()),
+                entries,
+                self.sftp.remote_alias.clone(),
+                self.sftp.remote_target.clone(),
+            )
+        } else if self.sftp.is_local_dual_pane() && self.sftp.active_pane == SftpPane::Remote {
+            let entries = self.sftp.marked_or_selected_remote();
+            (
+                self.sftp.right_local_dir.to_string_lossy().into_owned(),
+                Some(self.sftp.local_dir.to_string_lossy().into_owned()),
+                entries,
+                None,
+                None,
+            )
+        } else {
+            let entries = self.sftp.marked_or_selected_local();
+            let other = if self.sftp.is_local_dual_pane() {
+                Some(self.sftp.right_local_dir.to_string_lossy().into_owned())
+            } else if self.sftp.has_remote() {
+                Some(self.sftp.remote_dir.clone())
+            } else {
+                None
+            };
+            (
+                self.sftp.local_dir.to_string_lossy().into_owned(),
+                other,
+                entries,
+                None,
+                None,
+            )
+        };
+
+        let (primary_path, primary_name, files) = if let Some(first) = entries.first() {
+            let files = entries.iter().map(|e| e.path.clone()).collect();
+            (first.path.clone(), first.name.clone(), files)
+        } else {
+            let name = dir
+                .rsplit('/')
+                .find(|s| !s.is_empty())
+                .unwrap_or(".")
+                .to_string();
+            (dir.clone(), name, vec![dir.clone()])
+        };
+
+        let ctx = FileActionContext {
+            is_remote,
+            host_alias,
+            ssh_target,
+            dir,
+            other_dir,
+            primary_path,
+            primary_name,
+            files,
+        };
+        self.modal = Modal::FileActionPicker(FileActionPickerState {
+            ctx,
+            query: String::new(),
+            selected: 0,
+            show_all_ext: false,
+        });
+    }
+
+    fn open_file_action_picker_from_staged(&mut self, is_remote: bool) {
+        let items = if is_remote {
+            self.sftp.remote_staged.clone()
+        } else {
+            self.sftp.local_staged.clone()
+        };
+        if items.is_empty() {
+            self.set_info("Staging Area is empty");
+            return;
+        }
+        let first = &items[0];
+        let (dir, other_dir, host_alias, ssh_target) = if is_remote {
+            (
+                self.sftp.remote_dir.clone(),
+                Some(self.sftp.local_dir.to_string_lossy().into_owned()),
+                self.sftp.remote_alias.clone(),
+                self.sftp.remote_target.clone(),
+            )
+        } else {
+            let other = if self.sftp.is_local_dual_pane() {
+                Some(self.sftp.right_local_dir.to_string_lossy().into_owned())
+            } else if self.sftp.has_remote() {
+                Some(self.sftp.remote_dir.clone())
+            } else {
+                None
+            };
+            (
+                self.sftp.local_dir.to_string_lossy().into_owned(),
+                other,
+                None,
+                None,
+            )
+        };
+        let ctx = FileActionContext {
+            is_remote,
+            host_alias,
+            ssh_target,
+            dir,
+            other_dir,
+            primary_path: first.path.clone(),
+            primary_name: first.name.clone(),
+            files: items.into_iter().map(|e| e.path).collect(),
+        };
+        self.modal = Modal::FileActionPicker(FileActionPickerState {
+            ctx,
+            query: String::new(),
+            selected: 0,
+            show_all_ext: false,
+        });
+    }
+
+    fn confirm_or_run_file_action(
+        &mut self,
+        name: String,
+        command: String,
+        ctx: FileActionContext,
+        require_confirm: bool,
+    ) {
+        let protected_alias = if ctx.is_remote {
+            ctx.host_alias
+                .as_deref()
+                .filter(|a| self.is_protected_alias(a))
+                .map(ToString::to_string)
+        } else {
+            None
+        };
+        if protected_alias.is_none() && !require_confirm {
+            self.execute_file_action(name, command, ctx);
+            return;
+        }
+        let scope = if let Some(alias) = &protected_alias {
+            format!("⚠ PROTECTED host '{alias}'")
+        } else if ctx.is_remote {
+            format!(
+                "remote host '{}'",
+                ctx.host_alias.as_deref().unwrap_or("remote")
+            )
+        } else {
+            "local shell".to_string()
+        };
+        let guard = match &protected_alias {
+            Some(alias) => ConfirmGuard::type_alias(alias),
+            None => ConfirmGuard::YOnly,
+        };
+        let title = if protected_alias.is_some() {
+            format!("⚠ Protected Host — Run '{name}'")
+        } else {
+            format!("Confirm Action — {name}")
+        };
+        self.modal = Modal::Confirm {
+            title,
+            message: format!("Run on {scope} in {}?\n$ {command}", ctx.dir),
+            guard,
+            action: DeleteAction::RunFileAction { name, command, ctx },
+        };
+    }
+
+    fn execute_file_action(&mut self, name: String, command: String, ctx: FileActionContext) {
+        self.snippet_run_id += 1;
+        let run_id = self.snippet_run_id;
+        let scope_label = if ctx.is_remote {
+            format!("Remote: {}", ctx.host_alias.as_deref().unwrap_or("remote"))
+        } else {
+            "Local".to_string()
+        };
+        self.modal = Modal::ActionOutput(ActionOutputState {
+            run_id,
+            name: name.clone(),
+            scope_label,
+            command: command.clone(),
+            status: SnippetExecStatus::Running,
+            scroll: 0,
+        });
+        self.set_info(format!("Running '{name}'…"));
+
+        let tx = self.event_tx.clone();
+        if ctx.is_remote {
+            let Some(target) = ctx.ssh_target.clone() else {
+                let _ = tx.send(AppEvent::FileActionFinished {
+                    run_id,
+                    is_remote: true,
+                    status: SnippetExecStatus::Error {
+                        duration_ms: 0,
+                        message: "No active remote SSH target".to_string(),
+                    },
+                });
+                return;
+            };
+            let cfg = self.custom_config_arg.clone();
+            let hk = self.host_key_policy();
+            let ctrl = self
+                .control_masters
+                .socket_for(&target)
+                .map(Path::to_path_buf);
+            let dir = ctx.dir.clone();
+            tokio::spawn(async move {
+                let status = snippets::run_remote_file_action(
+                    cfg.as_deref(),
+                    &target,
+                    ctrl.as_deref(),
+                    hk,
+                    &dir,
+                    &command,
+                )
+                .await;
+                let _ = tx.send(AppEvent::FileActionFinished {
+                    run_id,
+                    is_remote: true,
+                    status,
+                });
+            });
+        } else {
+            let dir = ctx.dir.clone();
+            tokio::spawn(async move {
+                let status = snippets::run_local_file_action(&dir, &command).await;
+                let _ = tx.send(AppEvent::FileActionFinished {
+                    run_id,
+                    is_remote: false,
+                    status,
+                });
+            });
+        }
+    }
+
+    fn prepare_transfer_for_items(
+        &mut self,
+        op: TransferOp,
+        from_remote: bool,
+        items: Vec<FileEntry>,
+    ) -> Option<CopyOptionsState> {
+        if self.sftp.remote_client.is_none() && !self.sftp.is_local_dual_pane() {
+            self.set_error("Connect to a host ('f') or open local dual-pane ('p') first");
+            return None;
+        }
+        if self.sftp.transfer_cancel.is_some() {
+            self.set_info("A transfer is already in progress (Ctrl+x to cancel)");
+            return None;
+        }
+        let preserve = self.settings.default_preserve_attrs();
+        let verb = if op == TransferOp::Move {
+            "move"
+        } else {
+            "copy"
+        };
+        if self.sftp.is_local_dual_pane() {
+            let (direction, dest_dir) = match self.sftp.active_pane {
+                SftpPane::Local => (
+                    TransferDirection::LocalLeftToRight,
+                    self.sftp.right_local_dir.clone(),
+                ),
+                SftpPane::Remote => (
+                    TransferDirection::LocalRightToLeft,
+                    self.sftp.local_dir.clone(),
+                ),
+            };
+            if let Ok(dest_canon) = std::fs::canonicalize(&dest_dir) {
+                for item in &items {
+                    let src = PathBuf::from(&item.path);
+                    if let Some(parent) = src.parent()
+                        && std::fs::canonicalize(parent).ok().as_ref() == Some(&dest_canon)
+                    {
+                        self.set_error("Source and destination are the same directory");
+                        return None;
+                    }
+                    if item.is_dir
+                        && let Ok(src_canon) = std::fs::canonicalize(&src)
+                        && dest_canon.starts_with(&src_canon)
+                    {
+                        self.set_error(format!(
+                            "Cannot {verb} directory '{}' into itself",
+                            item.name
+                        ));
+                        return None;
+                    }
+                }
+            }
+            let conflicts: Vec<String> = items
+                .iter()
+                .filter(|e| dest_dir.join(&e.name).exists())
+                .map(|e| e.name.clone())
+                .collect();
+            return Some(CopyOptionsState {
+                direction,
+                op,
+                items,
+                conflicts,
+                destination_label: dest_dir.display().to_string(),
+                protected_alias: None,
+                preserve,
+            });
+        }
+
+        if !from_remote {
+            let existing_remote: HashSet<&str> = self
+                .sftp
+                .remote_entries
+                .iter()
+                .filter(|e| !e.is_parent)
+                .map(|e| e.name.as_str())
+                .collect();
+            let conflicts: Vec<String> = items
+                .iter()
+                .filter(|e| existing_remote.contains(e.name.as_str()))
+                .map(|e| e.name.clone())
+                .collect();
+            let is_prod = self.is_sftp_remote_prod();
+            let destination_label = format!(
+                "{}:{}",
+                self.sftp.remote_alias.as_deref().unwrap_or("remote"),
+                self.sftp.remote_dir
+            );
+            let protected_alias = self.sftp.remote_alias.clone().filter(|_| is_prod);
+            Some(CopyOptionsState {
+                direction: TransferDirection::Upload,
+                op,
+                items,
+                conflicts,
+                destination_label,
+                protected_alias,
+                preserve,
+            })
+        } else {
+            let conflicts: Vec<String> = items
+                .iter()
+                .filter(|e| self.sftp.local_dir.join(&e.name).exists())
+                .map(|e| e.name.clone())
+                .collect();
+            let is_prod = self.is_sftp_remote_prod();
+            let protected_alias = if op == TransferOp::Move && is_prod {
+                self.sftp.remote_alias.clone()
+            } else {
+                None
+            };
+            Some(CopyOptionsState {
+                direction: TransferDirection::Download,
+                op,
+                items,
+                conflicts,
+                destination_label: self.sftp.local_dir.display().to_string(),
+                protected_alias,
+                preserve,
+            })
+        }
+    }
+
+    fn trigger_dir_size_internal(&mut self, all_unmeasured: bool) {
         let pane = self.sftp.active_pane;
         let is_local_pane = pane == SftpPane::Local || self.sftp.is_local_dual_pane();
 
-        let (visible, marked, selected) = match pane {
+        let (visible, marked, selected, cached) = match pane {
             SftpPane::Local => (
                 self.sftp.visible_local_entries(),
                 &self.sftp.local_marked,
                 self.sftp.selected_local().cloned(),
+                &self.sftp.local_dir_sizes,
             ),
             SftpPane::Remote => (
                 self.sftp.visible_remote_entries(),
                 &self.sftp.remote_marked,
                 self.sftp.selected_remote().cloned(),
+                &self.sftp.remote_dir_sizes,
             ),
         };
 
@@ -7637,7 +8766,13 @@ impl App {
             .map(|e| e.path.clone())
             .collect();
 
-        let targets: Vec<String> = if !marked_dirs.is_empty() {
+        let targets: Vec<String> = if all_unmeasured {
+            visible
+                .iter()
+                .filter(|e| e.is_dir && !e.is_parent && !cached.contains_key(&e.path))
+                .map(|e| e.path.clone())
+                .collect()
+        } else if !marked_dirs.is_empty() {
             marked_dirs
         } else if let Some(sel) = selected
             && sel.is_dir
@@ -7653,7 +8788,9 @@ impl App {
         };
 
         if targets.is_empty() {
-            self.set_info("No directories to measure in active pane");
+            if !all_unmeasured {
+                self.set_info("No directories to measure in active pane");
+            }
             return;
         }
 
@@ -8564,6 +9701,11 @@ impl App {
             }
             ActionId::FilesContentDiff => self.trigger_file_diff(),
             ActionId::FilesDirSize => self.trigger_dir_size(),
+            ActionId::FilesWhaleMode => self.toggle_whale_mode(),
+            ActionId::FilesRunAction => self.open_file_action_picker_from_pane(),
+            ActionId::FilesStageToggle => self.toggle_stage_active(),
+            ActionId::FilesOpenStaging => self.open_staging_modal(),
+            ActionId::FilesQuitCd => self.trigger_quit_cd(),
             ActionId::FilesRsyncSync => {
                 self.handle_sftp_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
             }

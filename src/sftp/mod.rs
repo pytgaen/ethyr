@@ -7,6 +7,8 @@ pub mod sync;
 pub mod sync_run;
 pub mod transport;
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Local};
 
 #[derive(Debug, Clone)]
@@ -53,16 +55,43 @@ impl SftpSort {
     }
 }
 
+pub fn effective_entry_size(entry: &FileEntry, dir_sizes: &HashMap<String, u64>) -> u64 {
+    if entry.is_parent {
+        0
+    } else if entry.is_dir {
+        dir_sizes.get(&entry.path).copied().unwrap_or(0)
+    } else {
+        entry.size
+    }
+}
+
 pub fn sort_entries(entries: &mut [FileEntry], sort: SftpSort) {
+    sort_entries_with_sizes(entries, sort, &HashMap::new(), false);
+}
+
+pub fn sort_entries_with_sizes(
+    entries: &mut [FileEntry],
+    sort: SftpSort,
+    dir_sizes: &HashMap<String, u64>,
+    mix_dirs_in_size_sort: bool,
+) {
+    let use_measured =
+        sort == SftpSort::SizeDesc && (mix_dirs_in_size_sort || !dir_sizes.is_empty());
     entries.sort_by(|a, b| {
         b.is_parent
             .cmp(&a.is_parent)
-            .then_with(|| b.is_dir.cmp(&a.is_dir))
+            .then_with(|| {
+                if use_measured {
+                    std::cmp::Ordering::Equal
+                } else {
+                    b.is_dir.cmp(&a.is_dir)
+                }
+            })
             .then_with(|| match sort {
                 SftpSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SftpSort::SizeDesc => b
-                    .size
-                    .cmp(&a.size)
+                SftpSort::SizeDesc => effective_entry_size(b, dir_sizes)
+                    .cmp(&effective_entry_size(a, dir_sizes))
+                    .then_with(|| b.is_dir.cmp(&a.is_dir))
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
                 SftpSort::ModifiedDesc => b
                     .modified
@@ -70,6 +99,42 @@ pub fn sort_entries(entries: &mut [FileEntry], sort: SftpSort) {
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
             })
     });
+}
+
+/// Parse a size comparison token like `>10M`, `<500K`, `>=1G`, `<2.5MB`.
+/// Returns `(is_greater, threshold_bytes)`.
+pub fn parse_size_filter_token(token: &str) -> Option<(bool, u64)> {
+    let (is_gt, rest) = if let Some(r) = token.strip_prefix(">=") {
+        (true, r)
+    } else if let Some(r) = token.strip_prefix('>') {
+        (true, r)
+    } else if let Some(r) = token.strip_prefix("<=") {
+        (false, r)
+    } else {
+        (false, token.strip_prefix('<')?)
+    };
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let split = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(rest.len());
+    let num_str = &rest[..split];
+    let unit = rest[split..].trim().to_ascii_uppercase();
+    let val: f64 = num_str.parse().ok()?;
+    if val < 0.0 || !val.is_finite() {
+        return None;
+    }
+    let mult: f64 = match unit.as_str() {
+        "" | "B" => 1.0,
+        "K" | "KB" | "KIB" => 1024.0,
+        "M" | "MB" | "MIB" => 1024.0 * 1024.0,
+        "G" | "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "T" | "TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((is_gt, (val * mult) as u64))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,5 +538,44 @@ mod tests {
         assert!(!glob_match("log_[!0-9].txt", "log_7.txt"));
         assert!(glob_match("log_[!0-9].txt", "log_a.txt"));
         assert!(!glob_match("", "anything"));
+    }
+
+    #[test]
+    fn parses_size_filter_tokens_and_sorts_with_measured_dir_sizes() {
+        assert_eq!(
+            parse_size_filter_token(">10M"),
+            Some((true, 10 * 1024 * 1024))
+        );
+        assert_eq!(parse_size_filter_token("<500K"), Some((false, 500 * 1024)));
+        assert_eq!(
+            parse_size_filter_token(">=2G"),
+            Some((true, 2 * 1024 * 1024 * 1024))
+        );
+        assert_eq!(parse_size_filter_token("invalid"), None);
+
+        let make = |name: &str, is_dir: bool, size: u64| FileEntry {
+            name: name.into(),
+            path: format!("/tmp/{name}"),
+            is_dir,
+            is_symlink: false,
+            is_parent: false,
+            size,
+            modified: None,
+            mode: 0o644,
+            permissions: "-rw-r--r--".into(),
+        };
+        let mut list = vec![
+            make("small_dir", true, 0),
+            make("big_file.bin", false, 5000),
+            make("huge_dir", true, 0),
+        ];
+        let mut sizes = HashMap::new();
+        sizes.insert("/tmp/small_dir".to_string(), 100);
+        sizes.insert("/tmp/huge_dir".to_string(), 9000);
+
+        sort_entries_with_sizes(&mut list, SftpSort::SizeDesc, &sizes, true);
+        assert_eq!(list[0].name, "huge_dir");
+        assert_eq!(list[1].name, "big_file.bin");
+        assert_eq!(list[2].name, "small_dir");
     }
 }

@@ -200,6 +200,8 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::FilesMiniEdit, "Edit"),
             act(ActionId::FilesPreview, "View"),
             act(ActionId::FilesMkdir, "Dir"),
+            act(ActionId::FilesRunAction, "Act"),
+            act(ActionId::FilesWhaleMode, "Whale"),
             act(ActionId::FilesSsh, "SSH"),
             act(ActionId::FilesNewFile, "File"),
             act(ActionId::FilesTransferOptions, "Copy…"),
@@ -230,6 +232,8 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::FilesRsyncSync, "Rsync"),
             act(ActionId::FilesToggleDualPane, "1-Pane"),
             act(ActionId::FilesFind, "Find"),
+            act(ActionId::FilesWhaleMode, "Whale"),
+            act(ActionId::FilesRunAction, "Act"),
             act(ActionId::FilesMiniEdit, "Edit"),
             act(ActionId::FilesPreview, "View"),
             act(ActionId::FilesNewFile, "File"),
@@ -258,6 +262,8 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             fixed("Bksp", "Up", false),
             act(ActionId::FilesToggleDualPane, "Dual"),
             act(ActionId::FilesFind, "Find"),
+            act(ActionId::FilesWhaleMode, "Whale"),
+            act(ActionId::FilesRunAction, "Act"),
             act(ActionId::FilesMiniEdit, "Edit"),
             act(ActionId::FilesPreview, "View"),
             act(ActionId::FilesNewFile, "File"),
@@ -567,35 +573,6 @@ mod tests {
         let standalone_text = buffer_text(&terminal);
         assert!(standalone_text.contains("Host api-prod"));
         assert!(!standalone_text.contains("[1] Hosts"));
-    }
-
-    #[test]
-    fn a_long_path_hides_nothing_of_the_editor_title() {
-        let mut ed = crate::editor::MiniEditor::from_bytes(
-            "config".into(),
-            crate::editor::EditorTarget::SshConfig(
-                format!("/var/{}/ssh_config", "long folder/".repeat(12)).into(),
-            ),
-            b"Host web\n",
-        )
-        .unwrap();
-        ed.word_wrap = true;
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal
-            .draw(|f| {
-                editor_view::render_mini_editor_fullscreen(f, &mut ed);
-            })
-            .unwrap();
-        let text = buffer_text(&terminal);
-        for part in [
-            "Edit: SSH Config (/var",
-            "/ssh_config)",
-            "[SSH]",
-            "[WRAP]",
-            "Ln 1, Col 1",
-        ] {
-            assert!(text.contains(part), "{part}: {text}");
-        }
     }
 
     #[test]
@@ -1305,5 +1282,256 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.sftp.local_panelized.is_none());
         assert_eq!(app.active_tab, ActiveTab::Sftp);
+    }
+
+    #[test]
+    fn a_long_path_hides_nothing_of_the_editor_title() {
+        let mut ed = crate::editor::MiniEditor::from_bytes(
+            "config".into(),
+            crate::editor::EditorTarget::SshConfig(
+                format!("/var/{}/ssh_config", "long folder/".repeat(12)).into(),
+            ),
+            b"Host web\n",
+        )
+        .unwrap();
+        ed.word_wrap = true;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                editor_view::render_mini_editor_fullscreen(f, &mut ed);
+            })
+            .unwrap();
+        let text = buffer_text(&terminal);
+        for part in [
+            "Edit: SSH Config (/var",
+            "/ssh_config)",
+            "[SSH]",
+            "[WRAP]",
+            "Ln 1, Col 1",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+
+    #[test]
+    fn editor_renders_live_diagnostics_error_badge_and_search_counter() {
+        let root = tempfile::tempdir().unwrap();
+        let bad_json = root.path().join("broken.json");
+        std::fs::write(&bad_json, "{\n  \"host\": \"a\"\n  \"port\": 80\n}\n").unwrap();
+
+        let cfg = root.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        let bytes = std::fs::read(&bad_json).unwrap();
+        let ed = crate::editor::MiniEditor::from_bytes(
+            "broken.json".into(),
+            crate::editor::EditorTarget::LocalFile(bad_json),
+            &bytes,
+        )
+        .unwrap();
+        app.modal = Modal::MiniEditor(Box::new(ed));
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let txt = buffer_text(&terminal);
+        assert!(txt.contains("[✗ 1 err]"), "{txt}");
+        assert!(txt.contains("✗ L3:"), "{txt}");
+        assert!(txt.contains("Alt+e"), "{txt}");
+
+        // Open Search (Ctrl+f), type "host", toggle Case (Alt+c) and Whole-word (Alt+w).
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        for ch in "host".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let search_txt = buffer_text(&terminal);
+        assert!(search_txt.contains("[1/1]"), "{search_txt}");
+        assert!(search_txt.contains("[Aa]"), "{search_txt}");
+        assert!(search_txt.contains("[W]"), "{search_txt}");
+    }
+
+    #[test]
+    fn broot_whale_mode_boosted_fuzzy_filter_and_quit_cd_work() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("huge_logs");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(root.path().join("nginx.conf"), vec![b'a'; 100]).unwrap();
+        std::fs::write(root.path().join("big.bin"), vec![b'b'; 5000]).unwrap();
+        std::fs::write(root.path().join("app.log"), vec![b'c'; 200]).unwrap();
+
+        let cfg = root.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = root.path().to_path_buf();
+        app.sftp.refresh_local().unwrap();
+
+        // Filter prefixes: `f: >1K` keeps only big.bin, `f: !.log` excludes app.log, fuzzy ranks nginx.conf first.
+        app.sftp.local_filter = "f: >1K".to_string();
+        let vis = app.sftp.visible_local_entries();
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].name, "big.bin");
+
+        app.sftp.local_filter = "d:".to_string();
+        let vis = app.sftp.visible_local_entries();
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].name, "huge_logs");
+
+        app.sftp.local_filter = "f: !.log".to_string();
+        let vis = app.sftp.visible_local_entries();
+        assert!(!vis.iter().any(|e| e.name == "app.log"));
+        app.sftp.local_filter.clear();
+
+        // Whale mode ('w') + dir size computed sorts huge_logs above big.bin and renders Usage bars.
+        app.sftp
+            .local_dir_sizes
+            .insert(sub.display().to_string(), 15_000);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert!(app.sftp.whale_mode);
+        assert_eq!(app.sftp.sort, crate::sftp::SftpSort::SizeDesc);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let txt = buffer_text(&terminal);
+        assert!(txt.contains("[WHALE •"), "{txt}");
+        assert!(txt.contains("Usage"), "{txt}");
+        assert!(txt.contains("%"), "{txt}");
+
+        // Alt+Enter sets exit_cd_dir and quits cleanly.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert_eq!(app.exit_cd_dir.as_deref(), Some(root.path()));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn staging_area_collects_across_directories_and_renders_modal() {
+        let root = tempfile::tempdir().unwrap();
+        let dir_a = root.path().join("dir_a");
+        let dir_b = root.path().join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("one.conf"), "alpha").unwrap();
+        std::fs::write(dir_b.join("two.conf"), "beta").unwrap();
+
+        let cfg = root.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = dir_a.clone();
+        app.sftp.refresh_local().unwrap();
+        app.sftp.local_selected = app
+            .sftp
+            .visible_local_entries()
+            .iter()
+            .position(|e| e.name == "one.conf")
+            .unwrap();
+
+        // Press 't' in dir_a -> stages one.conf.
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert_eq!(app.sftp.local_staged.len(), 1);
+
+        // Navigate to dir_b -> staged item persists! Stage two.conf as well.
+        app.sftp.local_dir = dir_b.clone();
+        app.sftp.refresh_local().unwrap();
+        app.sftp.local_selected = app
+            .sftp
+            .visible_local_entries()
+            .iter()
+            .position(|e| e.name == "two.conf")
+            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert_eq!(app.sftp.local_staged.len(), 2);
+
+        // Open Staging Area modal (Ctrl+t) and verify rendering + remove ('d') + clear ('X').
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let main_txt = buffer_text(&terminal);
+        assert!(main_txt.contains("Staged [Ctrl+T]: 2"), "{main_txt}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Modal::Staging(_)));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let modal_txt = buffer_text(&terminal);
+        assert!(
+            modal_txt.contains("Staging Area — 2 item(s) (Local"),
+            "{modal_txt}"
+        );
+        assert!(modal_txt.contains("one.conf"), "{modal_txt}");
+        assert!(modal_txt.contains("two.conf"), "{modal_txt}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(app.sftp.local_staged.len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT));
+        assert!(app.sftp.local_staged.is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn unified_snippets_and_file_actions_picker_renders_and_filters() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("backup.tar.gz");
+        std::fs::write(&archive, "fake-tar").unwrap();
+
+        let cfg = root.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.snippets = crate::ssh::snippets::SnippetStore::default_presets();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = root.path().to_path_buf();
+        app.sftp.refresh_local().unwrap();
+        app.sftp.local_selected = app
+            .sftp
+            .visible_local_entries()
+            .iter()
+            .position(|e| e.name == "backup.tar.gz")
+            .unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+
+        // Press '!' on backup.tar.gz -> opens unified File Action / Snippet picker with archive actions!
+        app.handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::FileActionPicker(_)));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let picker_txt = buffer_text(&terminal);
+        assert!(
+            picker_txt.contains("Run Action / Snippet (Local — backup.tar.gz)"),
+            "{picker_txt}"
+        );
+        assert!(picker_txt.contains("Extract archive"), "{picker_txt}");
+        assert!(picker_txt.contains("Resolved: $"), "{picker_txt}");
+        // TLS cert action is hidden for .tar.gz until Tab toggles all ext.
+        assert!(!picker_txt.contains("Inspect TLS cert"), "{picker_txt}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("Inspect TLS cert"));
+
+        // Typing `!echo {name}` previews the resolved ad-hoc command.
+        for ch in "!echo {name}".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("echo 'backup.tar.gz'"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Tab [4] Snippets displays unified [Host] / [File] / [Any] kinds and 'f' cycles kind filter.
+        app.active_tab = ActiveTab::Snippets;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let snip_txt = buffer_text(&terminal);
+        assert!(snip_txt.contains("Snippets & Actions"), "{snip_txt}");
+        assert!(snip_txt.contains("[Host]"), "{snip_txt}");
+        assert!(snip_txt.contains("[File]"), "{snip_txt}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(app.snippet_kind_filter, crate::app::SnippetKindFilter::Host);
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert_eq!(app.snippet_kind_filter, crate::app::SnippetKindFilter::File);
     }
 }

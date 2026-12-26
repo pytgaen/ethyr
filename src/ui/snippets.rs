@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::app::{App, SnippetFocus};
-use crate::ssh::snippets::SnippetExecStatus;
+use crate::ssh::snippets::{SnippetExecStatus, SnippetKind};
 use crate::ui::text::{truncate_end, truncate_middle, width};
 use crate::ui::{compact_bar, is_compact, theme};
 
@@ -83,8 +83,13 @@ fn render_target_bar(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let active = app.snippet_focus == SnippetFocus::List;
+    let visible = app.visible_snippet_indices();
+    let filter_tag = app.snippet_kind_filter.label();
     let block = Block::default()
-        .title(format!(" Snippets ({}) ", app.snippets.snippets.len()))
+        .title(format!(
+            " Snippets & Actions ({}) [f: {filter_tag}] ",
+            visible.len()
+        ))
         .title_style(if active {
             theme::title_style()
         } else {
@@ -93,14 +98,19 @@ fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
         .borders(Borders::ALL)
         .border_style(theme::border_style(active));
 
-    if app.snippets.snippets.is_empty() {
+    if visible.is_empty() {
         let p = Paragraph::new(vec![
             Line::raw(""),
-            Line::from(Span::styled("  No snippets yet.", theme::muted_style())),
+            Line::from(Span::styled(
+                "  No snippets match this filter.",
+                theme::muted_style(),
+            )),
             Line::from(vec![
                 Span::styled("  Press ", theme::muted_style()),
                 Span::styled("a", theme::key_badge_style()),
-                Span::styled(" to add one.", theme::muted_style()),
+                Span::styled(" to add one or ", theme::muted_style()),
+                Span::styled("f", theme::key_badge_style()),
+                Span::styled(" to change filter.", theme::muted_style()),
             ]),
         ])
         .block(block);
@@ -108,7 +118,12 @@ fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let header = Row::new([Cell::from("Name"), Cell::from("Command")]).style(
+    let header = Row::new([
+        Cell::from("Kind"),
+        Cell::from("Name"),
+        Cell::from("Command"),
+    ])
+    .style(
         Style::default()
             .fg(theme::accent_blue())
             .add_modifier(Modifier::BOLD),
@@ -116,17 +131,26 @@ fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let highlight = if active { "▸ " } else { "  " };
     // The command of the selected snippet is shown in full on the right.
-    let room = (area.width.saturating_sub(4)) as usize;
-    let longest = app.snippets.snippets.iter().map(|s| width(&s.name)).max();
+    let room = (area.width.saturating_sub(11)) as usize;
+    let longest = visible
+        .iter()
+        .filter_map(|&idx| app.snippets.snippets.get(idx))
+        .map(|s| width(&s.name))
+        .max();
     let name_width = longest.unwrap_or(0).clamp(4, room.max(4));
     let command_width = room.saturating_sub(name_width + 1);
 
-    let rows: Vec<Row> = app
-        .snippets
-        .snippets
+    let rows: Vec<Row> = visible
         .iter()
+        .filter_map(|&idx| app.snippets.snippets.get(idx))
         .map(|s| {
+            let kind_color = match s.kind {
+                SnippetKind::Host => theme::accent_blue(),
+                SnippetKind::File => theme::accent_teal(),
+                SnippetKind::Any => theme::accent_mauve(),
+            };
             Row::new([
+                Cell::from(format!("[{}]", s.kind.label())).style(Style::default().fg(kind_color)),
                 Cell::from(truncate_middle(&s.name, name_width).into_owned())
                     .style(Style::default().fg(theme::text_primary())),
                 Cell::from(truncate_end(&s.command, command_width).into_owned())
@@ -138,6 +162,7 @@ fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let table = Table::new(
         rows,
         [
+            Constraint::Length(6),
             Constraint::Length(name_width as u16),
             Constraint::Length(command_width as u16),
         ],
@@ -149,8 +174,7 @@ fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let mut state = TableState::default();
     state.select(Some(
-        app.snippet_selected
-            .min(app.snippets.snippets.len().saturating_sub(1)),
+        app.snippet_selected.min(visible.len().saturating_sub(1)),
     ));
     frame.render_stateful_widget(table, area, &mut state);
     app.ui_rects.snippets_list_offset = state.offset();
@@ -159,7 +183,7 @@ fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
 fn render_snippet_output(frame: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(5), Constraint::Min(6)])
+        .constraints([Constraint::Length(6), Constraint::Min(6)])
         .split(area);
 
     // Selected snippet details
@@ -170,6 +194,13 @@ fn render_snippet_output(frame: &mut Frame, area: Rect, app: &App) {
         .border_style(theme::border_style(false));
 
     let detail_lines = if let Some(s) = app.selected_snippet() {
+        let mut meta = format!(" Kind: {}", s.kind.label());
+        if !s.ext_filter.trim().is_empty() {
+            meta.push_str(&format!("  •  Ext: {}", s.ext_filter.trim()));
+        }
+        if s.confirm {
+            meta.push_str("  •  Confirm: yes");
+        }
         vec![
             Line::from(vec![
                 Span::styled(" $ ", Style::default().fg(theme::accent_green())),
@@ -188,13 +219,19 @@ fn render_snippet_output(frame: &mut Frame, area: Rect, app: &App) {
                 },
                 theme::muted_style(),
             )),
+            Line::from(Span::styled(
+                meta,
+                Style::default().fg(theme::accent_teal()),
+            )),
             Line::from(vec![
                 Span::styled(" Enter", theme::key_badge_style()),
-                Span::styled(" run on target(s)   ", theme::muted_style()),
+                Span::styled(" run  ", theme::muted_style()),
+                Span::styled("f", theme::key_badge_style()),
+                Span::styled(" filter  ", theme::muted_style()),
                 Span::styled("a/e/d", theme::key_badge_style()),
-                Span::styled(" add/edit/del   ", theme::muted_style()),
-                Span::styled("Tab", theme::key_badge_style()),
-                Span::styled(" focus output", theme::muted_style()),
+                Span::styled(" add/edit/del  ", theme::muted_style()),
+                Span::styled("!", theme::key_badge_style()),
+                Span::styled(" use in [2] Files", theme::muted_style()),
             ]),
         ]
     } else {
