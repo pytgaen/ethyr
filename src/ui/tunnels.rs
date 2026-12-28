@@ -4,6 +4,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 
+use crate::actions::ActionId;
 use crate::app::App;
 use crate::ssh::tunnel::TunnelStatus;
 use crate::ui::text::{column_widths, truncate_middle};
@@ -25,6 +26,26 @@ pub fn render_tunnels(frame: &mut Frame, area: Rect, app: &mut App) {
         .border_style(theme::border_style(true));
 
     if entries.is_empty() {
+        let kb = &app.settings.keybindings;
+        let guidance = if app.hosts.is_empty() {
+            Line::from(vec![
+                Span::styled("  Add an SSH host in ", theme::muted_style()),
+                Span::styled(kb.label_for(ActionId::TabHosts), theme::key_badge_style()),
+                Span::styled(
+                    " [1] Hosts first, then create Local (-L), Remote (-R), or SOCKS (-D) tunnels.",
+                    theme::muted_style(),
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("  Press ", theme::muted_style()),
+                Span::styled(kb.label_for(ActionId::TunnelNew), theme::key_badge_style()),
+                Span::styled(
+                    " to create a Local (-L), Remote (-R), or SOCKS (-D) tunnel.",
+                    theme::muted_style(),
+                ),
+            ])
+        };
         let p = Paragraph::new(vec![
             Line::raw(""),
             Line::from(Span::styled(
@@ -32,14 +53,7 @@ pub fn render_tunnels(frame: &mut Frame, area: Rect, app: &mut App) {
                 theme::muted_style(),
             )),
             Line::raw(""),
-            Line::from(vec![
-                Span::styled("  Press ", theme::muted_style()),
-                Span::styled("a", theme::key_badge_style()),
-                Span::styled(
-                    " to create a Local (-L), Remote (-R), or SOCKS (-D) tunnel.",
-                    theme::muted_style(),
-                ),
-            ]),
+            guidance,
         ])
         .block(block);
         frame.render_widget(p, area);

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use chrono::Local;
 
-use crate::fsutil::{WriteMode, atomic_write};
+use crate::fsutil::{WriteMode, atomic_write, ensure_private_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostKeyFailureKind {
@@ -114,8 +114,15 @@ pub fn parse_changed_host_key(
                 && let Ok(n) = line_part.trim().parse::<usize>()
                 && n >= 1
             {
-                known_hosts_path = Some(PathBuf::from(path_part.trim()));
-                line_number = Some(n);
+                let candidate = PathBuf::from(path_part.trim());
+                if candidate.is_absolute()
+                    && !candidate
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    known_hosts_path = Some(candidate);
+                    line_number = Some(n);
+                }
             }
         }
 
@@ -146,12 +153,128 @@ pub fn parse_changed_host_key(
     })
 }
 
+/// Check whether `line` looks like a valid OpenSSH `known_hosts` host-key record
+/// (`[@marker] <host-pattern> <key-type> <base64-key> [comment...]`).
+pub fn is_valid_known_hosts_entry_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let (_hosts, key_type, key_blob) = if first == "@cert-authority" || first == "@revoked" {
+        let Some(h) = parts.next() else {
+            return false;
+        };
+        let Some(kt) = parts.next() else {
+            return false;
+        };
+        let Some(kb) = parts.next() else {
+            return false;
+        };
+        (h, kt, kb)
+    } else {
+        let Some(kt) = parts.next() else {
+            return false;
+        };
+        let Some(kb) = parts.next() else {
+            return false;
+        };
+        (first, kt, kb)
+    };
+
+    let valid_key_type = matches!(
+        key_type,
+        "ssh-ed25519"
+            | "ssh-rsa"
+            | "ssh-dss"
+            | "sk-ssh-ed25519@openssh.com"
+            | "sk-ecdsa-sha2-nistp256@openssh.com"
+    ) || key_type.starts_with("ecdsa-sha2-");
+    if !valid_key_type {
+        return false;
+    }
+
+    key_blob.len() >= 16
+        && key_blob
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/// Resolve authorized `known_hosts` file paths for `target`:
+/// default `~/.ssh/known_hosts`, `~/.ssh/known_hosts2`, plus any `UserKnownHostsFile`
+/// reported by `ssh -G` for this target.
+pub fn resolve_allowed_known_hosts(config_path: Option<&Path>, target: &str) -> Vec<PathBuf> {
+    let mut allowed = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        allowed.push(home.join(".ssh").join("known_hosts"));
+        allowed.push(home.join(".ssh").join("known_hosts2"));
+    }
+
+    if !target.is_empty() && !target.starts_with('-') && !target.contains(['\n', '\r', '\0']) {
+        let mut cmd = std::process::Command::new("ssh");
+        if let Some(cfg) = config_path {
+            cmd.arg("-F").arg(cfg);
+        }
+        if let Ok(out) = cmd.args(["-G", "--", target]).output()
+            && out.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if let Some(rest) = line.strip_prefix("userknownhostsfile ") {
+                    for tok in rest.split_whitespace() {
+                        if tok.eq_ignore_ascii_case("none") {
+                            continue;
+                        }
+                        allowed.push(crate::config::expand_tilde(tok));
+                    }
+                }
+            }
+        }
+    }
+
+    allowed
+}
+
+fn is_authorized_known_hosts_path(path: &Path, allowed_paths: &[PathBuf]) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(target_canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    allowed_paths.iter().any(|allowed| {
+        fs::canonicalize(allowed)
+            .map(|c| c == target_canon)
+            .unwrap_or(false)
+    })
+}
+
 /// Safely back up `known_hosts` and remove ONLY the single 1-indexed offending line.
 ///
 /// Spec §9:
 /// - Never deletes anything automatically (caller must obtain explicit user verification + confirmation).
+/// - Refuses any file that is not an authorized `known_hosts` file for this host, and refuses
+///   any line that is not a valid OpenSSH host-key entry (defends against forged SSH banners).
 /// - If path or line number is ambiguous/out-of-bounds, or if backup fails, leaves file untouched.
-pub fn remove_known_hosts_entry_safely(diag: &HostKeyDiagnostic) -> anyhow::Result<PathBuf> {
+pub fn remove_known_hosts_entry_safely(
+    diag: &HostKeyDiagnostic,
+    config_path: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    let allowed = resolve_allowed_known_hosts(config_path, &diag.target);
+    remove_known_hosts_entry_safely_in(diag, &allowed)
+}
+
+fn remove_known_hosts_entry_safely_in(
+    diag: &HostKeyDiagnostic,
+    allowed_paths: &[PathBuf],
+) -> anyhow::Result<PathBuf> {
     if diag.kind != HostKeyFailureKind::ChangedHostKey {
         bail!("Diagnostic is not a changed host key error");
     }
@@ -163,6 +286,12 @@ pub fn remove_known_hosts_entry_safely(diag: &HostKeyDiagnostic) -> anyhow::Resu
     };
     if !path.is_file() {
         bail!("known_hosts file does not exist: {}", path.display());
+    }
+    if !is_authorized_known_hosts_path(path, allowed_paths) {
+        bail!(
+            "Refusing to modify '{}' — path is not an authorized known_hosts file",
+            path.display()
+        );
     }
 
     let content =
@@ -176,9 +305,9 @@ pub fn remove_known_hosts_entry_safely(diag: &HostKeyDiagnostic) -> anyhow::Resu
         );
     }
     let target_line = lines[line_num - 1].trim();
-    if target_line.is_empty() || target_line.starts_with('#') {
+    if !is_valid_known_hosts_entry_line(target_line) {
         bail!(
-            "Line {line_num} of {} is blank or a comment — refusing to modify",
+            "Line {line_num} of {} is not a valid OpenSSH known_hosts key entry — refusing to modify",
             path.display()
         );
     }
@@ -186,7 +315,7 @@ pub fn remove_known_hosts_entry_safely(diag: &HostKeyDiagnostic) -> anyhow::Resu
     // 1. Mandatory backup BEFORE any modification; abort on failure.
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let backup_dir = parent.join(".ethyr-backups");
-    fs::create_dir_all(&backup_dir)
+    ensure_private_dir(&backup_dir)
         .with_context(|| format!("Failed to create backup directory {}", backup_dir.display()))?;
     let stem = path
         .file_name()
@@ -251,13 +380,46 @@ mod tests {
             Some("SHA256:abc123XYZfingerprint")
         );
 
-        let backup = remove_known_hosts_entry_safely(&diag).unwrap();
+        let backup = remove_known_hosts_entry_safely_in(&diag, std::slice::from_ref(&kh)).unwrap();
         assert!(backup.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(backup.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
 
         let after = fs::read_to_string(&kh).unwrap();
         assert!(after.contains("10.0.0.1"));
         assert!(!after.contains("10.0.0.2"));
         assert!(after.contains("10.0.0.3"));
+    }
+
+    #[test]
+    fn refuses_forged_stderr_pointing_to_arbitrary_or_non_key_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh_cfg = dir.path().join("config");
+        fs::write(&ssh_cfg, "Host prod\n    HostName 10.0.0.1\n").unwrap();
+
+        let forged_stderr = format!(
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n\
+             Offending ED25519 key in {}:1\n",
+            ssh_cfg.display()
+        );
+        let diag = parse_changed_host_key(&forged_stderr, "evil", "evil", 22).unwrap();
+
+        // Refused because path is not in authorized known_hosts files.
+        assert!(remove_known_hosts_entry_safely(&diag, None).is_err());
+        // Even if the path were allowlisted, a non-known_hosts line ("Host prod") is refused.
+        assert!(remove_known_hosts_entry_safely_in(&diag, std::slice::from_ref(&ssh_cfg)).is_err());
+        assert_eq!(
+            fs::read_to_string(&ssh_cfg).unwrap(),
+            "Host prod\n    HostName 10.0.0.1\n"
+        );
     }
 
     #[test]
@@ -274,6 +436,6 @@ mod tests {
             raw_error: "REMOTE HOST IDENTIFICATION HAS CHANGED".into(),
         };
         assert!(!diag.can_safely_remove());
-        assert!(remove_known_hosts_entry_safely(&diag).is_err());
+        assert!(remove_known_hosts_entry_safely(&diag, None).is_err());
     }
 }

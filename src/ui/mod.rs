@@ -1,4 +1,5 @@
 pub mod bookmarks;
+pub mod editor_syntax;
 pub mod editor_view;
 pub mod git_tower;
 pub mod help;
@@ -48,6 +49,20 @@ fn status_rows(app: &App, width: u16) -> u16 {
 pub fn render(frame: &mut Frame, app: &mut App) {
     theme::set_theme(app.active_theme());
 
+    // Paint an explicit surface background + primary text for RGB themes so dark themes stay
+    // legible on light terminals (and light themes on dark terminals), while leaving ANSI/NO_COLOR
+    // transparent to the user's native terminal palette.
+    if theme::has_explicit_bg() {
+        frame.render_widget(
+            Block::default().style(
+                Style::default()
+                    .bg(theme::bg_surface())
+                    .fg(theme::text_primary()),
+            ),
+            frame.area(),
+        );
+    }
+
     if app.standalone_editor
         && let crate::app::Modal::MiniEditor(ed) = &mut app.modal
     {
@@ -75,6 +90,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     render_footer(frame, layout[2], app);
     app.ui_rects.buttons.clear();
+    app.ui_rects.modal_list = crate::app::ModalListRect::default();
     if let crate::app::Modal::MiniEditor(ed) = &mut app.modal {
         app.ui_rects.editor = editor_view::render_mini_editor(frame, ed);
     } else if let crate::app::Modal::GitTower(state) = &app.modal {
@@ -86,7 +102,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         if matches!(app.modal, crate::app::Modal::SyncRun) {
             app.ui_rects.sync_max_scroll = sync::max_scroll(frame.area(), app);
         }
-        app.ui_rects.buttons = modals::render_modal(frame, app, &app.modal);
+        let (buttons, modal_list) = modals::render_modal(frame, app, &app.modal);
+        app.ui_rects.buttons = buttons;
+        app.ui_rects.modal_list = modal_list;
     }
 }
 
@@ -118,12 +136,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) -> Rect {
         .block(block)
         .select(selected_idx)
         .style(theme::muted_style())
-        .highlight_style(
-            Style::default()
-                .fg(theme::accent_blue())
-                .bg(theme::bg_highlight())
-                .add_modifier(Modifier::BOLD),
-        )
+        .highlight_style(theme::tab_highlight_style())
         .divider("│");
 
     frame.render_widget(tabs, area);
@@ -190,7 +203,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::HostGlobalRoute, "Route"),
             act(ActionId::HostPerHostRoute, "HostRt"),
             act(ActionId::HostPin, "Pin"),
-            act(ActionId::HostReload, "Reload"),
+            act(ActionId::Refresh, "Reload"),
             act(ActionId::CycleTheme, "Theme"),
         ],
         ActiveTab::Sftp if remote_dual => vec![
@@ -223,7 +236,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::FilesGotoPath, "cd"),
             act(ActionId::FilesFilter, "Filter"),
             act(ActionId::FilesToggleHidden, "Hidden"),
-            act(ActionId::FilesRefresh, "Refr"),
+            act(ActionId::Refresh, "Refr"),
             act(ActionId::FilesDisconnect, "Disc"),
             act(ActionId::EditEthyrConfig, "Config"),
             act(ActionId::CycleTheme, "Theme"),
@@ -257,7 +270,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::FilesGotoPath, "cd"),
             act(ActionId::FilesFilter, "Filter"),
             act(ActionId::FilesToggleHidden, "Hidden"),
-            act(ActionId::FilesRefresh, "Refr"),
+            act(ActionId::Refresh, "Refr"),
             act(ActionId::EditEthyrConfig, "Config"),
             act(ActionId::TabHosts, "Hosts"),
             act(ActionId::CycleTheme, "Theme"),
@@ -265,6 +278,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         ActiveTab::Sftp => vec![
             fixed("Enter", "Open", false),
             fixed("Bksp", "Up", false),
+            fixed("Space", "Mark", false),
             act(ActionId::FilesToggleDualPane, "Dual"),
             act(ActionId::FilesFind, "Find"),
             act(ActionId::FilesWhaleMode, "Whale"),
@@ -285,7 +299,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::FilesGotoPath, "cd"),
             act(ActionId::FilesChmod, "chmod"),
             act(ActionId::FilesToggleHidden, "Hidden"),
-            act(ActionId::FilesRefresh, "Refr"),
+            act(ActionId::Refresh, "Refr"),
             act(ActionId::EditEthyrConfig, "Config"),
             act(ActionId::TabHosts, "Hosts"),
             act(ActionId::CycleTheme, "Theme"),
@@ -295,6 +309,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::TunnelNew, "New"),
             act(ActionId::TunnelDelete, "Del"),
             act(ActionId::TunnelStopAll, "StopAll"),
+            act(ActionId::Refresh, "Refresh"),
             act(ActionId::EditEthyrConfig, "Config"),
             act(ActionId::History, "Hist"),
             act(ActionId::CycleTheme, "Theme"),
@@ -309,6 +324,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::SnippetAdd, "Add"),
             act(ActionId::SnippetEdit, "Edit"),
             act(ActionId::SnippetDelete, "Del"),
+            act(ActionId::Refresh, "Refresh"),
             fixed("J/K", "Scroll", true),
             act(ActionId::EditEthyrConfig, "Config"),
             act(ActionId::History, "Hist"),
@@ -368,7 +384,9 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 /// Dynamically pack as many `(key, label)` hotkey badges as fit into `max_width`,
-/// always reserving room for `pinned` essentials (`Ctrl+P:Palette`, `?:Help`, `q:Quit`).
+/// always reserving room for `pinned` essentials (`Ctrl+P:Palette`, `?:Help`, `q:Quit`),
+/// showing a compact `…` overflow marker when primary hints are hidden, and safely dropping
+/// lower-priority pinned badges on ultra-narrow terminals (`<35` cols) instead of clipping.
 fn pack_footer_hints(
     max_width: usize,
     leading_badge: Option<&'static str>,
@@ -379,23 +397,35 @@ fn pack_footer_hints(
     let sep_len = sep.len();
     let item_width = |(k, lbl): &(String, &str)| text::width(k) + 1 + text::width(lbl);
 
-    let pinned_width: usize = pinned
-        .iter()
-        .enumerate()
-        .map(|(i, item)| item_width(item) + if i > 0 { sep_len } else { 0 })
-        .sum();
-
-    let mut chosen: Vec<(String, String)> = Vec::new();
     let mut used = match leading_badge {
         Some(badge) => text::width(badge) + 1,
         None => 1usize, // leading space
     };
+
+    // Select pinned badges from right to left (highest priority: Quit, Help, Palette, More)
+    // so ultra-narrow terminals (<35 cols) never clip a badge in half.
+    let mut kept_pinned: Vec<(String, String)> = Vec::new();
+    let mut pinned_width = 0usize;
+    for item in pinned.iter().rev() {
+        if item.0.is_empty() {
+            continue;
+        }
+        let w = item_width(item) + if kept_pinned.is_empty() { 0 } else { sep_len };
+        if used + pinned_width + w <= max_width {
+            pinned_width += w;
+            kept_pinned.push((item.0.clone(), item.1.to_string()));
+        }
+    }
+    kept_pinned.reverse();
+
+    let mut chosen: Vec<(String, String)> = Vec::new();
     let reserved_right = if pinned_width > 0 {
         pinned_width + sep_len
     } else {
         0
     };
 
+    let mut skipped_primary = false;
     for item in primary {
         if item.0.is_empty() {
             continue;
@@ -404,17 +434,20 @@ fn pack_footer_hints(
         if used + w + reserved_right <= max_width {
             used += w;
             chosen.push((item.0.clone(), item.1.to_string()));
+        } else {
+            skipped_primary = true;
         }
     }
 
-    for item in pinned {
-        if item.0.is_empty() {
-            continue;
-        }
-        chosen.push((item.0.clone(), item.1.to_string()));
-    }
+    let overflow_marker = if skipped_primary {
+        let marker_w = 1 + if chosen.is_empty() { 0 } else { sep_len };
+        used + marker_w + reserved_right <= max_width
+    } else {
+        false
+    };
 
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(chosen.len() * 3 + 2);
+    let mut spans: Vec<Span<'static>> =
+        Vec::with_capacity((chosen.len() + kept_pinned.len()) * 3 + 4);
     if let Some(badge) = leading_badge {
         spans.push(Span::styled(
             badge,
@@ -423,18 +456,35 @@ fn pack_footer_hints(
                 .bg(theme::accent_yellow())
                 .add_modifier(Modifier::BOLD),
         ));
-        if !chosen.is_empty() {
+        if !chosen.is_empty() || !kept_pinned.is_empty() {
             spans.push(Span::raw(" "));
         }
     } else {
         spans.push(Span::raw(" "));
     }
-    for (idx, (key, label)) in chosen.into_iter().enumerate() {
-        if idx > 0 {
+    let mut printed = 0usize;
+    for (key, label) in chosen {
+        if printed > 0 {
             spans.push(Span::raw(sep));
         }
         spans.push(Span::styled(key, theme::key_badge_style()));
         spans.push(Span::styled(format!(":{label}"), theme::muted_style()));
+        printed += 1;
+    }
+    if overflow_marker {
+        if printed > 0 {
+            spans.push(Span::raw(sep));
+        }
+        spans.push(Span::styled("…", theme::muted_style()));
+        printed += 1;
+    }
+    for (key, label) in kept_pinned {
+        if printed > 0 {
+            spans.push(Span::raw(sep));
+        }
+        spans.push(Span::styled(key, theme::key_badge_style()));
+        spans.push(Span::styled(format!(":{label}"), theme::muted_style()));
+        printed += 1;
     }
     Line::from(spans)
 }
@@ -612,7 +662,7 @@ mod tests {
         let known = TransferSize::Known(total(3456, 1023 << 20));
         let text = shown(known, total(1234, 512 << 20), long);
         for part in [
-            "Active Transfer (Ctrl+x to cancel)",
+            "Active Transfer (Ctrl+X to cancel)",
             "↓ Download a-r",
             "tar.gz (75%)",
             "1234/3456 files — 512.0 MB / 1023.0 MB (50%)  •  100.0 MB/s  •  ETA 59m59s",
@@ -817,7 +867,7 @@ mod tests {
         assert!(footer.contains("A:Attach"), "footer: {footer}");
         assert!(footer.contains("S:Sess"), "footer: {footer}");
         assert!(footer.contains("P:PingAll"), "footer: {footer}");
-        assert!(footer.contains("T:Theme"), "footer: {footer}");
+        assert!(footer.contains("I:Insp"), "footer: {footer}");
         assert!(!footer.contains("Enter:SSH"), "footer: {footer}");
 
         // Holding RightShift too, then releasing LeftShift keeps Shift layer active.
@@ -1343,7 +1393,7 @@ mod tests {
         let txt = buffer_text(&terminal);
         assert!(txt.contains("[✗ 1 err]"), "{txt}");
         assert!(txt.contains("✗ L3:"), "{txt}");
-        assert!(txt.contains("Alt+e"), "{txt}");
+        assert!(txt.contains("Alt+E"), "{txt}");
 
         // Open Search (Ctrl+f), type "host", toggle Case (Alt+c) and Whole-word (Alt+w).
         app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
@@ -1553,6 +1603,8 @@ mod tests {
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "Test")
                 .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status()
                 .unwrap();
             assert!(status.success(), "git {args:?} failed");
@@ -1804,6 +1856,8 @@ mod tests {
                 .env("GIT_AUTHOR_EMAIL", "tester@example.com")
                 .env("GIT_COMMITTER_NAME", "Tester")
                 .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status()
                 .expect("git command");
             assert!(status.success(), "git {args:?} failed");
@@ -1931,5 +1985,295 @@ mod tests {
             assert_eq!(tower.file_selected, 0);
             assert_eq!(tower.selected, 1);
         }
+    }
+
+    #[test]
+    fn empty_states_and_narrow_footer_and_forms_render_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("empty_ssh_config");
+        std::fs::write(&cfg, "").unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+
+        // Empty Hosts tab guides to add host or open Files.
+        let mut t80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t80.draw(|f| render(f, &mut app)).unwrap();
+        let hosts_txt = buffer_text(&t80);
+        assert!(
+            hosts_txt.contains("No SSH hosts configured yet"),
+            "{hosts_txt}"
+        );
+        assert!(hosts_txt.contains("browse local files"), "{hosts_txt}");
+
+        // Empty Tunnels tab with 0 hosts guides to [1] Hosts instead of failing 'a'.
+        app.active_tab = ActiveTab::Tunnels;
+        t80.draw(|f| render(f, &mut app)).unwrap();
+        let tunnels_txt = buffer_text(&t80);
+        assert!(tunnels_txt.contains("[1] Hosts"), "{tunnels_txt}");
+
+        // Narrow terminal (32x18) never panics and preserves Quit/Help without clipping.
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_filter = "definitely-no-such-file-xyz".to_string();
+        let mut t32 = Terminal::new(TestBackend::new(32, 18)).unwrap();
+        t32.draw(|f| render(f, &mut app)).unwrap();
+        let narrow_txt = buffer_text(&t32);
+        assert!(narrow_txt.contains("No files match filter"), "{narrow_txt}");
+        assert!(narrow_txt.contains("q:Quit"), "{narrow_txt}");
+        assert!(narrow_txt.contains("?:Help"), "{narrow_txt}");
+
+        // HostForm on 72x20 switches to compact spacing without clipping fields.
+        app.modal = Modal::HostForm(crate::app::HostFormState::new_host());
+        let mut t72 = Terminal::new(TestBackend::new(72, 20)).unwrap();
+        t72.draw(|f| render(f, &mut app)).unwrap();
+        let form_txt = buffer_text(&t72);
+        assert!(form_txt.contains("Landing Dir"), "{form_txt}");
+        assert!(form_txt.contains("Esc"), "{form_txt}");
+    }
+
+    #[test]
+    fn modal_list_clicks_and_hosts_inspector_scroll_work_with_mouse() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("ssh_config");
+        std::fs::write(
+            &cfg,
+            "# tags: prod, web, api, backend\n\
+             # dir: /srv/app\n\
+             # note: primary production server with many directives\n\
+             Host prod-1\n\
+                 HostName 10.0.0.1\n\
+                 User deploy\n\
+                 Port 2222\n\
+                 IdentityFile ~/.ssh/id_ed25519\n\
+                 ProxyJump bastion\n\
+                 LocalForward 8080 127.0.0.1:80\n\
+                 LocalForward 5432 127.0.0.1:5432\n\
+                 ServerAliveInterval 30\n\
+                 ForwardAgent yes\n\
+                 Compression yes\n",
+        )
+        .unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.show_inspector = true;
+
+        // 1. Short terminal makes Hosts Inspector overflow; scrolling over Inspector updates host_inspector_scroll
+        let mut term = Terminal::new(TestBackend::new(100, 14)).unwrap();
+        term.draw(|f| render(f, &mut app)).unwrap();
+        assert!(app.ui_rects.hosts_inspector_max_scroll > 0);
+        let insp = app.ui_rects.hosts_inspector;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: insp.x + 2,
+            row: insp.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.host_inspector_scroll > 0);
+
+        // 2. Clicking a row in Palette selects that item
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        let mut term24 = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term24.draw(|f| render(f, &mut app)).unwrap();
+        let area = app.ui_rects.modal_list.list_area;
+        assert!(app.ui_rects.modal_list.row_map.len() >= 3);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 4,
+            row: area.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        if let Modal::Palette(ref st) = app.modal {
+            assert_eq!(st.selected, 2);
+        } else {
+            panic!("expected Palette modal");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 3. Clicking an item row in Settings selects that setting (ignoring category header rows)
+        app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::NONE));
+        term24.draw(|f| render(f, &mut app)).unwrap();
+        let s_area = app.ui_rects.modal_list.list_area;
+        let click_row = app
+            .ui_rects
+            .modal_list
+            .row_map
+            .iter()
+            .position(|entry| *entry == Some(2))
+            .expect("setting row 2 visible");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: s_area.x + 4,
+            row: s_area.y + click_row as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+        if let Modal::Settings(ref st) = app.modal {
+            assert_eq!(st.selected, 2);
+        } else {
+            panic!("expected Settings modal");
+        }
+    }
+
+    #[test]
+    fn hosts_grouping_cycles_and_renders_logical_hostname_auto_and_flat() {
+        use crate::config::HostGroupBy;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = root.path().join("ssh_config");
+        std::fs::write(
+            &cfg,
+            concat!(
+                "# tags: prod, shared\nHost truc-bidule\n    HostName 10.0.0.1\n    User devops\n\n",
+                "# tags: shared, admin\nHost truc-bidule--root\n    HostName 10.0.0.9\n    User root\n\n",
+                "Host other-box\n    HostName 10.0.0.1\n    User ops\n",
+            ),
+        )
+        .unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        assert_eq!(app.group_by, HostGroupBy::Logical);
+
+        let backend = TestBackend::new(140, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // 1. Default Logical mode: groups `truc-bidule` + `truc-bidule--root`, strips redundant
+        // `<logical>--` prefix on child (`└─ root`), hoists shared tag to header, preserves full addresses.
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let logical_txt = buffer_text(&terminal);
+        assert!(logical_txt.contains("Group [G]: Logical"), "{logical_txt}");
+        assert!(logical_txt.contains("▾ truc-bidule (2)"), "{logical_txt}");
+        assert!(logical_txt.contains("└─ root"), "{logical_txt}");
+        assert!(
+            !logical_txt.contains("└─ truc-bidule--root"),
+            "{logical_txt}"
+        );
+        assert!(logical_txt.contains("devops@10.0.0.1"), "{logical_txt}");
+        assert!(logical_txt.contains("root@10.0.0.9"), "{logical_txt}");
+        assert!(!logical_txt.contains("▾ 10.0.0.1 (2)"), "{logical_txt}");
+        // Shared tag appears on header line, child-only tags stay on their rows
+        let header_line = logical_txt
+            .lines()
+            .find(|l| l.contains("▾ truc-bidule (2)"))
+            .expect("logical group header");
+        assert!(header_line.contains("shared"), "{header_line}");
+        let child_line = logical_txt
+            .lines()
+            .find(|l| l.contains("└─ root"))
+            .expect("logical child row");
+        assert!(child_line.contains("admin"), "{child_line}");
+        assert!(!child_line.contains("shared"), "{child_line}");
+
+        // 2. Press 'G' -> Hostname mode: groups `truc-bidule` + `other-box` under 10.0.0.1
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        assert_eq!(app.group_by, HostGroupBy::Hostname);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let host_txt = buffer_text(&terminal);
+        assert!(host_txt.contains("Group [G]: Host"), "{host_txt}");
+        assert!(host_txt.contains("▾ 10.0.0.1 (2)"), "{host_txt}");
+        assert!(!host_txt.contains("▾ truc-bidule (2)"), "{host_txt}");
+
+        // 3. Press 'G' -> Auto mode: unifies `truc-bidule` + `truc-bidule--root` logically
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        assert_eq!(app.group_by, HostGroupBy::Auto);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let auto_txt = buffer_text(&terminal);
+        assert!(auto_txt.contains("Group [G]: Auto"), "{auto_txt}");
+        assert!(auto_txt.contains("▾ truc-bidule (2)"), "{auto_txt}");
+
+        // 4. Press 'G' -> None (Flat) mode: no group headers
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        assert_eq!(app.group_by, HostGroupBy::None);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let flat_txt = buffer_text(&terminal);
+        assert!(flat_txt.contains("Group [G]: Flat"), "{flat_txt}");
+        assert!(!flat_txt.contains("▾ truc-bidule"), "{flat_txt}");
+        assert!(!flat_txt.contains("▾ 10.0.0.1"), "{flat_txt}");
+
+        // 5. Press 'G' -> wraps back to Logical
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        assert_eq!(app.group_by, HostGroupBy::Logical);
+    }
+
+    #[tokio::test]
+    async fn tailscale_auth_modal_traps_check_mode_renders_url_and_resumes_on_approval() {
+        use crate::app::{AppEvent, Modal, SftpPane, TailscaleAuthStatus};
+        use crate::ssh::route::SshTarget;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = root.path().join("ssh_config");
+        std::fs::write(
+            &cfg,
+            "Host lab1-server01\n    HostName lab1-server01.my-tailnet.ts.net\n    User devops\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(Some(cfg)).unwrap();
+        let target = SshTarget::new("lab1-server01");
+
+        // Simulate SFTP failing with Tailscale check-mode banner
+        app.handle_async_event(AppEvent::SftpConnected {
+            pane: SftpPane::Remote,
+            attempt_id: app.sftp.connect_gen,
+            alias: "lab1-server01".into(),
+            target: target.clone(),
+            port: 22,
+            user: Some("devops".into()),
+            initial_path: None,
+            allow_interactive_retry: true,
+            result: Err(
+                "SFTP handshake failed: # Tailscale SSH requires an additional check.\n# To authenticate, visit: https://login.tailscale.com/a/stale123\nPermission denied (tailscale).".into(),
+            ),
+        });
+
+        let session_id = match &app.modal {
+            Modal::TailscaleAuth(st) => {
+                assert_eq!(st.alias, "lab1-server01");
+                assert_eq!(st.status, TailscaleAuthStatus::RequestingUrl);
+                assert!(app.needs_periodic_tick());
+                st.session_id
+            }
+            _ => panic!("expected Modal::TailscaleAuth"),
+        };
+
+        // Live session emits fresh check-mode URL
+        let live_url = "https://login.tailscale.com/a/live9999abcdef";
+        app.handle_async_event(AppEvent::TailscaleAuthUrl {
+            session_id,
+            url: live_url.into(),
+        });
+
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("Tailscale SSH Re-auth"), "{rendered}");
+        assert!(rendered.contains(live_url), "{rendered}");
+        assert!(rendered.contains("Open in browser"), "{rendered}");
+        assert!(rendered.contains("Copy URL"), "{rendered}");
+
+        // Press 'c' -> copies URL and shows feedback note
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        if let Modal::TailscaleAuth(ref st) = app.modal {
+            assert_eq!(
+                st.browser_note.as_deref(),
+                Some("Copied auth URL to clipboard")
+            );
+        } else {
+            panic!("modal should remain open after copying URL");
+        }
+
+        // Simulate browser approval completing -> closes modal and reports success
+        app.handle_async_event(AppEvent::TailscaleAuthFinished {
+            session_id,
+            result: Ok(()),
+        });
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.tailscale_auth_task.is_none());
+        assert!(
+            app.status.text.contains("Tailscale SSH authenticated")
+                || app.status.text.contains("Connecting SFTP"),
+            "{}",
+            app.status.text
+        );
     }
 }

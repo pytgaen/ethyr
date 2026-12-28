@@ -287,7 +287,7 @@ pub fn render_sync_run(frame: &mut Frame, app: &App) -> Vec<Button> {
     let bar = row(5 + visible as u16, 1);
     if sync.is_active() {
         let stop = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
-        let stop = ("Ctrl+x", "stop", Some(stop));
+        let stop = ("Ctrl+X", "stop", Some(stop));
         render_key_bar(frame, bar, &[("Esc", "hide, goes on", esc), stop, scroll])
     } else if sync.offers_the_real_run() {
         let enter = Some(plain_key(KeyCode::Enter));
@@ -374,7 +374,7 @@ mod tests {
             "(75%)",
             "↑ Upload file39",
             "+ file39",
-            "Ctrl+x stop",
+            "Ctrl+X stop",
         ] {
             assert!(text.contains(expected), "{expected}\n{text}");
         }

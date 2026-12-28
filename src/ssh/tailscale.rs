@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::process::Command;
-use tokio::time::timeout;
 
 use crate::config::{HostSource, SshHost, TailscaleInfo};
 
@@ -54,22 +53,56 @@ struct TsPeer {
     ssh_host_keys: Option<Vec<String>>,
 }
 
-/// Query `tailscale status --json` asynchronously (non-blocking, 3s timeout).
+/// macOS App Store / standalone Tailscale CLI bundle location (often not on `$PATH`).
+pub const MACOS_TAILSCALE_APP_BIN: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
+/// Query `tailscale status --json` asynchronously (non-blocking, 3s timeout, kill-on-drop).
+/// Falls back to `/Applications/Tailscale.app/Contents/MacOS/Tailscale` on macOS when `tailscale`
+/// is not on `PATH`.
 pub async fn discover_peers() -> TailscaleDiscovery {
-    let output = match timeout(
+    let mut cmd = Command::new("tailscale");
+    cmd.args(["status", "--json"]);
+    let output = match crate::ssh::run_capped_output(
+        &mut cmd,
         Duration::from_secs(3),
-        Command::new("tailscale")
-            .args(["status", "--json"])
-            .output(),
+        8 * 1024 * 1024,
+        64 * 1024,
     )
     .await
     {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+        Ok(out) => out,
+        Err(crate::ssh::CappedCmdError::Spawn(err))
+            if err.kind() == std::io::ErrorKind::NotFound
+                && std::path::Path::new(MACOS_TAILSCALE_APP_BIN).is_file() =>
+        {
+            let mut app_cmd = Command::new(MACOS_TAILSCALE_APP_BIN);
+            app_cmd.args(["status", "--json"]);
+            match crate::ssh::run_capped_output(
+                &mut app_cmd,
+                Duration::from_secs(3),
+                8 * 1024 * 1024,
+                64 * 1024,
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(crate::ssh::CappedCmdError::Timeout) => {
+                    return TailscaleDiscovery::NotRunning(
+                        "tailscale status timed out".to_string(),
+                    );
+                }
+                Err(err) => return TailscaleDiscovery::NotRunning(err.to_string()),
+            }
+        }
+        Err(crate::ssh::CappedCmdError::Spawn(err))
+            if err.kind() == std::io::ErrorKind::NotFound =>
+        {
             return TailscaleDiscovery::NotInstalled;
         }
-        Ok(Err(err)) => return TailscaleDiscovery::NotRunning(err.to_string()),
-        Err(_) => return TailscaleDiscovery::NotRunning("tailscale status timed out".to_string()),
+        Err(crate::ssh::CappedCmdError::Timeout) => {
+            return TailscaleDiscovery::NotRunning("tailscale status timed out".to_string());
+        }
+        Err(err) => return TailscaleDiscovery::NotRunning(err.to_string()),
     };
 
     if !output.status.success() {
@@ -197,21 +230,28 @@ pub fn parse_tailscale_status_json(json: &str) -> anyhow::Result<TailscaleDiscov
     Ok(TailscaleDiscovery::Available { tailnet, peers })
 }
 
-fn derive_peer_alias(dns_clean: &str, host_name: &str, ipv4: Option<&str>) -> String {
-    if let Some(first_label) = dns_clean.split('.').next()
-        && !first_label.is_empty()
-    {
-        return first_label.to_string();
-    }
-    let clean_host: String = host_name
+fn sanitize_peer_alias(raw: &str) -> String {
+    let cleaned: String = raw
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| if c.is_whitespace() { '-' } else { c })
         .collect();
+    cleaned.trim_start_matches('-').to_string()
+}
+
+fn derive_peer_alias(dns_clean: &str, host_name: &str, ipv4: Option<&str>) -> String {
+    if let Some(first_label) = dns_clean.split('.').next() {
+        let safe = sanitize_peer_alias(first_label);
+        if !safe.is_empty() {
+            return safe;
+        }
+    }
+    let clean_host = sanitize_peer_alias(host_name);
     if !clean_host.is_empty() {
         return clean_host;
     }
-    ipv4.unwrap_or("").to_string()
+    ipv4.map(sanitize_peer_alias).unwrap_or_default()
 }
 
 /// Merge discovered Tailscale peers into `~/.ssh/config` hosts without duplicates:
@@ -397,5 +437,18 @@ mod tests {
                 .display_address(),
             "root@100.64.0.10:2222"
         );
+    }
+
+    #[test]
+    fn derive_peer_alias_strips_leading_dashes_and_control_chars() {
+        assert_eq!(
+            derive_peer_alias("-oProxyCommand=id.ts.net", "box", Some("100.64.0.9")),
+            "oProxyCommand=id"
+        );
+        assert_eq!(
+            derive_peer_alias("", "---", Some("100.64.0.9")),
+            "100.64.0.9"
+        );
+        assert_eq!(derive_peer_alias("web\n1.ts.net", "", None), "web1");
     }
 }

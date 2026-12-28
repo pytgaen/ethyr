@@ -169,9 +169,13 @@ pub enum TransferOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferDirection {
     Upload,
+    UploadToLeft,
     Download,
     LocalLeftToRight,
     LocalRightToLeft,
+    LocalToCurrent,
+    RemoteLeftToRight,
+    RemoteRightToLeft,
 }
 
 impl TransferDirection {
@@ -181,19 +185,30 @@ impl TransferDirection {
 
     pub fn arrow_for(self, op: TransferOp) -> &'static str {
         match (self, op) {
-            (Self::Upload, TransferOp::Copy) => "↑ Upload",
+            (Self::Upload | Self::UploadToLeft, TransferOp::Copy) => "↑ Upload",
             (Self::Download, TransferOp::Copy) => "↓ Download",
-            (Self::LocalLeftToRight, TransferOp::Copy) => "→ Copy",
+            (Self::LocalLeftToRight | Self::LocalToCurrent, TransferOp::Copy) => "→ Copy",
             (Self::LocalRightToLeft, TransferOp::Copy) => "← Copy",
-            (Self::Upload, TransferOp::Move) => "↑ Move",
+            (Self::RemoteLeftToRight, TransferOp::Copy) => "→ Remote",
+            (Self::RemoteRightToLeft, TransferOp::Copy) => "← Remote",
+            (Self::Upload | Self::UploadToLeft, TransferOp::Move) => "↑ Move",
             (Self::Download, TransferOp::Move) => "↓ Move",
-            (Self::LocalLeftToRight, TransferOp::Move) => "→ Move",
+            (Self::LocalLeftToRight | Self::LocalToCurrent, TransferOp::Move) => "→ Move",
             (Self::LocalRightToLeft, TransferOp::Move) => "← Move",
+            (Self::RemoteLeftToRight, TransferOp::Move) => "→ Move",
+            (Self::RemoteRightToLeft, TransferOp::Move) => "← Move",
         }
     }
 
     pub fn is_local(self) -> bool {
-        matches!(self, Self::LocalLeftToRight | Self::LocalRightToLeft)
+        matches!(
+            self,
+            Self::LocalLeftToRight | Self::LocalRightToLeft | Self::LocalToCurrent
+        )
+    }
+
+    pub fn is_remote_to_remote(self) -> bool {
+        matches!(self, Self::RemoteLeftToRight | Self::RemoteRightToLeft)
     }
 }
 

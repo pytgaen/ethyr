@@ -1,0 +1,86 @@
+# ethyr
+
+![ethyr — Control your hosts. Shape your files.](assets/hero.svg){ .hero }
+
+**A keyboard- and mouse-driven SSH, dual-pane file/SFTP, mini-editor, Git
+Control Tower, tunnels, and snippets TUI/CLI — built natively on `~/.ssh/config`
+and Tailscale.**
+
+One native Rust executable for developers and system administrators. No daemon,
+no database, and no remote agent to install on your servers.
+
+## What ethyr does
+
+<div class="grid cards" markdown>
+
+-   **Hosts, SSH & Tailscale**
+
+    ---
+
+    Non-destructive `~/.ssh/config` editing (`Include`, comments, and original
+    encoding preserved), Tailscale discovery with LAN/Tailscale routing,
+    async ping, live telemetry, `exec(2)` zero-resident handoff, and safe
+    `known_hosts` diagnostics.
+
+    [:octicons-arrow-right-24: Hosts guide](guides/hosts.md)
+
+-   **Adaptive Files, SFTP & Rsync**
+
+    ---
+
+    Full-width local explorer, on-demand local dual-pane (`p`), automatic
+    local ↔ remote SFTP dual-pane (`f`), rsync sync & watch (`y`), recursive
+    search/panelization (`f`), preview/hex/follow (`v`), and whale spotting
+    (`w`).
+
+    [:octicons-arrow-right-24: Files & SFTP guide](guides/files-sftp.md)
+
+-   **Built-in Mini-Editor**
+
+    ---
+
+    Pure-Rust editor (`e` / `ethyr file edit`) with syntax highlighting for 16+
+    formats, live JSON/TOML/YAML/SSH diagnostics, JSON formatting, Unicode-safe
+    search/replace, delta undo/redo, and atomic permission-preserving saves.
+
+    [:octicons-arrow-right-24: Mini-Editor guide](guides/editor.md)
+
+-   **Git Control Tower & Staging**
+
+    ---
+
+    Works locally and over SSH: Git Radar badges, 5-tab Control Tower (`Graph`,
+    `Branches`, `Worktrees`, `Tags/Checkpoints`, `Dirty` AI Review), free
+    `Base..Target` diff comparison, and multi-folder AI context staging.
+
+    [:octicons-arrow-right-24: Git Tower guide](guides/git-tower.md)
+
+</div>
+
+## Install
+
+Linux (`x86_64`, `arm64`) and macOS (Apple silicon):
+
+```sh
+curl -fsSL https://github.com/pytgaen/ethyr/releases/latest/download/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://github.com/pytgaen/ethyr/releases/latest/download/install.ps1 | iex
+```
+
+See [Installation](guides/installation.md) for manual archive verification,
+shell completion, the short name `ety`, and building from source.
+
+## Start here
+
+| Goal | Page |
+| --- | --- |
+| Install and verify your setup | [Installation](guides/installation.md) · [Quick start](guides/quick-start.md) |
+| Manage SSH hosts, Tailscale & tmux | [Hosts, SSH & Tailscale](guides/hosts.md) · [Tunnels, tmux & Snippets](guides/tunnels-snippets.md) |
+| Browse, transfer, edit & diff files | [Files, SFTP & Rsync](guides/files-sftp.md) · [Built-in Mini-Editor](guides/editor.md) |
+| Inspect Git repos locally or remotely | [Git Control Tower & Staging](guides/git-tower.md) |
+| Configure options, shortcuts & CLI | [CLI reference](reference/cli.md) · [Configuration](reference/configuration.md) · [Keybindings](reference/keybindings.md) |
+| Understand trust boundaries | [Security model](reference/security.md) · [Troubleshooting](reference/troubleshooting.md) |

@@ -1,0 +1,4 @@
+# Shell scripts run through sh/bash, which reject CRLF line endings.
+scripts/install.sh text eol=lf
+scripts/verify-release-tag.sh text eol=lf
+scripts/zig-cc text eol=lf

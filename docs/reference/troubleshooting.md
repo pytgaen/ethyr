@@ -1,0 +1,67 @@
+# Troubleshooting
+
+Run `ethyr doctor` (or `ethyr doctor --json`) first — it inspects your config,
+OpenSSH binaries, and optional tools offline.
+
+## Colors look wrong on a light or 16-color terminal
+
+- Press `T` inside ethyr (or launch with `ethyr --theme catppuccin-latte`) for
+  a light theme.
+- Use `ethyr --theme ansi` to inherit your terminal's own 16-color palette and
+  background transparency.
+- Set `NO_COLOR=1` in your environment to disable colors completely.
+
+## SFTP connection fails with authentication error
+
+Enable interactive ControlMaster fallback (on by default):
+
+```toml
+[sftp]
+interactive_auth = true
+control_persist_seconds = 300
+```
+
+When non-interactive SFTP fails (password, key passphrase, or 2FA), ethyr will
+offer an interactive OpenSSH login in a private `0700` socket directory on
+Linux and macOS. On Windows, OpenSSH does not support ControlMaster sockets —
+load your key in the Windows `ssh-agent` (`ssh-add`) instead.
+
+## Host key verification failed
+
+ethyr interrupts the connection and shows the exact `known_hosts` file, line
+number, and `SHA256` fingerprint. Verify the new fingerprint out of band with
+the server administrator before confirming targeted key removal.
+
+You can also run an offline/batch audit from the CLI:
+
+```sh
+ethyr host validate --only-issues
+```
+
+## Tailscale hosts do not appear
+
+- Check `ethyr doctor` to verify `tailscale` is on `PATH` and running.
+- Pass `--no-tailscale` to `ethyr host ls` or `ethyr host tags` if you want
+  instant `~/.ssh/config`-only output.
+
+## `Alt+Enter` does not change directory in my shell
+
+A program cannot move the shell that started it, so this needs `ety`, the short
+name that `ethyr setup shell` adds. Put this line in your shell profile:
+
+```sh
+eval "$(ethyr setup shell bash)"   # or zsh
+# ethyr setup shell fish | source
+```
+
+Then start ethyr with `ety`: pressing `Alt+Enter` in `[2] Files` quits and leaves
+your shell in the active local directory.
+
+## macOS says `"ethyr" cannot be opened`
+
+If you downloaded the archive with a browser instead of `install.sh` or `curl`,
+remove the quarantine flag:
+
+```sh
+xattr -d com.apple.quarantine ./ethyr
+```

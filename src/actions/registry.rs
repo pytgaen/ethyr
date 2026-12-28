@@ -46,6 +46,8 @@ pub enum ActionId {
     CommandPalette,
     History,
     EditEthyrConfig,
+    EditRawEthyrConfig,
+    Refresh,
     Help,
     Quit,
     CycleTheme,
@@ -78,6 +80,7 @@ pub enum ActionId {
     HostSort,
     HostToggleGit,
     HostToggleTailscaleAll,
+    HostTailscaleAuth,
     HostGlobalRoute,
     HostPerHostRoute,
     HostKeyPolicy,
@@ -100,6 +103,7 @@ pub enum ActionId {
     FilesSelectPattern,
     FilesUnselectPattern,
     FilesInvertSelection,
+    FilesSelectAll,
     FilesNewFile,
     FilesMkdir,
     FilesRename,
@@ -107,10 +111,13 @@ pub enum ActionId {
     FilesChmod,
     FilesFilter,
     FilesFind,
+    FilesExitFind,
+    FilesCancelOp,
     FilesGotoPath,
     FilesSort,
     FilesToggleHidden,
     FilesToggleDualPane,
+    FilesConnectPane,
     FilesToggleDiff,
     FilesContentDiff,
     FilesDirSize,
@@ -136,6 +143,7 @@ pub enum ActionId {
     // Snippets
     SnippetRun,
     SnippetCycleScope,
+    SnippetFilterKind,
     SnippetAdd,
     SnippetEdit,
     SnippetDelete,
@@ -147,6 +155,8 @@ impl ActionId {
             Self::CommandPalette => "command_palette",
             Self::History => "history",
             Self::EditEthyrConfig => "config",
+            Self::EditRawEthyrConfig => "edit_config",
+            Self::Refresh => "refresh",
             Self::Help => "help",
             Self::Quit => "quit",
             Self::CycleTheme => "theme",
@@ -178,6 +188,7 @@ impl ActionId {
             Self::HostSort => "sort",
             Self::HostToggleGit => "hide_git",
             Self::HostToggleTailscaleAll => "tailscale_all",
+            Self::HostTailscaleAuth => "tailscale_auth",
             Self::HostGlobalRoute => "global_route",
             Self::HostPerHostRoute => "host_route",
             Self::HostKeyPolicy => "host_key",
@@ -199,6 +210,7 @@ impl ActionId {
             Self::FilesSelectPattern => "select_pattern",
             Self::FilesUnselectPattern => "unselect_pattern",
             Self::FilesInvertSelection => "invert_selection",
+            Self::FilesSelectAll => "select_all",
             Self::FilesNewFile => "new_file",
             Self::FilesMkdir => "mkdir",
             Self::FilesRename => "rename",
@@ -206,10 +218,13 @@ impl ActionId {
             Self::FilesChmod => "chmod",
             Self::FilesFilter => "filter",
             Self::FilesFind => "find",
+            Self::FilesExitFind => "exit_find",
+            Self::FilesCancelOp => "cancel_op",
             Self::FilesGotoPath => "goto_path",
             Self::FilesSort => "sort",
             Self::FilesToggleHidden => "dotfiles",
             Self::FilesToggleDualPane => "dual_pane",
+            Self::FilesConnectPane => "connect_pane",
             Self::FilesToggleDiff => "diff",
             Self::FilesContentDiff => "file_diff",
             Self::FilesDirSize => "dir_size",
@@ -233,6 +248,7 @@ impl ActionId {
 
             Self::SnippetRun => "run",
             Self::SnippetCycleScope => "scope",
+            Self::SnippetFilterKind => "filter_kind",
             Self::SnippetAdd => "add",
             Self::SnippetEdit => "edit",
             Self::SnippetDelete => "delete",
@@ -303,6 +319,8 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
         ActionId::CommandPalette
         | ActionId::History
         | ActionId::EditEthyrConfig
+        | ActionId::EditRawEthyrConfig
+        | ActionId::Refresh
         | ActionId::Help
         | ActionId::Quit
         | ActionId::CycleTheme
@@ -335,6 +353,18 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
         ActionId::HostSessions => match host_alias {
             Some(a) => {
                 ActionAvailability::available_with(format!("List remote tmux sessions on {a}"))
+            }
+            None => ActionAvailability::unavailable("Select a host first"),
+        },
+        ActionId::HostTailscaleAuth => match selected_host {
+            Some(h) if h.tailscale.as_ref().is_some_and(|t| t.tailscale_ssh) => {
+                ActionAvailability::available_with(format!(
+                    "Run Tailscale SSH check-mode re-auth on {}",
+                    h.alias
+                ))
+            }
+            Some(_) => {
+                ActionAvailability::unavailable("Selected host does not advertise Tailscale SSH")
             }
             None => ActionAvailability::unavailable("Select a host first"),
         },
@@ -518,7 +548,30 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
         ActionId::FilesCopyPath => ActionAvailability::available(),
         ActionId::FilesSelectPattern
         | ActionId::FilesUnselectPattern
-        | ActionId::FilesInvertSelection => ActionAvailability::available(),
+        | ActionId::FilesInvertSelection
+        | ActionId::FilesSelectAll => ActionAvailability::available(),
+        ActionId::FilesExitFind => {
+            let panelized = match app.sftp.active_pane {
+                SftpPane::Local => app.sftp.local_panelized.is_some(),
+                SftpPane::Remote => app.sftp.remote_panelized.is_some(),
+            };
+            if panelized {
+                ActionAvailability::available()
+            } else {
+                ActionAvailability::unavailable("Active pane is not showing Find results")
+            }
+        }
+        ActionId::FilesCancelOp => {
+            if app.sftp.transfer_cancel.is_some()
+                || app.sftp.find_cancel.is_some()
+                || app.sftp.dir_size_cancel.is_some()
+                || app.sync.is_some()
+            {
+                ActionAvailability::available()
+            } else {
+                ActionAvailability::unavailable("No active transfer, search, du, or sync")
+            }
+        }
         ActionId::FilesNewFile | ActionId::FilesMkdir | ActionId::FilesGotoPath => {
             if app.sftp.active_pane == SftpPane::Remote
                 && remote_alias.is_none()
@@ -562,18 +615,48 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
         | ActionId::FilesToggleHidden
         | ActionId::FilesRefresh => ActionAvailability::available(),
         ActionId::FilesToggleDualPane => {
-            if app.sftp.has_remote() {
-                ActionAvailability::unavailable("Disconnect SFTP first to toggle local dual-pane")
+            if app.sftp.has_left_remote() {
+                ActionAvailability::available_with("Switch left pane back to Local")
+            } else if app.sftp.has_remote() {
+                let alias = app.sftp.remote_alias.as_deref().unwrap_or("remote");
+                ActionAvailability::available_with(format!(
+                    "Open remote dual-pane ({alias} ↔ {alias})"
+                ))
             } else if app.sftp.local_dual_pane {
                 ActionAvailability::available_with("Close second local pane")
             } else {
                 ActionAvailability::available_with("Open local dual-pane")
             }
         }
+        ActionId::FilesConnectPane => {
+            if app.hosts.is_empty() && !app.sftp.pane_is_remote(app.sftp.active_pane) {
+                ActionAvailability::unavailable("No SSH hosts configured")
+            } else {
+                ActionAvailability::available()
+            }
+        }
         ActionId::FilesRsyncSync if app.sync.is_some() => {
             ActionAvailability::available_with("Show the directory sync".to_string())
         }
-        ActionId::FilesToggleDiff | ActionId::FilesContentDiff | ActionId::FilesRsyncSync => {
+        ActionId::FilesContentDiff => {
+            if remote_alias.is_some() || app.sftp.is_local_dual_pane() {
+                ActionAvailability::available()
+            } else if let Some(entry) = active_entry
+                && !entry.is_dir
+                && !entry.is_parent
+                && app
+                    .active_git_radar()
+                    .and_then(|r| r.rel_path_for(&entry.path))
+                    .is_some()
+            {
+                ActionAvailability::available_with(format!("Diff {} vs HEAD", entry.name))
+            } else {
+                ActionAvailability::unavailable(
+                    "Connect SFTP, open dual-pane ('p'), or select a Git file",
+                )
+            }
+        }
+        ActionId::FilesToggleDiff | ActionId::FilesRsyncSync => {
             if remote_alias.is_some() || app.sftp.is_local_dual_pane() {
                 ActionAvailability::available()
             } else {
@@ -647,7 +730,9 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
             Some(s) => ActionAvailability::available_with(format!("Run snippet '{}'", s.name)),
             None => ActionAvailability::unavailable("No snippet selected"),
         },
-        ActionId::SnippetCycleScope | ActionId::SnippetAdd => ActionAvailability::available(),
+        ActionId::SnippetCycleScope | ActionId::SnippetFilterKind | ActionId::SnippetAdd => {
+            ActionAvailability::available()
+        }
         ActionId::SnippetEdit => match app.selected_snippet() {
             Some(s) => ActionAvailability::available_with(format!("Edit snippet '{}'", s.name)),
             None => ActionAvailability::unavailable("No snippet selected"),
@@ -686,6 +771,22 @@ static ACTIONS: &[ActionSpec] = &[
         default_key: ",",
     },
     ActionSpec {
+        id: ActionId::EditRawEthyrConfig,
+        label: "Edit raw ~/.config/ethyr/config.toml",
+        keywords: "config toml raw edit ethyr settings file editor",
+        category: "Global",
+        scope: ActionScope::Global,
+        default_key: "",
+    },
+    ActionSpec {
+        id: ActionId::Refresh,
+        label: "Refresh current view",
+        keywords: "refresh reload f5 update sync panes hosts tunnels snippets",
+        category: "Global",
+        scope: ActionScope::Global,
+        default_key: "f5",
+    },
+    ActionSpec {
         id: ActionId::Help,
         label: "Show Keybindings & Help",
         keywords: "help shortcuts keys manual",
@@ -704,10 +805,10 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         id: ActionId::CycleTheme,
         label: "Cycle Color Theme",
-        keywords: "theme color catppuccin tokyo gruvbox nord dracula",
+        keywords: "theme color catppuccin tokyo gruvbox nord dracula latte light ansi terminal",
         category: "Global",
         scope: ActionScope::Global,
-        default_key: "T",
+        default_key: "f8",
     },
     ActionSpec {
         id: ActionId::TabHosts,
@@ -896,8 +997,8 @@ static ACTIONS: &[ActionSpec] = &[
     },
     ActionSpec {
         id: ActionId::HostGroupToggle,
-        label: "Toggle group by hostname",
-        keywords: "group hostname flat alias",
+        label: "Cycle host grouping mode",
+        keywords: "group logical hostname auto flat alias",
         category: "Hosts",
         scope: ActionScope::Hosts,
         default_key: "G",
@@ -925,6 +1026,14 @@ static ACTIONS: &[ActionSpec] = &[
         category: "Hosts",
         scope: ActionScope::Hosts,
         default_key: "V",
+    },
+    ActionSpec {
+        id: ActionId::HostTailscaleAuth,
+        label: "Re-authenticate Tailscale SSH (check mode)",
+        keywords: "tailscale ssh check auth url reauth browser login",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "",
     },
     ActionSpec {
         id: ActionId::HostGlobalRoute,
@@ -972,7 +1081,7 @@ static ACTIONS: &[ActionSpec] = &[
         keywords: "reload refresh config tailscale",
         category: "Hosts",
         scope: ActionScope::Hosts,
-        default_key: "r",
+        default_key: "",
     },
     // Files / SFTP
     ActionSpec {
@@ -1088,6 +1197,14 @@ static ACTIONS: &[ActionSpec] = &[
         default_key: "*",
     },
     ActionSpec {
+        id: ActionId::FilesSelectAll,
+        label: "Select / Clear all visible entries",
+        keywords: "select all mark unmark every files pane",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "a",
+    },
+    ActionSpec {
         id: ActionId::FilesNewFile,
         label: "Create new file",
         keywords: "new file touch create",
@@ -1109,7 +1226,7 @@ static ACTIONS: &[ActionSpec] = &[
         keywords: "rename move file directory",
         category: "Files",
         scope: ActionScope::Files,
-        default_key: "R",
+        default_key: "r",
     },
     ActionSpec {
         id: ActionId::FilesDelete,
@@ -1144,6 +1261,22 @@ static ACTIONS: &[ActionSpec] = &[
         default_key: "f",
     },
     ActionSpec {
+        id: ActionId::FilesExitFind,
+        label: "Exit recursive Find view",
+        keywords: "exit leave close find panelize search results",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "",
+    },
+    ActionSpec {
+        id: ActionId::FilesCancelOp,
+        label: "Cancel active transfer, Find, du, or sync",
+        keywords: "cancel stop abort transfer find du sync background",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "ctrl+x",
+    },
+    ActionSpec {
         id: ActionId::FilesGotoPath,
         label: "Go to directory (cd)",
         keywords: "cd goto jump path directory",
@@ -1169,11 +1302,19 @@ static ACTIONS: &[ActionSpec] = &[
     },
     ActionSpec {
         id: ActionId::FilesToggleDualPane,
-        label: "Toggle local dual-pane",
-        keywords: "dual pane split local second panel side by side",
+        label: "Toggle dual-pane (Local↔Local / Remote↔Remote)",
+        keywords: "dual pane split local remote second panel side by side",
         category: "Files",
         scope: ActionScope::Files,
         default_key: "p",
+    },
+    ActionSpec {
+        id: ActionId::FilesConnectPane,
+        label: "Connect / switch pane host (Remote↔Remote)",
+        keywords: "host connect switch pane remote local sftp server",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "H",
     },
     ActionSpec {
         id: ActionId::FilesToggleDiff,
@@ -1293,7 +1434,7 @@ static ACTIONS: &[ActionSpec] = &[
         keywords: "refresh reload panes directory",
         category: "Files",
         scope: ActionScope::Files,
-        default_key: "r",
+        default_key: "",
     },
     // Tunnels
     ActionSpec {
@@ -1344,6 +1485,14 @@ static ACTIONS: &[ActionSpec] = &[
         category: "Snippets",
         scope: ActionScope::Snippets,
         default_key: "t",
+    },
+    ActionSpec {
+        id: ActionId::SnippetFilterKind,
+        label: "Filter snippets by kind (All / Host / File)",
+        keywords: "snippet filter kind type host file all",
+        category: "Snippets",
+        scope: ActionScope::Snippets,
+        default_key: "f",
     },
     ActionSpec {
         id: ActionId::SnippetAdd,

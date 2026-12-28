@@ -3,7 +3,6 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
-use tokio::time::timeout;
 
 use crate::config::store;
 
@@ -84,7 +83,7 @@ impl Snippet {
 pub struct FileActionContext {
     pub is_remote: bool,
     pub host_alias: Option<String>,
-    pub ssh_target: Option<String>,
+    pub ssh_target: Option<crate::ssh::route::SshTarget>,
     pub dir: String,
     pub other_dir: Option<String>,
     pub primary_path: String,
@@ -92,9 +91,7 @@ pub struct FileActionContext {
     pub files: Vec<String>,
 }
 
-pub fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+pub use crate::ssh::sh_quote;
 
 fn stem_of(name: &str) -> &str {
     let lower = name.to_ascii_lowercase();
@@ -109,7 +106,8 @@ fn stem_of(name: &str) -> &str {
     }
 }
 
-/// Expand `{path}`, `{name}`, `{stem}`, `{dir}`, `{other_dir}`, and `{files}` with POSIX shell quoting.
+/// Expand `{path}`, `{name}`, `{stem}`, `{dir}`, `{other_dir}`, and `{files}` with POSIX shell quoting
+/// in a single left-to-right pass so substituted values are never re-scanned as placeholders.
 pub fn expand_file_command(template: &str, ctx: &FileActionContext) -> String {
     let files_joined = if ctx.files.is_empty() {
         sh_quote(&ctx.primary_path)
@@ -121,13 +119,36 @@ pub fn expand_file_command(template: &str, ctx: &FileActionContext) -> String {
             .join(" ")
     };
     let other_dir = ctx.other_dir.as_deref().unwrap_or(&ctx.dir);
-    template
-        .replace("{path}", &sh_quote(&ctx.primary_path))
-        .replace("{name}", &sh_quote(&ctx.primary_name))
-        .replace("{stem}", &sh_quote(stem_of(&ctx.primary_name)))
-        .replace("{dir}", &sh_quote(&ctx.dir))
-        .replace("{other_dir}", &sh_quote(other_dir))
-        .replace("{files}", &files_joined)
+    let path_q = sh_quote(&ctx.primary_path);
+    let name_q = sh_quote(&ctx.primary_name);
+    let stem_q = sh_quote(stem_of(&ctx.primary_name));
+    let dir_q = sh_quote(&ctx.dir);
+    let other_dir_q = sh_quote(other_dir);
+
+    let replacements: [(&str, &str); 6] = [
+        ("{path}", &path_q),
+        ("{name}", &name_q),
+        ("{stem}", &stem_q),
+        ("{dir}", &dir_q),
+        ("{other_dir}", &other_dir_q),
+        ("{files}", &files_joined),
+    ];
+
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    while i < template.len() {
+        let rest = &template[i..];
+        if let Some((token, value)) = replacements.iter().find(|(tok, _)| rest.starts_with(tok)) {
+            out.push_str(value);
+            i += token.len();
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -177,7 +198,7 @@ impl SnippetStore {
             },
             Snippet {
                 name: "SHA-256 checksum".into(),
-                command: "sha256sum {files}".into(),
+                command: "sha256sum {files} 2>/dev/null || shasum -a 256 {files}".into(),
                 description: "Compute SHA-256 digest of selected/staged file(s)".into(),
                 kind: SnippetKind::File,
                 ext_filter: String::new(),
@@ -292,7 +313,7 @@ pub struct CommandExecOutcome {
 /// returning both the formatted status and any detected OpenSSH host-key issue.
 pub async fn run_command_on_host(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &crate::ssh::route::SshTarget,
     command: &str,
     host_key_policy: HostKeyPolicy,
 ) -> CommandExecOutcome {
@@ -301,6 +322,8 @@ pub async fn run_command_on_host(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    ssh_target.apply_tokio_option(&mut cmd);
+    cmd.args(crate::ssh::options::NO_FORWARDS);
     cmd.args([
         "-T",
         "-o",
@@ -309,12 +332,20 @@ pub async fn run_command_on_host(
         host_key_policy.ssh_option_arg(),
         "-o",
         "ConnectTimeout=8",
-        ssh_target,
+        "--",
+        &ssh_target.dest,
         command,
     ]);
 
-    match timeout(Duration::from_secs(30), cmd.output()).await {
-        Ok(Ok(out)) => {
+    match crate::ssh::run_capped_output(
+        &mut cmd,
+        Duration::from_secs(30),
+        2 * 1024 * 1024,
+        512 * 1024,
+    )
+    .await
+    {
+        Ok(out) => {
             let duration_ms = started.elapsed().as_millis();
             let exit_code = out.status.code().unwrap_or(-1);
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -325,7 +356,11 @@ pub async fn run_command_on_host(
                 None
             };
             let mut combined = stdout.trim_end().to_string();
-            let err_enriched = enrich_host_key_error(&stderr, ssh_target, host_key_policy);
+            let err_enriched = enrich_host_key_error(
+                &stderr,
+                ssh_target.effective_host_for_error(),
+                host_key_policy,
+            );
             if !err_enriched.is_empty() {
                 if !combined.is_empty() {
                     combined.push_str("\n--- stderr ---\n");
@@ -344,17 +379,17 @@ pub async fn run_command_on_host(
                 host_key_issue,
             }
         }
-        Ok(Err(err)) => CommandExecOutcome {
-            status: SnippetExecStatus::Error {
-                duration_ms: started.elapsed().as_millis(),
-                message: format!("Failed to spawn ssh: {err}"),
-            },
-            host_key_issue: None,
-        },
-        Err(_) => CommandExecOutcome {
+        Err(crate::ssh::CappedCmdError::Timeout) => CommandExecOutcome {
             status: SnippetExecStatus::Error {
                 duration_ms: started.elapsed().as_millis(),
                 message: "Command timed out after 30s".to_string(),
+            },
+            host_key_issue: None,
+        },
+        Err(err) => CommandExecOutcome {
+            status: SnippetExecStatus::Error {
+                duration_ms: started.elapsed().as_millis(),
+                message: format!("Failed to spawn ssh: {err}"),
             },
             host_key_issue: None,
         },
@@ -364,7 +399,7 @@ pub async fn run_command_on_host(
 /// Run a shell command on a single remote host over SSH with a 30s timeout.
 pub async fn run_snippet_on_host(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &crate::ssh::route::SshTarget,
     command: &str,
     host_key_policy: HostKeyPolicy,
 ) -> SnippetExecStatus {
@@ -373,16 +408,33 @@ pub async fn run_snippet_on_host(
         .status
 }
 
-/// Run a file action locally via `sh -c` in `dir` with a 60s timeout.
+/// Run a file action locally via the host shell (`sh -c` on Unix, PowerShell on Windows) with a 60s timeout.
 pub async fn run_local_file_action(dir: &str, command: &str) -> SnippetExecStatus {
     let started = Instant::now();
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(command);
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        c
+    };
     if !dir.is_empty() && Path::new(dir).is_dir() {
         cmd.current_dir(dir);
     }
-    match timeout(Duration::from_secs(60), cmd.output()).await {
-        Ok(Ok(out)) => {
+    match crate::ssh::run_capped_output(
+        &mut cmd,
+        Duration::from_secs(60),
+        2 * 1024 * 1024,
+        512 * 1024,
+    )
+    .await
+    {
+        Ok(out) => {
             let duration_ms = started.elapsed().as_millis();
             let exit_code = out.status.code().unwrap_or(-1);
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -404,13 +456,13 @@ pub async fn run_local_file_action(dir: &str, command: &str) -> SnippetExecStatu
                 output: combined,
             }
         }
-        Ok(Err(err)) => SnippetExecStatus::Error {
-            duration_ms: started.elapsed().as_millis(),
-            message: format!("Failed to spawn shell: {err}"),
-        },
-        Err(_) => SnippetExecStatus::Error {
+        Err(crate::ssh::CappedCmdError::Timeout) => SnippetExecStatus::Error {
             duration_ms: started.elapsed().as_millis(),
             message: "Action timed out after 60s".to_string(),
+        },
+        Err(err) => SnippetExecStatus::Error {
+            duration_ms: started.elapsed().as_millis(),
+            message: format!("Failed to spawn shell: {err}"),
         },
     }
 }
@@ -418,7 +470,7 @@ pub async fn run_local_file_action(dir: &str, command: &str) -> SnippetExecStatu
 /// Run a file action on a remote SSH host inside `dir` (reusing ControlMaster when available).
 pub async fn run_remote_file_action(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &crate::ssh::route::SshTarget,
     control_path: Option<&Path>,
     host_key_policy: HostKeyPolicy,
     dir: &str,
@@ -434,6 +486,7 @@ pub async fn run_remote_file_action(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    ssh_target.apply_tokio_option(&mut cmd);
     cmd.args(crate::ssh::options::NO_FORWARDS);
     cmd.args([
         "-T",
@@ -450,16 +503,27 @@ pub async fn run_remote_file_action(
             .arg("-o")
             .arg(format!("ControlPath={}", sock.display()));
     }
-    cmd.arg(ssh_target).arg(remote_cmd);
+    cmd.arg("--").arg(&ssh_target.dest).arg(remote_cmd);
 
-    match timeout(Duration::from_secs(60), cmd.output()).await {
-        Ok(Ok(out)) => {
+    match crate::ssh::run_capped_output(
+        &mut cmd,
+        Duration::from_secs(60),
+        2 * 1024 * 1024,
+        512 * 1024,
+    )
+    .await
+    {
+        Ok(out) => {
             let duration_ms = started.elapsed().as_millis();
             let exit_code = out.status.code().unwrap_or(-1);
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             let mut combined = stdout.trim_end().to_string();
-            let err_enriched = enrich_host_key_error(&stderr, ssh_target, host_key_policy);
+            let err_enriched = enrich_host_key_error(
+                &stderr,
+                ssh_target.effective_host_for_error(),
+                host_key_policy,
+            );
             if !err_enriched.is_empty() {
                 if !combined.is_empty() {
                     combined.push_str("\n--- stderr ---\n");
@@ -475,13 +539,13 @@ pub async fn run_remote_file_action(
                 output: combined,
             }
         }
-        Ok(Err(err)) => SnippetExecStatus::Error {
-            duration_ms: started.elapsed().as_millis(),
-            message: format!("Failed to spawn ssh: {err}"),
-        },
-        Err(_) => SnippetExecStatus::Error {
+        Err(crate::ssh::CappedCmdError::Timeout) => SnippetExecStatus::Error {
             duration_ms: started.elapsed().as_millis(),
             message: "Remote action timed out after 60s".to_string(),
+        },
+        Err(err) => SnippetExecStatus::Error {
+            duration_ms: started.elapsed().as_millis(),
+            message: format!("Failed to spawn ssh: {err}"),
         },
     }
 }
@@ -531,6 +595,25 @@ mod tests {
         assert_eq!(parsed.kind, SnippetKind::Host);
         assert!(!parsed.confirm);
         assert!(parsed.ext_filter.is_empty());
+    }
+
+    #[test]
+    fn expand_file_command_prevents_second_pass_shell_injection() {
+        let ctx = FileActionContext {
+            is_remote: false,
+            host_alias: None,
+            ssh_target: None,
+            dir: "/tmp/$(touch /tmp/pwned)".into(),
+            other_dir: Some("/tmp/$(id)".into()),
+            primary_path: "/tmp/$(touch /tmp/pwned)/{dir}".into(),
+            primary_name: "{dir}".into(),
+            files: vec!["/tmp/$(touch /tmp/pwned)/{other_dir}".into()],
+        };
+        let expanded = expand_file_command("wc -lwc {path} && ls {files}", &ctx);
+        assert_eq!(
+            expanded,
+            "wc -lwc '/tmp/$(touch /tmp/pwned)/{dir}' && ls '/tmp/$(touch /tmp/pwned)/{other_dir}'"
+        );
     }
 
     #[test]

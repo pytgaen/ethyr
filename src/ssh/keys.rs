@@ -150,7 +150,7 @@ use crate::ssh::options::HostKeyPolicy;
 /// for the remote password / key passphrase cleanly.
 pub fn run_ssh_copy_id(
     config_path: Option<&Path>,
-    alias: &str,
+    target: &crate::ssh::route::SshTarget,
     pub_key_path: &Path,
     host_key_policy: HostKeyPolicy,
 ) -> anyhow::Result<ExitStatus> {
@@ -158,17 +158,19 @@ pub fn run_ssh_copy_id(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    target.apply_std_option(&mut cmd);
     cmd.args(["-o", host_key_policy.ssh_option_arg()])
         .arg("-i")
         .arg(pub_key_path)
-        .arg(alias)
+        .arg("--")
+        .arg(&target.dest)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
     let status = cmd
         .status()
-        .with_context(|| format!("Failed to launch `ssh-copy-id` for '{alias}'"))?;
+        .with_context(|| format!("Failed to launch `ssh-copy-id` for '{target}'"))?;
 
     if !status.success() {
         wait_for_enter("\nssh-copy-id failed. Press Enter to return to ethyr...");

@@ -182,7 +182,7 @@ use crate::ssh::options::{HostKeyPolicy, NO_FORWARDS};
 
 fn sftp_command(
     config_path: Option<&Path>,
-    alias: &str,
+    target: &crate::ssh::route::SshTarget,
     host_key_policy: HostKeyPolicy,
     control_path: Option<&Path>,
 ) -> Command {
@@ -190,6 +190,7 @@ fn sftp_command(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    target.apply_tokio_option(&mut cmd);
     if let Some(cp) = control_path {
         cmd.args([
             "-o",
@@ -210,8 +211,9 @@ fn sftp_command(
         "-o",
         // Three missed replies end `ssh`: a dead network is noticed within a minute.
         "ServerAliveInterval=15",
-        alias,
         "-s",
+        "--",
+        &target.dest,
         "sftp",
     ])
     .stdin(Stdio::piped())
@@ -223,13 +225,13 @@ fn sftp_command(
 
 pub fn spawn_sftp_subsystem(
     config_path: Option<&Path>,
-    alias: &str,
+    target: &crate::ssh::route::SshTarget,
     host_key_policy: HostKeyPolicy,
     control_path: Option<&Path>,
 ) -> anyhow::Result<(SshSftpStream, SshTransportHandle)> {
-    let mut child = sftp_command(config_path, alias, host_key_policy, control_path)
+    let mut child = sftp_command(config_path, target, host_key_policy, control_path)
         .spawn()
-        .with_context(|| format!("Failed to launch `ssh -s sftp` for '{alias}'"))?;
+        .with_context(|| format!("Failed to launch `ssh -s sftp` for '{target}'"))?;
 
     let stdin = match child.stdin.take() {
         Some(s) => s,
@@ -272,10 +274,21 @@ mod tests {
 
     #[test]
     fn files_leaves_the_forwarded_ports_to_the_tunnels() {
-        let cmd = sftp_command(None, "web", HostKeyPolicy::AcceptNew, None);
+        let cmd = sftp_command(
+            None,
+            &crate::ssh::route::SshTarget::new("web"),
+            HostKeyPolicy::AcceptNew,
+            None,
+        );
         let args: Vec<_> = cmd.as_std().get_args().collect();
         let option = args.iter().position(|a| *a == "ClearAllForwardings=yes");
+        let sep = args.iter().position(|a| *a == "--");
+        let subsys = args.iter().position(|a| *a == "-s");
         let host = args.iter().position(|a| *a == "web");
         assert!(option.is_some() && option < host, "{args:?}");
+        assert!(
+            subsys.is_some() && sep.is_some() && subsys < sep && sep < host,
+            "{args:?}"
+        );
     }
 }

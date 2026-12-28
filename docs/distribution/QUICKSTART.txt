@@ -1,0 +1,67 @@
+ethyr — Offline Quick Start
+===========================
+
+ethyr is a keyboard- and mouse-driven SSH, dual-pane file/SFTP, mini-editor,
+Git Control Tower, tunnels, and snippets TUI/CLI built natively on
+~/.ssh/config and Tailscale.
+
+No remote agent is required on target servers.
+
+1. Check your local environment (offline)
+-----------------------------------------
+
+  ethyr doctor
+  ethyr doctor --json
+
+2. Launch the TUI
+-----------------
+
+  ethyr                     # Full TUI (Hosts, Files, Tunnels, Snippets)
+  ethyr file open .         # Local file explorer (works without ~/.ssh/config)
+  ethyr file edit ./app.yml # Built-in mini-editor with live diagnostics
+
+Inside the TUI:
+  1 / 2 / 3 / 4     Switch tabs (Hosts, Files, Tunnels, Snippets)
+  Ctrl+P            Open Command Palette
+  ,                 Open interactive Settings & Keybindings
+  ?                 Open contextual Help
+  T                 Cycle color themes (dark, light, 16-color ANSI)
+  q                 Quit
+
+3. Essential CLI commands
+-------------------------
+
+  ethyr ssh [user@]prod                  # Direct SSH exec(2) handoff
+  ethyr host ls [--tag prod] [--json]    # SSH config + Tailscale inventory
+  ethyr host validate                    # Audit connectivity, host keys & auth
+  ethyr run --tag prod -- df -h          # Parallel remote execution
+  ethyr file open prod:/etc/nginx        # Dual-pane local <-> remote SFTP
+  ethyr file edit prod:/etc/nginx/site   # Edit remote file over SFTP
+  ethyr session attach prod              # Attach/create remote tmux session
+  ethyr session cluster prod-1 prod-2    # Synchronized multi-pane tmux cluster
+  ethyr setup config init|show|validate  # Manage ~/.config/ethyr/config.toml
+
+4. Shell setup: completion, and `ety`, a shorter `ethyr`
+--------------------------------------------------------
+
+  # Bash (~/.bashrc)
+  eval "$(ethyr setup shell bash)"
+
+  # Zsh (~/.zshrc)
+  eval "$(ethyr setup shell zsh)"
+
+  # Fish (~/.config/fish/config.fish)
+  ethyr setup shell fish | source
+
+  # PowerShell ($PROFILE)
+  ethyr setup shell powershell | Out-String | Invoke-Expression
+
+  With `ety`, Alt+Enter in Files quits and moves your shell to the directory shown.
+
+5. Documentation & security
+---------------------------
+
+  Online docs:   https://pytgaen.github.io/ethyr/
+  Source repo:   https://github.com/pytgaen/ethyr
+  License:       Apache-2.0 (see LICENSE.txt in this archive)
+  Provenance:    See BUILD.json in this archive and `ethyr --version`

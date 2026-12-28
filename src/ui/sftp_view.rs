@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table, Table
 use crate::actions::ActionId;
 use crate::app::{App, SftpPane};
 use crate::git::{GitFileBadge, GitRadar};
-use crate::sftp::sync::{DiffStatus, PaneDiffSummary, compute_pane_diff};
+use crate::sftp::sync::{DiffStatus, PaneDiffSummary};
 use crate::sftp::sync_run::SyncState;
 use crate::sftp::{
     FileEntry, FileTotal, TransferOp, TransferProgress, TransferSize, effective_entry_size,
@@ -40,10 +40,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     let diff_summary = if app.sftp.diff_mode && (app.sftp.remote_client.is_some() || local_dual) {
-        Some(compute_pane_diff(
-            &app.sftp.local_entries,
-            &app.sftp.remote_entries,
-        ))
+        Some(app.sftp.pane_diff_cached().clone())
     } else {
         None
     };
@@ -57,20 +54,45 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         format!(" [{} marked]", app.sftp.local_marked.len())
     };
 
-    let local_staged_paths: HashSet<String> = app
-        .sftp
-        .local_staged
-        .iter()
-        .map(|e| e.path.clone())
-        .collect();
+    let local_staged_paths: HashSet<String> = if app.sftp.has_left_remote() {
+        let left_alias = app.sftp.pane_remote_alias(SftpPane::Local);
+        if app
+            .sftp
+            .remote_staged_origin
+            .as_ref()
+            .is_some_and(|(a, _)| Some(a.as_str()) == left_alias)
+        {
+            app.sftp
+                .remote_staged
+                .iter()
+                .map(|e| e.path.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        }
+    } else {
+        app.sftp
+            .local_staged
+            .iter()
+            .map(|e| e.path.clone())
+            .collect()
+    };
     let remote_staged_paths: HashSet<String> = if local_dual {
         local_staged_paths.clone()
-    } else {
+    } else if app.sftp.remote_staged_origin.is_none()
+        || app
+            .sftp
+            .remote_staged_origin
+            .as_ref()
+            .is_some_and(|(a, _)| Some(a.as_str()) == app.sftp.remote_alias.as_deref())
+    {
         app.sftp
             .remote_staged
             .iter()
             .map(|e| e.path.clone())
             .collect()
+    } else {
+        HashSet::new()
     };
 
     if dual_pane {
@@ -165,8 +187,35 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 None => " Remote: not connected ".to_string(),
             }
         };
-        let empty_hint = if app.sftp.connecting {
-            Some("Connecting via `ssh -T <host> -s sftp`...")
+        let local_empty_hint: Option<String> = if local_entries.is_empty() {
+            if !app.sftp.local_filter.trim().is_empty() {
+                Some(format!(
+                    "No files match filter '{}' — press Esc to clear.",
+                    app.sftp.local_filter.trim()
+                ))
+            } else if app.sftp.local_panelized.is_some() {
+                Some("Find returned 0 matches — press Esc or Bksp to exit Find view.".to_string())
+            } else {
+                Some("Directory is empty.".to_string())
+            }
+        } else {
+            None
+        };
+        let remote_empty_hint: Option<String> = if app.sftp.connecting {
+            Some("Connecting via `ssh -T <host> -s sftp`...".to_string())
+        } else if remote_entries.is_empty() {
+            if !app.sftp.remote_filter.trim().is_empty() {
+                Some(format!(
+                    "No files match filter '{}' — press Esc to clear.",
+                    app.sftp.remote_filter.trim()
+                ))
+            } else if app.sftp.remote_panelized.is_some() {
+                Some("Find returned 0 matches — press Esc or Bksp to exit Find view.".to_string())
+            } else if app.sftp.remote_client.is_some() || local_dual {
+                Some("Directory is empty.".to_string())
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -178,7 +227,30 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                     app.ui_rects.sftp_local = chunks[1];
                     app.ui_rects.sftp_remote = Rect::default();
                     let local_title = if let Some(pv) = &app.sftp.local_panelized {
-                        panelized_title(" Local ", pv, &local_badge_full, chunks[1].width)
+                        let prefix = if app.sftp.has_left_remote() {
+                            " Remote (L) "
+                        } else {
+                            " Local "
+                        };
+                        panelized_title(prefix, pv, &local_badge_full, chunks[1].width)
+                    } else if let Some(left) = &app.sftp.left_remote {
+                        let prod_badge = if app.sftp.pane_connection_lost(SftpPane::Local) {
+                            " ✗ connection lost"
+                        } else if app.is_protected_alias(&left.alias) {
+                            " ⚠ PROTECTED"
+                        } else {
+                            ""
+                        };
+                        if left.connecting {
+                            format!(" Remote ({}): connecting... ", left.alias)
+                        } else {
+                            pane_title(
+                                &format!(" Remote ({}{prod_badge}) [Tab→Right]: ", left.alias),
+                                &left.dir,
+                                &local_badge_full,
+                                chunks[1].width,
+                            )
+                        }
                     } else {
                         pane_title(
                             if local_dual {
@@ -204,8 +276,9 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         app.sftp.local_git.as_ref(),
                         app.sftp.whale_mode,
                         app.sftp.local_selected,
+                        app.ui_rects.sftp_local_offset,
                         true,
-                        None,
+                        local_empty_hint.as_deref(),
                     );
                     app.ui_rects.sftp_remote_offset = 0;
                 }
@@ -225,8 +298,9 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         app.sftp.remote_git.as_ref(),
                         app.sftp.whale_mode,
                         app.sftp.remote_selected,
+                        app.ui_rects.sftp_remote_offset,
                         true,
-                        empty_hint,
+                        remote_empty_hint.as_deref(),
                     );
                     app.ui_rects.sftp_local_offset = 0;
                 }
@@ -241,12 +315,32 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
             app.ui_rects.sftp_remote = panes[1];
 
             let local_title = if let Some(pv) = &app.sftp.local_panelized {
-                let prefix = if local_dual {
+                let prefix = if app.sftp.has_left_remote() {
+                    " Remote (Left) "
+                } else if local_dual {
                     " Local (Left) "
                 } else {
                     " Local "
                 };
                 panelized_title(prefix, pv, &local_badge_full, panes[0].width)
+            } else if let Some(left) = &app.sftp.left_remote {
+                let prod_badge = if app.sftp.pane_connection_lost(SftpPane::Local) {
+                    " ✗ connection lost"
+                } else if app.is_protected_alias(&left.alias) {
+                    " ⚠ PROTECTED"
+                } else {
+                    ""
+                };
+                if left.connecting {
+                    format!(" Remote ({}): connecting... ", left.alias)
+                } else {
+                    pane_title(
+                        &format!(" Remote ({}{prod_badge}): ", left.alias),
+                        &left.dir,
+                        &local_badge_full,
+                        panes[0].width,
+                    )
+                }
             } else {
                 pane_title(
                     if local_dual {
@@ -272,8 +366,9 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 app.sftp.local_git.as_ref(),
                 app.sftp.whale_mode,
                 app.sftp.local_selected,
+                app.ui_rects.sftp_local_offset,
                 app.sftp.active_pane == SftpPane::Local,
-                None,
+                local_empty_hint.as_deref(),
             );
 
             let remote_offset = render_pane(
@@ -289,8 +384,9 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 app.sftp.remote_git.as_ref(),
                 app.sftp.whale_mode,
                 app.sftp.remote_selected,
+                app.ui_rects.sftp_remote_offset,
                 app.sftp.active_pane == SftpPane::Remote,
-                empty_hint,
+                remote_empty_hint.as_deref(),
             );
 
             app.ui_rects.sftp_local_offset = local_offset;
@@ -330,6 +426,20 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 chunks[1].width,
             )
         };
+        let standalone_empty_hint: Option<String> = if local_entries.is_empty() {
+            if !app.sftp.local_filter.trim().is_empty() {
+                Some(format!(
+                    "No files match filter '{}' — press Esc to clear.",
+                    app.sftp.local_filter.trim()
+                ))
+            } else if app.sftp.local_panelized.is_some() {
+                Some("Find returned 0 matches — press Esc or Bksp to exit Find view.".to_string())
+            } else {
+                Some("Directory is empty.".to_string())
+            }
+        } else {
+            None
+        };
         let local_offset = render_pane(
             frame,
             chunks[1],
@@ -343,8 +453,9 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
             app.sftp.local_git.as_ref(),
             app.sftp.whale_mode,
             app.sftp.local_selected,
+            app.ui_rects.sftp_local_offset,
             true,
-            None,
+            standalone_empty_hint.as_deref(),
         );
         app.ui_rects.sftp_local_offset = local_offset;
     }
@@ -569,6 +680,7 @@ fn render_pane(
     git: Option<&GitRadar>,
     whale_mode: bool,
     selected: usize,
+    prev_offset: usize,
     active: bool,
     empty_hint: Option<&str>,
 ) -> usize {
@@ -634,7 +746,17 @@ fn render_pane(
             .add_modifier(Modifier::BOLD),
     );
 
-    let rows: Vec<Row> = entries
+    let visible_rows = area.height.saturating_sub(3).max(1) as usize;
+    let clamped_sel = selected.min(entries.len().saturating_sub(1));
+    let mut offset = prev_offset.min(entries.len().saturating_sub(visible_rows));
+    if clamped_sel < offset {
+        offset = clamped_sel;
+    } else if clamped_sel >= offset + visible_rows {
+        offset = clamped_sel + 1 - visible_rows;
+    }
+    let end = (offset + visible_rows).min(entries.len());
+
+    let rows: Vec<Row> = entries[offset..end]
         .iter()
         .map(|e| {
             let is_marked = !e.is_parent && marked.contains(&e.path);
@@ -804,10 +926,10 @@ fn render_pane(
 
     let mut state = TableState::default();
     if !entries.is_empty() {
-        state.select(Some(selected.min(entries.len() - 1)));
+        state.select(Some(clamped_sel - offset));
     }
     frame.render_stateful_widget(table, area, &mut state);
-    state.offset()
+    offset
 }
 
 /// What to say about a transfer: in the gauge, and about the current file when there are several.
@@ -891,17 +1013,13 @@ fn long_sync_copy(app: &App) -> Option<&SyncState> {
 }
 
 fn render_transfer_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let cancel_key = app.settings.keybindings.label_for(ActionId::FilesCancelOp);
     if let Some(prog) = &app.sftp.transfer {
-        render_gauge(
-            frame,
-            area,
-            " Active Transfer (Ctrl+x to cancel) ",
-            prog,
-            app.sftp.transfer_op,
-        );
+        let title = format!(" Active Transfer ({cancel_key} to cancel) ");
+        render_gauge(frame, area, &title, prog, app.sftp.transfer_op);
     } else if let Some(prog) = long_sync_copy(app).and_then(SyncState::transfer) {
         let sync_key = app.settings.keybindings.label_for(ActionId::FilesRsyncSync);
-        let title = format!(" Sync ({sync_key} shows it, Ctrl+x stops it) ");
+        let title = format!(" Sync ({sync_key} shows it, {cancel_key} stops it) ");
         render_gauge(frame, area, &title, &prog, TransferOp::Copy);
     } else if let Some(busy) = &app.sftp.busy_label {
         let block = Block::default()

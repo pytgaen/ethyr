@@ -52,6 +52,7 @@ struct ManagedProcess {
     pid: Option<u32>,
     started_at: DateTime<Local>,
     stderr_buf: Arc<Mutex<String>>,
+    stderr_done: Arc<std::sync::atomic::AtomicBool>,
     /// Sanitized per-tunnel SSH config stripped of `*Forward` directives so OpenSSH
     /// activates ONLY the single requested tunnel instead of all forwards on that host.
     _sanitized_config: Option<TempPath>,
@@ -97,7 +98,7 @@ impl TunnelManager {
     pub fn start(
         &mut self,
         key: &TunnelKey,
-        ssh_target: &str,
+        ssh_target: &crate::ssh::route::SshTarget,
         host_key_policy: HostKeyPolicy,
     ) -> anyhow::Result<()> {
         if self.processes.contains_key(key) {
@@ -121,6 +122,7 @@ impl TunnelManager {
         } else if let Some(cfg) = &self.config_path {
             cmd.arg("-F").arg(cfg);
         }
+        ssh_target.apply_tokio_option(&mut cmd);
         cmd.args([
             "-N",
             "-T",
@@ -136,7 +138,8 @@ impl TunnelManager {
             "ServerAliveCountMax=3",
             key.rule.kind.ssh_flag(),
             &cli_arg,
-            ssh_target,
+            "--",
+            &ssh_target.dest,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -149,17 +152,31 @@ impl TunnelManager {
         let pid = child.id();
 
         let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(mut stderr) = child.stderr.take() {
             let buf_clone = Arc::clone(&stderr_buf);
+            let done_clone = Arc::clone(&stderr_done);
             tokio::spawn(async move {
-                let mut data = Vec::new();
-                if stderr.read_to_end(&mut data).await.is_ok() {
-                    let text = String::from_utf8_lossy(&data).trim().to_string();
-                    if let Ok(mut guard) = buf_clone.lock() {
-                        *guard = text;
+                const MAX_TUNNEL_STDERR: usize = 16 * 1024;
+                let mut total = 0usize;
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = stderr.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let take = n.min(MAX_TUNNEL_STDERR.saturating_sub(total));
+                    if take > 0 {
+                        let piece = String::from_utf8_lossy(&chunk[..take]);
+                        if let Ok(mut guard) = buf_clone.lock() {
+                            guard.push_str(&piece);
+                        }
+                        total += take;
                     }
                 }
+                done_clone.store(true, std::sync::atomic::Ordering::Release);
             });
+        } else {
+            stderr_done.store(true, std::sync::atomic::Ordering::Release);
         }
 
         self.errors.remove(key);
@@ -170,6 +187,7 @@ impl TunnelManager {
                 pid,
                 started_at: Local::now(),
                 stderr_buf,
+                stderr_done,
                 _sanitized_config: sanitized_config,
             },
         );
@@ -189,7 +207,7 @@ impl TunnelManager {
     pub fn toggle(
         &mut self,
         key: &TunnelKey,
-        ssh_target: &str,
+        ssh_target: &crate::ssh::route::SshTarget,
         host_key_policy: HostKeyPolicy,
     ) -> anyhow::Result<bool> {
         if self.processes.contains_key(key) {
@@ -209,10 +227,18 @@ impl TunnelManager {
         for (key, proc) in &mut self.processes {
             match proc.child.try_wait() {
                 Ok(Some(status)) => {
+                    // Brief bounded wait for the stderr reader task to drain the final error line
+                    // after process exit so we don't race and fall back to a bare exit code.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(15);
+                    while !proc.stderr_done.load(std::sync::atomic::Ordering::Acquire)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::yield_now();
+                    }
                     let stderr = proc
                         .stderr_buf
                         .lock()
-                        .map(|g| g.clone())
+                        .map(|g| g.trim().to_string())
                         .unwrap_or_default();
                     let msg = if !stderr.is_empty() {
                         stderr.lines().next().unwrap_or(&stderr).trim().to_string()
@@ -364,11 +390,16 @@ fn sanitize_config_recursive(path: &Path, visited: &mut HashSet<PathBuf>, out: &
     };
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
 
+    let mut active_scope_line: Option<String> = None;
+
     for line in raw.lines() {
         if let Some((key, value)) = split_directive(line) {
             let key_l = key.to_ascii_lowercase();
             if key_l == "localforward" || key_l == "remoteforward" || key_l == "dynamicforward" {
                 continue;
+            }
+            if key_l == "host" || key_l == "match" {
+                active_scope_line = Some(line.to_string());
             }
             if key_l == "include" {
                 let (inc_part, _) = split_inline_comment(value);
@@ -378,6 +409,11 @@ fn sanitize_config_recursive(path: &Path, visited: &mut HashSet<PathBuf>, out: &
                         sanitize_config_recursive(&inc_path, visited, out);
                     }
                 }
+                // Restore enclosing Host/Match scope so an Include file ending inside its own
+                // `Host` block cannot hijack directives that follow the `Include` in the parent.
+                let restore = active_scope_line.as_deref().unwrap_or("Host *");
+                out.extend(encoding.encode(restore).unwrap_or_default());
+                out.push(b'\n');
                 continue;
             }
         }
@@ -437,5 +473,31 @@ Host multi-fwd
         assert!(stdout.lines().any(|l| l == "hostname 10.0.0.5"));
         assert!(stdout.lines().any(|l| l == "user deploy"));
         assert!(stdout.lines().any(|l| l == "port 2222"));
+    }
+
+    #[test]
+    fn sanitized_tunnel_config_restores_scope_after_inlined_include() {
+        let dir = tempfile::tempdir().unwrap();
+        let inc = dir.path().join("extra.conf");
+        fs::write(&inc, "Host other\n    HostName 10.9.9.9\n").unwrap();
+        let cfg = dir.path().join("config");
+        fs::write(
+            &cfg,
+            format!(
+                "Host app\n    Include {}\n    HostName 10.0.0.42\n",
+                inc.display()
+            ),
+        )
+        .unwrap();
+
+        let sanitized = build_sanitized_tunnel_config(&cfg).unwrap().unwrap();
+        let text = fs::read_to_string(&sanitized).unwrap();
+        let other_pos = text.find("Host other").unwrap();
+        let restore_pos = text[other_pos..].find("Host app").unwrap();
+        let hostname_pos = text[other_pos..].find("HostName 10.0.0.42").unwrap();
+        assert!(
+            restore_pos < hostname_pos,
+            "Host app scope must be restored before HostName:\n{text}"
+        );
     }
 }

@@ -6,7 +6,6 @@ use anyhow::Context;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command as TokioCommand;
-use tokio::time::timeout;
 
 /// OpenSSH `StrictHostKeyChecking` policy applied by `ethyr` on SSH / SFTP / run / tunnel calls.
 ///
@@ -116,11 +115,15 @@ pub fn enrich_host_key_error(stderr: &str, ssh_target: &str, policy: HostKeyPoli
 ///
 /// Uses OpenSSH natively so `ProxyJump`, custom `Port`, `HostName`, `HashKnownHosts`,
 /// and `UserKnownHostsFile` are all respected identically to a normal `ssh` call.
-pub fn prompt_accept_host_key(config_path: Option<&Path>, ssh_target: &str) -> anyhow::Result<()> {
+pub fn prompt_accept_host_key(
+    config_path: Option<&Path>,
+    ssh_target: &crate::ssh::route::SshTarget,
+) -> anyhow::Result<()> {
     let mut cmd = StdCommand::new("ssh");
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    ssh_target.apply_std_option(&mut cmd);
     cmd.args(NO_FORWARDS);
     cmd.args([
         "-T",
@@ -132,7 +135,8 @@ pub fn prompt_accept_host_key(config_path: Option<&Path>, ssh_target: &str) -> a
         "NumberOfPasswordPrompts=0",
         "-o",
         "ConnectTimeout=8",
-        ssh_target,
+        "--",
+        &ssh_target.dest,
         "true",
     ])
     .stdin(Stdio::inherit())
@@ -196,6 +200,12 @@ pub fn classify_validation_failure(
             "Fingerprint not in ~/.ssh/known_hosts".to_string(),
         ),
         None => {
+            if crate::ssh::tailscale_auth::is_tailscale_check_mode_error(stderr, false) {
+                return (
+                    HostValidationStatus::AuthFailed,
+                    crate::ssh::tailscale_auth::format_tailscale_auth_summary(stderr),
+                );
+            }
             let lower = stderr.to_lowercase();
             if lower.contains("permission denied")
                 || lower.contains("too many authentication failures")
@@ -226,7 +236,7 @@ pub fn classify_validation_failure(
 /// Probe a host's connectivity, host key status, and batch SSH auth.
 pub async fn probe_host_validation(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &crate::ssh::route::SshTarget,
     policy: HostKeyPolicy,
     connect_timeout_secs: u64,
 ) -> HostValidationOutcome {
@@ -235,6 +245,7 @@ pub async fn probe_host_validation(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    ssh_target.apply_tokio_option(&mut cmd);
     let timeout_opt = format!("ConnectTimeout={connect_timeout_secs}");
     cmd.args(NO_FORWARDS);
     cmd.args([
@@ -247,13 +258,14 @@ pub async fn probe_host_validation(
         &timeout_opt,
         "-o",
         "ConnectionAttempts=1",
-        ssh_target,
+        "--",
+        &ssh_target.dest,
         "exit",
     ]);
 
     let overall_timeout = Duration::from_secs(connect_timeout_secs.saturating_add(3));
-    match timeout(overall_timeout, cmd.output()).await {
-        Ok(Ok(out)) => {
+    match crate::ssh::run_capped_output(&mut cmd, overall_timeout, 64 * 1024, 64 * 1024).await {
+        Ok(out) => {
             let duration_ms = started.elapsed().as_millis();
             if out.status.success() {
                 return HostValidationOutcome {
@@ -263,22 +275,23 @@ pub async fn probe_host_validation(
                 };
             }
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let (status, detail) = classify_validation_failure(&stderr, ssh_target, policy);
+            let (status, detail) =
+                classify_validation_failure(&stderr, ssh_target.effective_host_for_error(), policy);
             HostValidationOutcome {
                 status,
                 duration_ms,
                 detail,
             }
         }
-        Ok(Err(err)) => HostValidationOutcome {
-            status: HostValidationStatus::Unreachable,
-            duration_ms: started.elapsed().as_millis(),
-            detail: format!("Failed to spawn ssh: {err}"),
-        },
-        Err(_) => HostValidationOutcome {
+        Err(crate::ssh::CappedCmdError::Timeout) => HostValidationOutcome {
             status: HostValidationStatus::Unreachable,
             duration_ms: started.elapsed().as_millis(),
             detail: format!("Timed out after {connect_timeout_secs}s"),
+        },
+        Err(err) => HostValidationOutcome {
+            status: HostValidationStatus::Unreachable,
+            duration_ms: started.elapsed().as_millis(),
+            detail: format!("Failed to spawn ssh: {err}"),
         },
     }
 }

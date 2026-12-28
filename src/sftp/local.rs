@@ -235,23 +235,35 @@ pub fn chmod(path: &Path, mode: u32) -> anyhow::Result<()> {
     }
 }
 
-pub fn mkdir(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
-    let target = dir.join(name);
-    fs::create_dir(&target)
-        .with_context(|| format!("Failed to create directory {}", target.display()))?;
-    Ok(target)
-}
-
-pub fn create_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+/// Validate that a user-provided single filename/directory name cannot traverse directories.
+fn validate_single_name(name: &str) -> anyhow::Result<&str> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed == "."
         || trimmed == ".."
         || trimmed.contains('/')
         || trimmed.contains('\\')
+        || trimmed.contains('\0')
     {
-        bail!("Invalid file name '{name}'");
+        bail!("Invalid entry name '{name}'");
     }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(trimmed),
+        _ => bail!("Invalid entry name '{name}'"),
+    }
+}
+
+pub fn mkdir(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    let trimmed = validate_single_name(name)?;
+    let target = dir.join(trimmed);
+    fs::create_dir(&target)
+        .with_context(|| format!("Failed to create directory {}", target.display()))?;
+    Ok(target)
+}
+
+pub fn create_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    let trimmed = validate_single_name(name)?;
     let target = dir.join(trimmed);
     fs::OpenOptions::new()
         .write(true)
@@ -269,8 +281,15 @@ pub fn create_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 }
 
 pub fn rename(old_path: &Path, new_name: &str) -> anyhow::Result<PathBuf> {
+    let trimmed = validate_single_name(new_name)?;
     let parent = old_path.parent().unwrap_or_else(|| Path::new("."));
-    let new_path = parent.join(new_name);
+    let new_path = parent.join(trimmed);
+    if new_path == old_path {
+        return Ok(new_path);
+    }
+    if fs::symlink_metadata(&new_path).is_ok() {
+        bail!("'{trimmed}' already exists");
+    }
     fs::rename(old_path, &new_path).with_context(|| {
         format!(
             "Failed to rename {} to {}",
@@ -282,7 +301,12 @@ pub fn rename(old_path: &Path, new_name: &str) -> anyhow::Result<PathBuf> {
 }
 
 pub fn remove(path: &Path, is_dir: bool) -> anyhow::Result<()> {
-    if is_dir {
+    // Check symlink_metadata so a symlink pointing to a directory is unlinked rather than
+    // recursively traversed or failing `remove_dir_all`.
+    let is_symlink = fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_dir && !is_symlink {
         fs::remove_dir_all(path)
             .with_context(|| format!("Failed to remove directory {}", path.display()))?;
     } else {
@@ -342,8 +366,9 @@ pub fn copy_items(
         if cancel.load(Ordering::Relaxed) {
             bail!("Transfer cancelled");
         }
+        let safe_name = validate_single_name(&item.name)?;
         let src = PathBuf::from(&item.path);
-        let dst = dest_dir.join(&item.name);
+        let dst = dest_dir.join(safe_name);
         copy_node(
             &src,
             &dst,
@@ -595,8 +620,9 @@ pub fn move_items(
         if cancel.load(Ordering::Relaxed) {
             bail!("Transfer cancelled");
         }
+        let safe_name = validate_single_name(&item.name)?;
         let src = PathBuf::from(&item.path);
-        let dst = dest_dir.join(&item.name);
+        let dst = dest_dir.join(safe_name);
 
         // If destination exists with a mismatched type (dir vs file), remove it first
         // (overwrite was already approved by OverwriteGuard).
@@ -989,5 +1015,50 @@ mod tests {
         fs::write(sub.join("b.bin"), vec![0u8; 250]).unwrap();
         let cancel = AtomicBool::new(false);
         assert_eq!(dir_size(&sub, &cancel).unwrap(), 350);
+    }
+
+    #[test]
+    fn mkdir_and_rename_reject_path_traversal_and_clobber() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(mkdir(root.path(), "../escape").is_err());
+        assert!(mkdir(root.path(), "/tmp/abs").is_err());
+        assert!(mkdir(root.path(), "a/b").is_err());
+        assert!(mkdir(root.path(), "..").is_err());
+        assert!(mkdir(root.path(), "ok_dir").is_ok());
+
+        let f1 = create_file(root.path(), "a.txt").unwrap();
+        let f2 = create_file(root.path(), "b.txt").unwrap();
+        fs::write(&f1, "one").unwrap();
+        fs::write(&f2, "two").unwrap();
+
+        assert!(rename(&f1, "../escape.txt").is_err());
+        assert!(rename(&f1, "sub/c.txt").is_err());
+        assert!(rename(&f1, "/tmp/abs.txt").is_err());
+        // Must refuse silently overwriting an existing sibling file.
+        assert!(rename(&f1, "b.txt").is_err());
+        assert_eq!(fs::read_to_string(&f2).unwrap(), "two");
+        // Clean rename still works.
+        let f3 = rename(&f1, "c.txt").unwrap();
+        assert_eq!(fs::read_to_string(&f3).unwrap(), "one");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_unlinks_symlink_to_directory_without_deleting_target() {
+        let root = tempfile::tempdir().unwrap();
+        let target_dir = root.path().join("real_dir");
+        fs::create_dir(&target_dir).unwrap();
+        let sentinel = target_dir.join("keep.txt");
+        fs::write(&sentinel, "precious").unwrap();
+
+        let link = root.path().join("link_dir");
+        std::os::unix::fs::symlink(&target_dir, &link).unwrap();
+
+        remove(&link, true).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(
+            sentinel.exists(),
+            "target directory contents must be untouched"
+        );
     }
 }

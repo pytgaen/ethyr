@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::ssh::options::HostKeyPolicy;
+use crate::ssh::route::SshTarget;
 use crate::ssh::tmux::shell_quote;
 
 /// Build a remote POSIX shell command that changes into `landing_dir` (treating it as literal data,
@@ -53,10 +54,10 @@ pub fn replace_process(mut cmd: Command) -> anyhow::Result<()> {
     }
 }
 
-/// Native OpenSSH client opening an interactive shell on `alias`, in its landing directory.
+/// Native OpenSSH client opening an interactive shell on `target`, in its landing directory.
 pub fn interactive_ssh_command(
     config_path: Option<&Path>,
-    alias: &str,
+    target: &SshTarget,
     host_key_policy: HostKeyPolicy,
     landing_dir: Option<&str>,
     has_remote_command: bool,
@@ -65,21 +66,24 @@ pub fn interactive_ssh_command(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    target.apply_std_option(&mut cmd);
     cmd.args(["-o", host_key_policy.ssh_option_arg()]);
 
     if let Some(dir) = landing_dir {
         if has_remote_command {
             eprintln!(
-                "ethyr: warning: host '{alias}' defines OpenSSH RemoteCommand; preserving RemoteCommand instead of applying # dir: {dir}"
+                "ethyr: warning: host '{}' defines OpenSSH RemoteCommand; preserving RemoteCommand instead of applying # dir: {dir}",
+                target.dest
             );
-            cmd.arg(alias);
+            cmd.arg("--").arg(&target.dest);
         } else {
             cmd.arg("-t")
-                .arg(alias)
+                .arg("--")
+                .arg(&target.dest)
                 .arg(build_landing_dir_shell_cmd(dir));
         }
     } else {
-        cmd.arg(alias);
+        cmd.arg("--").arg(&target.dest);
     }
 
     cmd.stdin(Stdio::inherit())

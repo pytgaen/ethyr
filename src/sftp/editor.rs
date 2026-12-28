@@ -15,7 +15,13 @@ pub fn resolve_editor_command(configured: Option<&str>) -> Vec<String> {
         .map(ToString::to_string)
         .or_else(|| env::var("VISUAL").ok().filter(|s| !s.trim().is_empty()))
         .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| "vi".to_string());
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".to_string()
+            } else {
+                "vi".to_string()
+            }
+        });
 
     shlex::split(&raw).unwrap_or_else(|| vec![raw])
 }

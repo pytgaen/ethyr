@@ -94,6 +94,20 @@ impl KeyCombo {
             "end" => KeyCode::End,
             "pageup" | "pgup" => KeyCode::PageUp,
             "pagedown" | "pgdn" => KeyCode::PageDown,
+            other
+                if other.starts_with('f')
+                    && other.len() >= 2
+                    && other[1..].chars().all(|c| c.is_ascii_digit()) =>
+            {
+                let n: u8 = other[1..]
+                    .parse()
+                    .ok()
+                    .filter(|&n| (1..=12).contains(&n))
+                    .ok_or_else(|| {
+                        format!("unsupported function key '{key_part}' in keybinding '{raw}' (supported: f1..f12)")
+                    })?;
+                KeyCode::F(n)
+            }
             _ => {
                 let mut chars = key_trimmed.chars();
                 let Some(ch) = chars.next() else {
@@ -150,6 +164,7 @@ impl KeyCombo {
             KeyCode::End => "End".to_string(),
             KeyCode::PageUp => "PgUp".to_string(),
             KeyCode::PageDown => "PgDn".to_string(),
+            KeyCode::F(n) => format!("F{n}"),
             KeyCode::Char(' ') => "Space".to_string(),
             KeyCode::Char(c) if self.modifiers.contains(KeyModifiers::CONTROL) => {
                 c.to_ascii_uppercase().to_string()
@@ -249,14 +264,41 @@ impl KeyBindingMap {
             }
         }
 
-        // Detect collisions across simultaneously active scopes
+        // Detect collisions across simultaneously active scopes (and with fixed non-remappable keys)
         let mut scope_key_to_action: HashMap<(ActionScope, KeyCombo), ActionId> = HashMap::new();
         let specs = all_actions();
+        let fixed_scopes = [
+            ActionScope::Global,
+            ActionScope::Hosts,
+            ActionScope::Files,
+            ActionScope::Tunnels,
+            ActionScope::Snippets,
+        ];
         for (idx, a) in specs.iter().enumerate() {
             let Some(&key_a) = action_to_key.get(&a.id) else {
                 continue;
             };
             scope_key_to_action.insert((a.scope, key_a), a.id);
+
+            for &fixed_scope in &fixed_scopes {
+                if !scopes_overlap(a.scope, fixed_scope) {
+                    continue;
+                }
+                for &(raw_fixed, desc) in fixed_keys_for_scope(fixed_scope) {
+                    if let Ok(fixed_combo) = KeyCombo::parse(raw_fixed)
+                        && key_a == fixed_combo
+                    {
+                        errors.push(format!(
+                            "keybinding collision on '{}': {} ({}) conflicts with fixed key ({} — {})",
+                            key_a.display_label(),
+                            a.id.config_key(),
+                            a.scope.label(),
+                            fixed_scope.label(),
+                            desc
+                        ));
+                    }
+                }
+            }
 
             for b in specs.iter().skip(idx + 1) {
                 let Some(&key_b) = action_to_key.get(&b.id) else {
@@ -318,6 +360,84 @@ pub fn scopes_overlap(a: ActionScope, b: ActionScope) -> bool {
     a == b || a == ActionScope::Global || b == ActionScope::Global
 }
 
+/// Non-remappable keys handled directly by each tab/global handler.
+/// Included in collision detection so user overrides cannot silently shadow navigation or fixed aliases.
+pub fn fixed_keys_for_scope(scope: ActionScope) -> &'static [(&'static str, &'static str)] {
+    match scope {
+        ActionScope::Global => &[
+            ("esc", "cancel / close"),
+            ("ctrl+c", "quit"),
+            ("f1", "help"),
+            ("f7", "command palette"),
+            ("f9", "settings"),
+        ],
+        ActionScope::Hosts => &[
+            ("j", "down"),
+            ("k", "up"),
+            ("down", "down"),
+            ("up", "up"),
+            ("home", "first"),
+            ("end", "last"),
+            ("pgup", "page up"),
+            ("pgdn", "page down"),
+            ("space", "mark host"),
+            ("s", "connect SSH alias"),
+            ("t", "open Tunnels tab"),
+            ("f4", "edit host"),
+            ("f6", "toggle inspector"),
+        ],
+        ActionScope::Files => &[
+            ("j", "down"),
+            ("k", "up"),
+            ("h", "left pane"),
+            ("l", "right pane"),
+            ("down", "down"),
+            ("up", "up"),
+            ("left", "left pane"),
+            ("right", "right pane"),
+            ("home", "first"),
+            ("end", "last"),
+            ("pgup", "page up"),
+            ("pgdn", "page down"),
+            ("tab", "switch pane"),
+            ("enter", "open directory"),
+            ("backspace", "parent directory"),
+            ("space", "mark entry"),
+            ("u", "transfer alias"),
+            (":", "file actions alias"),
+            ("f2", "rename"),
+            ("f4", "edit (built-in)"),
+            ("shift+f4", "edit ($EDITOR)"),
+            ("f6", "toggle dual-pane"),
+        ],
+        ActionScope::Tunnels => &[
+            ("j", "down"),
+            ("k", "up"),
+            ("down", "down"),
+            ("up", "up"),
+            ("home", "first"),
+            ("end", "last"),
+            ("pgup", "page up"),
+            ("pgdn", "page down"),
+            ("space", "toggle tunnel"),
+        ],
+        ActionScope::Snippets => &[
+            ("j", "down"),
+            ("k", "up"),
+            ("J", "scroll output down"),
+            ("K", "scroll output up"),
+            ("down", "down"),
+            ("up", "up"),
+            ("home", "first"),
+            ("end", "last"),
+            ("pgup", "page up"),
+            ("pgdn", "page down"),
+            ("tab", "switch focus"),
+            ("f4", "edit snippet"),
+        ],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,9 +475,54 @@ mod tests {
         let map = KeyBindingMap::default();
         assert_eq!(map.label_for(ActionId::CommandPalette), "Ctrl+P");
         assert_eq!(map.label_for(ActionId::History), "Ctrl+R");
+        assert_eq!(map.label_for(ActionId::Refresh), "F5");
         assert_eq!(map.label_for(ActionId::ToggleInspector), "I");
         assert_eq!(map.label_for(ActionId::OpenBookmarks), "b");
         assert_eq!(map.label_for(ActionId::AddBookmark), "Ctrl+B");
+    }
+
+    #[test]
+    fn parses_function_keys() {
+        let f5 = KeyCombo::parse("f5").unwrap();
+        assert_eq!(f5.code, KeyCode::F(5));
+        assert_eq!(f5.modifiers, KeyModifiers::NONE);
+        assert_eq!(f5.display_label(), "F5");
+
+        let upper_f12 = KeyCombo::parse("F12").unwrap();
+        assert_eq!(upper_f12.code, KeyCode::F(12));
+        assert_eq!(upper_f12.display_label(), "F12");
+
+        let shift_f5 = KeyCombo::parse("shift+f5").unwrap();
+        assert_eq!(shift_f5.code, KeyCode::F(5));
+        assert_eq!(shift_f5.modifiers, KeyModifiers::SHIFT);
+        assert_eq!(shift_f5.display_label(), "Shift+F5");
+        assert!(shift_f5.is_shift_layer());
+
+        assert!(KeyCombo::parse("f0").is_err());
+        assert!(KeyCombo::parse("f13").is_err());
+
+        // Default map resolves F5 globally (Refresh), F8 globally (CycleTheme, freeing 'T'),
+        // binds 'r' to FilesRename (never Refresh anywhere), and leaves 'r' unbound elsewhere.
+        let map = KeyBindingMap::default();
+        let f5_evt = KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE);
+        assert_eq!(map.lookup_global(f5_evt), Some(ActionId::Refresh));
+        let f8_evt = KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE);
+        assert_eq!(map.lookup_global(f8_evt), Some(ActionId::CycleTheme));
+        assert_eq!(map.label_for(ActionId::CycleTheme), "F8");
+        assert_eq!(map.label_for(ActionId::FilesRename), "r");
+
+        let upper_t = KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT);
+        assert_eq!(map.lookup_global(upper_t), None);
+
+        let r_evt = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert_eq!(map.lookup_global(r_evt), None);
+        assert_eq!(map.lookup(ActionScope::Hosts, r_evt), None);
+        assert_eq!(
+            map.lookup(ActionScope::Files, r_evt),
+            Some(ActionId::FilesRename)
+        );
+        assert_eq!(map.lookup(ActionScope::Tunnels, r_evt), None);
+        assert_eq!(map.lookup(ActionScope::Snippets, r_evt), None);
     }
 
     #[test]
@@ -381,5 +546,24 @@ mod tests {
         let mut disjoint = HashMap::new();
         disjoint.insert((ActionScope::Tunnels, "new_tunnel".into()), "b".into());
         assert!(KeyBindingMap::with_overrides(&disjoint).is_ok());
+
+        // Fixed navigation / reserved keys cannot be shadowed
+        let mut fixed_hit = HashMap::new();
+        fixed_hit.insert((ActionScope::Hosts, "add".into()), "j".into());
+        let err3 = KeyBindingMap::with_overrides(&fixed_hit).unwrap_err();
+        assert!(
+            err3.iter()
+                .any(|e| e.contains("collision") && e.contains("fixed key")),
+            "got: {err3:?}"
+        );
+
+        let mut global_fixed = HashMap::new();
+        global_fixed.insert((ActionScope::Global, "help".into()), "tab".into());
+        let err4 = KeyBindingMap::with_overrides(&global_fixed).unwrap_err();
+        assert!(
+            err4.iter()
+                .any(|e| e.contains("collision") && e.contains("fixed key")),
+            "got: {err4:?}"
+        );
     }
 }

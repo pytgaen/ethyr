@@ -6,6 +6,12 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, bail};
 
 use crate::ssh::options::{HostKeyPolicy, NO_FORWARDS};
+use crate::ssh::route::SshTarget;
+
+/// OpenSSH ControlMaster relies on Unix domain sockets and is not supported by OpenSSH on Windows.
+pub const fn is_supported() -> bool {
+    cfg!(unix)
+}
 
 /// Detect whether an SSH/SFTP error is an authentication failure eligible for interactive
 /// OpenSSH retry (password, passphrase, keyboard-interactive / 2FA).
@@ -35,22 +41,34 @@ pub fn is_interactive_auth_error(stderr: &str) -> bool {
 
 /// Private socket directory owned by Ethyr with `0o700` permissions on Unix.
 pub fn socket_dir() -> anyhow::Result<PathBuf> {
-    let base = dirs::runtime_dir()
+    let dir = if let Some(base) = dirs::runtime_dir()
         .or_else(dirs::cache_dir)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("ethyr").join("cm");
-    fs::create_dir_all(&dir).with_context(|| {
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))
+    {
+        base.join("ethyr").join("cm")
+    } else {
+        // Last-resort fallback in temp dir: scope by current user/pid rather than a shared `/tmp/ethyr/cm`.
+        let suffix = user_scope_tag();
+        std::env::temp_dir().join(format!("ethyr-cm-{suffix}"))
+    };
+    crate::fsutil::ensure_private_dir(&dir).with_context(|| {
         format!(
-            "Failed to create ControlMaster socket dir {}",
+            "Failed to prepare private ControlMaster socket dir {}",
             dir.display()
         )
     })?;
+    Ok(dir)
+}
+
+fn user_scope_tag() -> String {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            return format!("u{}", meta.uid());
+        }
     }
-    Ok(dir)
+    format!("p{}", std::process::id())
 }
 
 /// Deterministic short socket path inside `dir` (avoids the 104-byte Unix domain socket limit).
@@ -76,21 +94,24 @@ pub fn socket_path_for(dir: &Path, config_path: Option<&Path>, target: &str) -> 
 /// external user-managed ControlMaster connections (Spec §6).
 #[derive(Debug, Default)]
 pub struct ControlMasterManager {
-    owned: HashMap<String, PathBuf>,
+    owned: HashMap<String, (String, PathBuf)>,
 }
 
 impl ControlMasterManager {
-    pub fn socket_for(&self, target: &str) -> Option<&Path> {
-        self.owned.get(target).map(PathBuf::as_path)
+    pub fn socket_for(&self, target: &SshTarget) -> Option<&Path> {
+        self.owned
+            .get(&target.cache_key())
+            .map(|(_, path)| path.as_path())
     }
 
-    pub fn register_owned(&mut self, target: String, sock: PathBuf) {
-        self.owned.insert(target, sock);
+    pub fn register_owned(&mut self, target: &SshTarget, sock: PathBuf) {
+        self.owned
+            .insert(target.cache_key(), (target.dest.clone(), sock));
     }
 
     /// Close ONLY sockets created by Ethyr via `ssh -O exit`.
     pub fn close_all_owned(&mut self) {
-        for (target, sock) in self.owned.drain() {
+        for (_, (dest, sock)) in self.owned.drain() {
             if sock.exists() {
                 let _ = Command::new("ssh")
                     .args([
@@ -98,7 +119,8 @@ impl ControlMasterManager {
                         "exit",
                         "-o",
                         &format!("ControlPath={}", sock.display()),
-                        &target,
+                        "--",
+                        &dest,
                     ])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -122,12 +144,19 @@ impl Drop for ControlMasterManager {
 /// Secrets entered by the user stay strictly inside OpenSSH; Ethyr never reads or logs them.
 pub fn run_interactive_master_auth(
     config_path: Option<&Path>,
-    target: &str,
+    target: &SshTarget,
     host_key_policy: HostKeyPolicy,
     persist_seconds: u64,
 ) -> anyhow::Result<PathBuf> {
+    if !is_supported() {
+        bail!(
+            "Interactive ControlMaster SFTP authentication is not supported by OpenSSH on Windows; \
+             add your key to Windows ssh-agent (`ssh-add`) or connect via `ethyr ssh {}`",
+            target.dest
+        );
+    }
     let dir = socket_dir()?;
-    let sock = socket_path_for(&dir, config_path, target);
+    let sock = socket_path_for(&dir, config_path, &target.cache_key());
     if sock.exists() {
         let _ = fs::remove_file(&sock);
     }
@@ -136,6 +165,7 @@ pub fn run_interactive_master_auth(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    target.apply_std_option(&mut cmd);
     cmd.args(NO_FORWARDS);
     cmd.args([
         "-M",
@@ -149,7 +179,8 @@ pub fn run_interactive_master_auth(
         &format!("ControlPersist={persist_seconds}s"),
         "-o",
         host_key_policy.ssh_option_arg(),
-        target,
+        "--",
+        &target.dest,
     ])
     .stdin(Stdio::inherit())
     .stdout(Stdio::inherit())

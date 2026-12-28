@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="540" viewBox="0 0 1200 540" role="img" aria-labelledby="title desc">
+  <title id="title">ethyr — Control your hosts. Shape your files.</title>
+  <desc id="desc">A keyboard- and mouse-driven SSH, dual-pane SFTP, mini-editor, Git Control Tower, tunnels and snippets TUI and CLI built natively on ~/.ssh/config and Tailscale.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1"><stop stop-color="#171d34"/><stop offset="1" stop-color="#0b0f1e"/></linearGradient>
+    <radialGradient id="glow"><stop stop-color="#74c7ec" stop-opacity=".09"/><stop offset="1" stop-color="#74c7ec" stop-opacity="0"/></radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0v32" fill="none" stroke="#a6b9e6" stroke-opacity=".04"/></pattern>
+  </defs>
+  <rect width="1200" height="540" rx="24" fill="url(#background)"/>
+  <rect width="1200" height="540" rx="24" fill="url(#grid)"/>
+  <ellipse cx="920" cy="270" rx="360" ry="300" fill="url(#glow)"/>
+  <svg xmlns="http://www.w3.org/2000/svg" x="56" y="44" width="76" height="76" viewBox="0 0 744 744" role="img" aria-labelledby="mark-title">
+    <title id="mark-title">ethyr mark</title>
+    <defs>
+      <linearGradient id="mark-bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#1e2645"/><stop offset="1" stop-color="#12172b"/></linearGradient>
+      <linearGradient id="mark-cyan" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#58b9f6"/><stop offset="1" stop-color="#89e0ff"/></linearGradient>
+      <linearGradient id="mark-amber" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#f3b659"/><stop offset="1" stop-color="#ffd584"/></linearGradient>
+    </defs>
+    <rect width="744" height="744" rx="152" fill="url(#mark-bg)"/>
+    <rect x="96" y="128" width="552" height="488" rx="64" fill="none" stroke="#455382" stroke-width="26"/>
+    <line x1="372" y1="142" x2="372" y2="602" stroke="#455382" stroke-width="22"/>
+    <path d="M180 286l96 86-96 86" fill="none" stroke="url(#mark-cyan)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="210" y1="498" x2="312" y2="498" stroke="#f1f5ff" stroke-width="34" stroke-linecap="round"/>
+    <rect x="430" y="246" width="154" height="42" rx="21" fill="url(#mark-amber)"/>
+    <rect x="430" y="348" width="118" height="42" rx="21" fill="url(#mark-cyan)"/>
+    <rect x="430" y="450" width="154" height="42" rx="21" fill="#8fa0cb"/>
+  </svg>
+  <g font-family="Inter, Segoe UI, Arial, sans-serif">
+    <text x="150" y="94" font-size="36" font-weight="800" letter-spacing="-.8" fill="#f1f5ff">ethyr</text>
+    <text x="56" y="200" font-size="52" font-weight="800" letter-spacing="-1.6" fill="#f1f5ff">Control your hosts.</text>
+    <text x="56" y="263" font-size="52" font-weight="800" letter-spacing="-1.6" fill="#74c7ec">Shape your files.</text>
+    <text x="58" y="310" font-size="19" fill="#bcc7e0">Zero remote agent. Native ~/.ssh/config &amp; Tailscale.</text>
+    <text x="58" y="339" font-size="19" fill="#bcc7e0">One Rust binary for SSH, SFTP, editor, Git &amp; tunnels.</text>
+
+    <rect x="56" y="378" width="144" height="34" rx="17" fill="#1b3048" stroke="#36628a"/>
+    <text x="128" y="400" text-anchor="middle" font-size="12" font-weight="700" letter-spacing=".4" fill="#89dceb">NATIVE TUI / CLI</text>
+    <rect x="214" y="378" width="276" height="34" rx="17" fill="#1c243c" stroke="#3a476e"/>
+    <text x="352" y="400" text-anchor="middle" font-size="12" font-weight="700" letter-spacing=".4" fill="#d3dcf0">LINUX · MACOS · WINDOWS</text>
+
+    <rect x="56" y="446" width="520" height="48" rx="12" fill="#0d1222" stroke="#2f3a5c"/>
+    <g font-family="JetBrains Mono, Consolas, monospace" font-size="18">
+      <text x="76" y="476" fill="#74c7ec">$</text>
+      <text x="101" y="476" fill="#e1e8fa">ethyr file open prod:/etc/nginx</text>
+      <path d="M460 460v19" stroke="#f3b659" stroke-width="2"/>
+    </g>
+
+    <text x="652" y="67" font-size="13" font-weight="700" letter-spacing="2" fill="#99a8cc">TERMINAL COMMAND CENTER</text>
+
+    <rect x="652" y="94" width="238" height="188" rx="18" fill="#17233b" stroke="#334c78"/>
+    <rect x="906" y="94" width="238" height="188" rx="18" fill="#2a2433" stroke="#695842"/>
+    <rect x="652" y="302" width="238" height="188" rx="18" fill="#17233b" stroke="#334c78"/>
+    <rect x="906" y="302" width="238" height="188" rx="18" fill="#2a2433" stroke="#695842"/>
+
+    <!-- Icons -->
+    <g fill="none" stroke="#74c7ec" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Hosts / SSH terminal -->
+      <rect x="676" y="122" width="38" height="30" rx="5"/>
+      <path d="M685 133l7 5-7 5m11 0h8"/>
+      <!-- Mini-Editor -->
+      <path d="M678 330h24l10 10v22h-34Z"/>
+      <path d="M685 343h18m-18 8h12"/>
+    </g>
+    <g fill="none" stroke="#f3b659" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Files & SFTP dual-pane -->
+      <rect x="930" y="122" width="38" height="30" rx="5"/>
+      <line x1="949" y1="122" x2="949" y2="152"/>
+      <!-- Git Tower branch -->
+      <circle cx="937" cy="332" r="4.5"/>
+      <circle cx="937" cy="356" r="4.5"/>
+      <circle cx="959" cy="340" r="4.5"/>
+      <path d="M937 337v14m4-11h13"/>
+    </g>
+
+    <text x="676" y="205" font-size="25" font-weight="700" fill="#f1f5ff">Hosts &amp; SSH</text>
+    <text x="930" y="205" font-size="25" font-weight="700" fill="#f1f5ff">Files &amp; SFTP</text>
+    <text x="676" y="413" font-size="25" font-weight="700" fill="#f1f5ff">Mini-Editor</text>
+    <text x="930" y="413" font-size="25" font-weight="700" fill="#f1f5ff">Git Tower</text>
+    <g font-family="JetBrains Mono, Consolas, monospace" font-size="14">
+      <text x="676" y="245" fill="#89dceb">ssh · tailscale · tmux</text>
+      <text x="930" y="245" fill="#f9d28c">dual-pane · rsync</text>
+      <text x="676" y="453" fill="#89dceb">syntax · lint · diff</text>
+      <text x="930" y="453" fill="#f9d28c">graph · wt · checkpoints</text>
+    </g>
+  </g>
+</svg>

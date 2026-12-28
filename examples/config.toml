@@ -1,0 +1,66 @@
+# Example ethyr configuration file
+#
+# Copy to ~/.config/ethyr/config.toml (Linux/macOS) or
+# %APPDATA%\ethyr\config.toml (Windows), or run `ethyr setup config init`.
+#
+# You can also edit every option and keybinding interactively inside ethyr
+# by pressing `,` (Settings & Keybindings), or validate this file with:
+#   ethyr setup config validate
+
+[general]
+# Themes: catppuccin | tokyo-night | gruvbox | nord | dracula | catppuccin-latte | ansi
+# Aliases: light -> catppuccin-latte, terminal -> ansi
+theme = "catppuccin"
+# External editor invoked by 'E' (falls back to $VISUAL -> $EDITOR -> vi / notepad)
+editor = "nvim"
+confirm_quit = false
+
+[hosts]
+# Sort order: alias | recent | latency
+sort = "recent"
+# Grouping mode: logical | hostname | auto | none
+group_by = "logical"
+hide_git = false
+show_inspector = true
+auto_ping = false
+
+[ssh]
+# OpenSSH StrictHostKeyChecking policy: accept-new | ask
+host_key_policy = "accept-new"
+# Dual-route preference when a host exists in ~/.ssh/config and Tailscale:
+# lan-first | ts-first | config | tailscale
+route = "lan-first"
+default_session = "main"
+# false: hand off via exec(2) on Unix (zero resident RAM); true: return to TUI after exit
+return_to_tui = false
+
+[tailscale]
+enabled = true
+show_offline = true
+
+[sftp]
+show_hidden = false
+# true: open [2] Files in local <-> local dual-pane mode by default
+local_dual_pane = false
+preserve_permissions = true
+preserve_timestamps = true
+confirm_overwrite = true
+# default_local_dir = "~/projects"
+interactive_auth = true
+control_persist_seconds = 300
+
+[security]
+# Require typing the host alias before destructive actions on tagged hosts
+prod_guard = true
+protected_tags = ["prod", "production", "critical"]
+
+[history]
+enabled = true
+max_entries = 500
+
+[keybindings.global]
+command_palette = "ctrl+p"
+history = "ctrl+r"
+config = ","
+# Example custom override (uncomment to rebind):
+# theme = "f8"

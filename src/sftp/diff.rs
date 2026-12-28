@@ -55,6 +55,9 @@ pub struct FileDiffState {
     pub side_by_side: bool,
     pub compact_context: bool,
     pub scroll: usize,
+    compact_unified: Vec<DiffRow>,
+    full_sbs: Vec<SideBySideRow>,
+    compact_sbs: Vec<SideBySideRow>,
 }
 
 impl FileDiffState {
@@ -70,6 +73,22 @@ impl FileDiffState {
             .iter()
             .filter(|r| matches!(r, DiffRow::Delete { .. }))
             .count();
+        let identical = added == 0 && removed == 0;
+        let compact_unified = if identical {
+            Vec::new()
+        } else {
+            build_compact_unified(&rows)
+        };
+        let full_sbs = if identical {
+            Vec::new()
+        } else {
+            build_side_by_side(&rows)
+        };
+        let compact_sbs = if identical {
+            Vec::new()
+        } else {
+            build_side_by_side(&compact_unified)
+        };
         Self {
             left_label,
             right_label,
@@ -79,6 +98,9 @@ impl FileDiffState {
             side_by_side: false,
             compact_context: true,
             scroll: 0,
+            compact_unified,
+            full_sbs,
+            compact_sbs,
         }
     }
 
@@ -86,114 +108,24 @@ impl FileDiffState {
         self.added == 0 && self.removed == 0
     }
 
-    /// Rows currently displayed in unified mode (respects `compact_context`).
-    pub fn visible_unified_rows(&self) -> Vec<DiffRow> {
+    /// Rows currently displayed in unified mode (respects `compact_context`, zero-copy).
+    pub fn visible_unified_rows(&self) -> &[DiffRow] {
         if !self.compact_context || self.is_identical() {
-            return self.rows.clone();
+            &self.rows
+        } else {
+            &self.compact_unified
         }
-        let n = self.rows.len();
-        let mut keep = vec![false; n];
-        for (i, row) in self.rows.iter().enumerate() {
-            if matches!(row, DiffRow::Delete { .. } | DiffRow::Insert { .. }) {
-                let start = i.saturating_sub(CONTEXT_LINES);
-                let end = (i + CONTEXT_LINES + 1).min(n);
-                for slot in &mut keep[start..end] {
-                    *slot = true;
-                }
-            }
-        }
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < n {
-            if keep[i] {
-                out.push(self.rows[i].clone());
-                i += 1;
-            } else {
-                let start = i;
-                while i < n && !keep[i] {
-                    i += 1;
-                }
-                out.push(DiffRow::HunkGap { skipped: i - start });
-            }
-        }
-        out
     }
 
-    /// Rows currently displayed in side-by-side mode (pairs contiguous Delete + Insert blocks).
-    pub fn visible_side_by_side_rows(&self) -> Vec<SideBySideRow> {
-        let unified = self.visible_unified_rows();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < unified.len() {
-            match &unified[i] {
-                DiffRow::HunkGap { skipped } => {
-                    out.push(SideBySideRow {
-                        left_no: None,
-                        left_text: String::new(),
-                        left_kind: SideKind::Empty,
-                        right_no: None,
-                        right_text: String::new(),
-                        right_kind: SideKind::Empty,
-                        gap_skipped: Some(*skipped),
-                    });
-                    i += 1;
-                }
-                DiffRow::Equal {
-                    left_no,
-                    right_no,
-                    text,
-                } => {
-                    out.push(SideBySideRow {
-                        left_no: Some(*left_no),
-                        left_text: text.clone(),
-                        left_kind: SideKind::Equal,
-                        right_no: Some(*right_no),
-                        right_text: text.clone(),
-                        right_kind: SideKind::Equal,
-                        gap_skipped: None,
-                    });
-                    i += 1;
-                }
-                DiffRow::Delete { .. } | DiffRow::Insert { .. } => {
-                    let mut dels: Vec<(usize, String)> = Vec::new();
-                    let mut ins: Vec<(usize, String)> = Vec::new();
-                    while i < unified.len() {
-                        match &unified[i] {
-                            DiffRow::Delete { left_no, text } => {
-                                dels.push((*left_no, text.clone()));
-                                i += 1;
-                            }
-                            DiffRow::Insert { right_no, text } => {
-                                ins.push((*right_no, text.clone()));
-                                i += 1;
-                            }
-                            _ => break,
-                        }
-                    }
-                    let count = dels.len().max(ins.len());
-                    for k in 0..count {
-                        let (lno, ltxt, lkind) = match dels.get(k) {
-                            Some((n, t)) => (Some(*n), t.clone(), SideKind::Delete),
-                            None => (None, String::new(), SideKind::Empty),
-                        };
-                        let (rno, rtxt, rkind) = match ins.get(k) {
-                            Some((n, t)) => (Some(*n), t.clone(), SideKind::Insert),
-                            None => (None, String::new(), SideKind::Empty),
-                        };
-                        out.push(SideBySideRow {
-                            left_no: lno,
-                            left_text: ltxt,
-                            left_kind: lkind,
-                            right_no: rno,
-                            right_text: rtxt,
-                            right_kind: rkind,
-                            gap_skipped: None,
-                        });
-                    }
-                }
-            }
+    /// Rows currently displayed in side-by-side mode (pairs contiguous Delete + Insert blocks, zero-copy).
+    pub fn visible_side_by_side_rows(&self) -> &[SideBySideRow] {
+        if self.is_identical() {
+            &[]
+        } else if self.compact_context {
+            &self.compact_sbs
+        } else {
+            &self.full_sbs
         }
-        out
     }
 
     pub fn display_len(&self) -> usize {
@@ -252,6 +184,110 @@ impl FileDiffState {
             self.scroll = last;
         }
     }
+}
+
+fn build_compact_unified(rows: &[DiffRow]) -> Vec<DiffRow> {
+    let n = rows.len();
+    let mut keep = vec![false; n];
+    for (i, row) in rows.iter().enumerate() {
+        if matches!(row, DiffRow::Delete { .. } | DiffRow::Insert { .. }) {
+            let start = i.saturating_sub(CONTEXT_LINES);
+            let end = (i + CONTEXT_LINES + 1).min(n);
+            for slot in &mut keep[start..end] {
+                *slot = true;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if keep[i] {
+            out.push(rows[i].clone());
+            i += 1;
+        } else {
+            let start = i;
+            while i < n && !keep[i] {
+                i += 1;
+            }
+            out.push(DiffRow::HunkGap { skipped: i - start });
+        }
+    }
+    out
+}
+
+fn build_side_by_side(unified: &[DiffRow]) -> Vec<SideBySideRow> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < unified.len() {
+        match &unified[i] {
+            DiffRow::HunkGap { skipped } => {
+                out.push(SideBySideRow {
+                    left_no: None,
+                    left_text: String::new(),
+                    left_kind: SideKind::Empty,
+                    right_no: None,
+                    right_text: String::new(),
+                    right_kind: SideKind::Empty,
+                    gap_skipped: Some(*skipped),
+                });
+                i += 1;
+            }
+            DiffRow::Equal {
+                left_no,
+                right_no,
+                text,
+            } => {
+                out.push(SideBySideRow {
+                    left_no: Some(*left_no),
+                    left_text: text.clone(),
+                    left_kind: SideKind::Equal,
+                    right_no: Some(*right_no),
+                    right_text: text.clone(),
+                    right_kind: SideKind::Equal,
+                    gap_skipped: None,
+                });
+                i += 1;
+            }
+            DiffRow::Delete { .. } | DiffRow::Insert { .. } => {
+                let mut dels: Vec<(usize, String)> = Vec::new();
+                let mut ins: Vec<(usize, String)> = Vec::new();
+                while i < unified.len() {
+                    match &unified[i] {
+                        DiffRow::Delete { left_no, text } => {
+                            dels.push((*left_no, text.clone()));
+                            i += 1;
+                        }
+                        DiffRow::Insert { right_no, text } => {
+                            ins.push((*right_no, text.clone()));
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                let count = dels.len().max(ins.len());
+                for k in 0..count {
+                    let (lno, ltxt, lkind) = match dels.get(k) {
+                        Some((n, t)) => (Some(*n), t.clone(), SideKind::Delete),
+                        None => (None, String::new(), SideKind::Empty),
+                    };
+                    let (rno, rtxt, rkind) = match ins.get(k) {
+                        Some((n, t)) => (Some(*n), t.clone(), SideKind::Insert),
+                        None => (None, String::new(), SideKind::Empty),
+                    };
+                    out.push(SideBySideRow {
+                        left_no: lno,
+                        left_text: ltxt,
+                        left_kind: lkind,
+                        right_no: rno,
+                        right_text: rtxt,
+                        right_kind: rkind,
+                        gap_skipped: None,
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 fn line_hash(s: &str) -> u64 {

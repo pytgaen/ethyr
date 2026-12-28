@@ -836,3 +836,158 @@ fn remote_and_local_temp_paths_live_in_destination_parent_dir() {
     assert!(rp.starts_with("/srv/app/.ethyr-ul-config.yaml-"));
     assert!(rp.ends_with(".tmp"));
 }
+
+#[tokio::test]
+async fn download_refuses_path_traversal_entry_names() {
+    let b = Bench::new().await;
+    fs::write(b.remote.join("secret.txt"), "top-secret").unwrap();
+
+    for bad_name in [
+        "../escaped.txt",
+        "../../etc/passwd",
+        "/tmp/ethyr-absolute-escape.txt",
+        "sub/nested.txt",
+        "sub\\nested.txt",
+        "..",
+        ".",
+        "",
+    ] {
+        let evil = FileEntry {
+            name: bad_name.to_string(),
+            path: b.rpath("secret.txt"),
+            is_dir: false,
+            is_symlink: false,
+            is_parent: false,
+            size: 10,
+            modified: None,
+            mode: 0o644,
+            permissions: "-rw-r--r--".into(),
+        };
+        let ctx = TransferBatch::new(TransferDirection::Download, Arc::default(), |_| {});
+        let res = b.client.download(&[evil], &b.local, &ctx).await;
+        assert!(
+            res.is_err(),
+            "expected path traversal '{bad_name}' to be rejected"
+        );
+    }
+    assert!(
+        !b.local.parent().unwrap().join("escaped.txt").exists(),
+        "must not write outside local_dir"
+    );
+}
+
+#[tokio::test]
+async fn remote_to_remote_copy_and_move_same_and_cross_host_and_rename_no_overwrite() {
+    let a = Bench::new().await;
+    let b = Bench::new().await;
+
+    // 1) R2: remote rename refuses to overwrite an existing destination file.
+    fs::write(a.remote.join("src.txt"), "source-content").unwrap();
+    fs::write(a.remote.join("dst.txt"), "precious-content").unwrap();
+    let err = a
+        .client
+        .rename(&a.rpath("src.txt"), &a.rpath("dst.txt"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert_eq!(
+        fs::read_to_string(a.remote.join("dst.txt")).unwrap(),
+        "precious-content"
+    );
+
+    // 2) Same-host Remote A <-> Remote A: Copy directory + fast atomic Move file.
+    fs::create_dir_all(a.remote.join("dir1/nested")).unwrap();
+    fs::create_dir_all(a.remote.join("dir2")).unwrap();
+    fs::write(a.remote.join("dir1/nested/app.conf"), "port=8080\n").unwrap();
+    fs::write(a.remote.join("dir1/moveme.txt"), "move-payload").unwrap();
+
+    let dir_entry = FileEntry {
+        name: "nested".into(),
+        path: a.rpath("dir1/nested"),
+        is_dir: true,
+        is_symlink: false,
+        is_parent: false,
+        size: 0,
+        modified: None,
+        mode: 0o755,
+        permissions: "drwxr-xr-x".into(),
+    };
+    let copy_ctx = TransferBatch::new(TransferDirection::RemoteLeftToRight, Arc::default(), |_| {});
+    RemoteSftpClient::transfer_remote_to_remote(
+        &a.client,
+        &a.client,
+        &[dir_entry],
+        &a.rpath("dir2"),
+        false,
+        &copy_ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(a.remote.join("dir2/nested/app.conf")).unwrap(),
+        "port=8080\n"
+    );
+    assert!(a.remote.join("dir1/nested/app.conf").exists());
+
+    let move_entry = FileEntry {
+        name: "moveme.txt".into(),
+        path: a.rpath("dir1/moveme.txt"),
+        is_dir: false,
+        is_symlink: false,
+        is_parent: false,
+        size: 12,
+        modified: None,
+        mode: 0o644,
+        permissions: "-rw-r--r--".into(),
+    };
+    let move_ctx = TransferBatch::new(TransferDirection::RemoteLeftToRight, Arc::default(), |_| {});
+    RemoteSftpClient::transfer_remote_to_remote(
+        &a.client,
+        &a.client,
+        &[move_entry],
+        &a.rpath("dir2"),
+        true,
+        &move_ctx,
+    )
+    .await
+    .unwrap();
+    assert!(!a.remote.join("dir1/moveme.txt").exists());
+    assert_eq!(
+        fs::read_to_string(a.remote.join("dir2/moveme.txt")).unwrap(),
+        "move-payload"
+    );
+
+    // 3) Cross-host Remote A -> Remote B: Move directory tree server-to-server.
+    fs::create_dir_all(b.remote.join("incoming")).unwrap();
+    let cross_entry = FileEntry {
+        name: "nested".into(),
+        path: a.rpath("dir2/nested"),
+        is_dir: true,
+        is_symlink: false,
+        is_parent: false,
+        size: 0,
+        modified: None,
+        mode: 0o755,
+        permissions: "drwxr-xr-x".into(),
+    };
+    let cross_ctx =
+        TransferBatch::new(TransferDirection::RemoteLeftToRight, Arc::default(), |_| {});
+    RemoteSftpClient::transfer_remote_to_remote(
+        &a.client,
+        &b.client,
+        &[cross_entry],
+        &b.rpath("incoming"),
+        true,
+        &cross_ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(b.remote.join("incoming/nested/app.conf")).unwrap(),
+        "port=8080\n"
+    );
+    assert!(
+        !a.remote.join("dir2/nested").exists(),
+        "source directory on host A must be removed after cross-host move"
+    );
+}

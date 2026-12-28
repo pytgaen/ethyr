@@ -5,6 +5,7 @@ pub enum ShellKind {
     Bash,
     Zsh,
     Fish,
+    Powershell,
 }
 
 /// Generate a self-contained shell completion script with dynamic host & tag lookup
@@ -14,6 +15,7 @@ pub fn generate_completion(shell: ShellKind) -> &'static str {
         ShellKind::Bash => BASH_COMPLETION,
         ShellKind::Zsh => ZSH_COMPLETION,
         ShellKind::Fish => FISH_COMPLETION,
+        ShellKind::Powershell => POWERSHELL_COMPLETION,
     }
 }
 
@@ -25,7 +27,7 @@ _ethyr_completions() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     local subcommands="ssh run host file session setup doctor help"
-    local global_opts="-F --config --route --host-key --theme -h --help -V --version"
+    local global_opts="-F --config --route --host-key --theme --print-dir -h --help -V --version"
 
     # Collect positional command path before COMP_CWORD, skipping option values
     local -a pos=()
@@ -43,7 +45,7 @@ _ethyr_completions() {
             continue
         fi
         case "$w" in
-            -F|--config|--route|--host-key|--theme|--tag|-l|--user|-s|--session|-c|--cmd|--timeout)
+            -F|--config|--route|--host-key|--theme|--print-dir|--tag|-l|--user|-s|--session|-c|--cmd|--timeout)
                 skip_next=1
                 continue
                 ;;
@@ -77,12 +79,16 @@ _ethyr_completions() {
             return 0
             ;;
         --theme)
-            COMPREPLY=( $(compgen -W "catppuccin tokyo-night gruvbox nord dracula" -- "$cur") )
+            COMPREPLY=( $(compgen -W "catppuccin tokyo-night gruvbox nord dracula catppuccin-latte ansi" -- "$cur") )
+            return 0
+            ;;
+        --print-dir)
+            COMPREPLY=( $(compgen -f -- "$cur") )
             return 0
             ;;
         --tag)
             local tags
-            tags="$(ethyr host tags 2>/dev/null)"
+            tags="$(ethyr host tags --no-tailscale 2>/dev/null)"
             COMPREPLY=( $(compgen -W "$tags" -- "$cur") )
             return 0
             ;;
@@ -106,7 +112,7 @@ _ethyr_completions() {
                 COMPREPLY=( $(compgen -W "-l --user $global_opts" -- "$cur") )
             else
                 local hosts
-                hosts="$(ethyr host ls --names 2>/dev/null)"
+                hosts="$(ethyr host ls --names --no-tailscale 2>/dev/null)"
                 COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
             fi
             return 0
@@ -116,7 +122,7 @@ _ethyr_completions() {
                 COMPREPLY=( $(compgen -W "--tag -c --cmd -l --user --json $global_opts" -- "$cur") )
             else
                 local hosts
-                hosts="$(ethyr host ls --names 2>/dev/null)"
+                hosts="$(ethyr host ls --names --no-tailscale 2>/dev/null)"
                 COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
             fi
             return 0
@@ -138,7 +144,7 @@ _ethyr_completions() {
                         COMPREPLY=( $(compgen -W "--tag --names --no-tailscale --json $global_opts" -- "$cur") )
                     else
                         local hosts
-                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        hosts="$(ethyr host ls --names --no-tailscale 2>/dev/null)"
                         COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
                     fi
                     ;;
@@ -152,7 +158,7 @@ _ethyr_completions() {
                         COMPREPLY=( $(compgen -W "--tag -i --interactive --accept-new --only-issues --include-git --timeout -l --user --json $global_opts" -- "$cur") )
                     else
                         local hosts
-                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        hosts="$(ethyr host ls --names --no-tailscale 2>/dev/null)"
                         COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
                     fi
                     ;;
@@ -170,7 +176,7 @@ _ethyr_completions() {
                         COMPREPLY=( $(compgen -W "-l --user $global_opts" -- "$cur") )
                     else
                         local hosts files
-                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        hosts="$(ethyr host ls --names --no-tailscale 2>/dev/null)"
                         files="$(compgen -f -- "$cur")"
                         COMPREPLY=( $(compgen -W "$hosts" -- "$cur") $files )
                     fi
@@ -189,7 +195,7 @@ _ethyr_completions() {
                         COMPREPLY=( $(compgen -W "-l --user -s --session -w --window --split $global_opts" -- "$cur") )
                     else
                         local hosts
-                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        hosts="$(ethyr host ls --names --no-tailscale 2>/dev/null)"
                         COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
                     fi
                     ;;
@@ -198,7 +204,7 @@ _ethyr_completions() {
                         COMPREPLY=( $(compgen -W "-l --user $global_opts" -- "$cur") )
                     else
                         local hosts
-                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        hosts="$(ethyr host ls --names --no-tailscale 2>/dev/null)"
                         COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
                     fi
                     ;;
@@ -207,7 +213,7 @@ _ethyr_completions() {
                         COMPREPLY=( $(compgen -W "--tag -l --user -s --session --no-sync $global_opts" -- "$cur") )
                     else
                         local hosts
-                        hosts="$(ethyr host ls --names 2>/dev/null)"
+                        hosts="$(ethyr host ls --names --no-tailscale 2>/dev/null)"
                         COMPREPLY=( $(compgen -W "$hosts" -- "$cur") )
                     fi
                     ;;
@@ -224,7 +230,7 @@ _ethyr_completions() {
                     COMPREPLY=( $(compgen -W "init edit show validate" -- "$cur") )
                     ;;
                 shell|completion)
-                    COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") )
                     ;;
             esac
             return 0
@@ -240,13 +246,13 @@ const ZSH_COMPLETION: &str = r#"#compdef ethyr
 
 _ethyr_hosts() {
     local -a hosts
-    hosts=(${(f)"$(ethyr host ls --names 2>/dev/null)"})
+    hosts=(${(f)"$(ethyr host ls --names --no-tailscale 2>/dev/null)"})
     _describe -t hosts 'ssh/tailscale host' hosts
 }
 
 _ethyr_tags() {
     local -a tags
-    tags=(${(f)"$(ethyr host tags 2>/dev/null)"})
+    tags=(${(f)"$(ethyr host tags --no-tailscale 2>/dev/null)"})
     _describe -t tags 'host tag' tags
 }
 
@@ -269,7 +275,8 @@ _ethyr() {
         '(-F --config)'{-F,--config}'[Alternate OpenSSH config file]:file:_files'
         '--route[Routing policy]:policy:(lan-first ts-first config tailscale)'
         '--host-key[StrictHostKeyChecking policy]:policy:(accept-new ask)'
-        '--theme[TUI color theme]:theme:(catppuccin tokyo-night gruvbox nord dracula)'
+        '--theme[TUI color theme]:theme:(catppuccin tokyo-night gruvbox nord dracula catppuccin-latte ansi)'
+        '--print-dir[Write active local directory on exit]:file:_files'
     )
 
     _arguments -C \
@@ -435,7 +442,7 @@ _ethyr() {
                                     _arguments '1:action:(init edit show validate)'
                                     ;;
                                 shell|completion)
-                                    _arguments '1:shell:(bash zsh fish)'
+                                    _arguments '1:shell:(bash zsh fish powershell)'
                                     ;;
                             esac
                             ;;
@@ -453,11 +460,11 @@ const FISH_COMPLETION: &str = r#"# ethyr dynamic completion for fish
 # Install: ethyr setup completion fish | source
 
 function __ethyr_hosts
-    ethyr host ls --names 2>/dev/null
+    ethyr host ls --names --no-tailscale 2>/dev/null
 end
 
 function __ethyr_tags
-    ethyr host tags 2>/dev/null
+    ethyr host tags --no-tailscale 2>/dev/null
 end
 
 function __ethyr_pos_args
@@ -472,7 +479,7 @@ function __ethyr_pos_args
             continue
         end
         switch $w
-            case -F --config --route --host-key --theme --tag -l --user -s --session -c --cmd --timeout
+            case -F --config --route --host-key --theme --print-dir --tag -l --user -s --session -c --cmd --timeout
                 set skip 1
             case '-*'
                 continue
@@ -533,7 +540,8 @@ complete -c ethyr -n __ethyr_at_root -a doctor -d 'Diagnose local environment, c
 complete -c ethyr -s F -l config -rF -d 'Alternate OpenSSH config file'
 complete -c ethyr -l route -xa 'lan-first ts-first config tailscale' -d 'Routing policy'
 complete -c ethyr -l host-key -xa 'accept-new ask' -d 'StrictHostKeyChecking policy'
-complete -c ethyr -l theme -xa 'catppuccin tokyo-night gruvbox nord dracula' -d 'TUI color theme'
+complete -c ethyr -l theme -xa 'catppuccin tokyo-night gruvbox nord dracula catppuccin-latte ansi' -d 'TUI color theme'
+complete -c ethyr -l print-dir -rF -d 'Write active local directory on exit'
 
 # Level 2 subcommands
 complete -c ethyr -n '__ethyr_at_sub1 host' -a ls -d 'List SSH config & Tailscale hosts'
@@ -607,8 +615,94 @@ complete -c ethyr -n '__ethyr_in_sub2 session cluster' -l no-sync -d 'Disable sy
 # setup config | shell | completion
 complete -c ethyr -n '__ethyr_at_sub1 setup' -a shell -d 'Print the shell setup (completion and ety)'
 complete -c ethyr -n '__ethyr_in_sub2 setup config' -a 'init edit show validate' -d 'Config action'
-complete -c ethyr -n '__ethyr_in_sub2 setup completion' -a 'bash zsh fish' -d 'Target shell'
-complete -c ethyr -n '__ethyr_in_sub2 setup shell' -a 'bash zsh fish' -d 'Target shell'
+complete -c ethyr -n '__ethyr_in_sub2 setup completion' -a 'bash zsh fish powershell' -d 'Target shell'
+complete -c ethyr -n '__ethyr_in_sub2 setup shell' -a 'bash zsh fish powershell' -d 'Target shell'
+"#;
+
+const POWERSHELL_COMPLETION: &str = r#"# ethyr dynamic completion for PowerShell
+# Install ($PROFILE): ethyr setup completion powershell | Out-String | Invoke-Expression
+$__ethyrCompleter = {
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    $tokens = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
+    $subcommands = @('ssh', 'run', 'host', 'file', 'session', 'setup', 'doctor', 'help')
+    $globalOpts = @('-F', '--config', '--route', '--host-key', '--theme', '--print-dir', '-h', '--help', '-V', '--version')
+    $valueOpts = @('-F', '--config', '--route', '--host-key', '--theme', '--print-dir', '--tag', '-l', '--user', '-s', '--session', '-c', '--cmd', '--timeout')
+
+    $prev = if ($tokens.Count -ge 2 -and [string]::IsNullOrEmpty($wordToComplete)) {
+        $tokens[$tokens.Count - 1]
+    } elseif ($tokens.Count -ge 3) {
+        $tokens[$tokens.Count - 2]
+    } else {
+        ''
+    }
+
+    $candidates = switch ($prev) {
+        '--route' { @('lan-first', 'ts-first', 'config', 'tailscale') }
+        '--host-key' { @('accept-new', 'ask') }
+        '--theme' { @('catppuccin', 'tokyo-night', 'gruvbox', 'nord', 'dracula', 'catppuccin-latte', 'ansi') }
+        '--tag' { @(ethyr host tags --no-tailscale 2>$null) }
+        default { $null }
+    }
+
+    if ($null -eq $candidates) {
+        $pos = New-Object System.Collections.Generic.List[string]
+        $skip = $false
+        $limit = if ([string]::IsNullOrEmpty($wordToComplete)) { $tokens.Count } else { $tokens.Count - 1 }
+        for ($i = 1; $i -lt $limit; $i++) {
+            $w = $tokens[$i]
+            if ($w -eq '--') { return }
+            if ($skip) { $skip = $false; continue }
+            if ($valueOpts -contains $w) { $skip = $true; continue }
+            if ($w.StartsWith('-')) { continue }
+            $pos.Add($w)
+        }
+
+        $cmd1 = if ($pos.Count -ge 1) { $pos[0] } else { '' }
+        $cmd2 = if ($pos.Count -ge 2) { $pos[1] } else { '' }
+
+        $candidates = if ([string]::IsNullOrEmpty($cmd1)) {
+            if ($wordToComplete.StartsWith('-')) { $globalOpts } else { $subcommands }
+        } else {
+            switch ($cmd1) {
+                'ssh' { if ($wordToComplete.StartsWith('-')) { @('-l', '--user') + $globalOpts } else { @(ethyr host ls --names --no-tailscale 2>$null) } }
+                'run' { if ($wordToComplete.StartsWith('-')) { @('--tag', '-c', '--cmd', '-l', '--user', '--json') + $globalOpts } else { @(ethyr host ls --names --no-tailscale 2>$null) } }
+                'doctor' { @('--json') + $globalOpts }
+                'host' {
+                    if ([string]::IsNullOrEmpty($cmd2)) { @('ls', 'tags', 'validate') }
+                    elseif ($cmd2 -eq 'ls') { if ($wordToComplete.StartsWith('-')) { @('--tag', '--names', '--no-tailscale', '--json') + $globalOpts } else { @(ethyr host ls --names --no-tailscale 2>$null) } }
+                    elseif ($cmd2 -eq 'tags') { @('--no-tailscale', '--json') + $globalOpts }
+                    elseif ($cmd2 -eq 'validate') { if ($wordToComplete.StartsWith('-')) { @('--tag', '-i', '--interactive', '--accept-new', '--only-issues', '--include-git', '--timeout', '-l', '--user', '--json') + $globalOpts } else { @(ethyr host ls --names --no-tailscale 2>$null) } }
+                    else { @() }
+                }
+                'file' {
+                    if ([string]::IsNullOrEmpty($cmd2)) { @('open', 'edit') }
+                    elseif ($wordToComplete.StartsWith('-')) { @('-l', '--user') + $globalOpts }
+                    else { @(ethyr host ls --names --no-tailscale 2>$null) }
+                }
+                'session' {
+                    if ([string]::IsNullOrEmpty($cmd2)) { @('attach', 'ls', 'cluster') }
+                    elseif ($cmd2 -eq 'attach') { if ($wordToComplete.StartsWith('-')) { @('-l', '--user', '-s', '--session', '-w', '--window', '--split') + $globalOpts } else { @(ethyr host ls --names --no-tailscale 2>$null) } }
+                    elseif ($cmd2 -eq 'ls') { if ($wordToComplete.StartsWith('-')) { @('-l', '--user') + $globalOpts } else { @(ethyr host ls --names --no-tailscale 2>$null) } }
+                    elseif ($cmd2 -eq 'cluster') { if ($wordToComplete.StartsWith('-')) { @('--tag', '-l', '--user', '-s', '--session', '--no-sync') + $globalOpts } else { @(ethyr host ls --names --no-tailscale 2>$null) } }
+                    else { @() }
+                }
+                'setup' {
+                    if ([string]::IsNullOrEmpty($cmd2)) { @('config', 'shell', 'completion') }
+                    elseif ($cmd2 -eq 'config') { @('init', 'edit', 'show', 'validate') }
+                    elseif ($cmd2 -eq 'shell' -or $cmd2 -eq 'completion') { @('bash', 'zsh', 'fish', 'powershell') }
+                    else { @() }
+                }
+                default { @() }
+            }
+        }
+    }
+
+    $candidates | Where-Object { $_ -and $_.StartsWith($wordToComplete) } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+}
+Register-ArgumentCompleter -Native -CommandName ethyr -ScriptBlock $__ethyrCompleter
 "#;
 
 /// Everything a shell profile needs: the completion script, and `ety`, a short name for ethyr that
@@ -622,6 +716,7 @@ pub fn generate_shell_setup(shell: ShellKind) -> String {
             ZSH_ETY,
         ),
         ShellKind::Fish => ("", FISH_ETY),
+        ShellKind::Powershell => ("", POWERSHELL_ETY),
     };
     format!("{before}{}\n{ety}", generate_completion(shell))
 }
@@ -686,6 +781,39 @@ if not type -q ety; or functions ety 2>/dev/null | string match -q '*ethyr*'
 end
 "#;
 
+const POWERSHELL_ETY: &str = r#"# `ety` is ethyr, and Alt+Enter in Files leaves the shell in the directory shown.
+# Install ($PROFILE): ethyr setup shell powershell | Out-String | Invoke-Expression
+# An `ety` of your own is left alone.
+$__ety = Get-Command ety -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $__ety -or "$($__ety.Definition)" -match 'ethyr') {
+    function ety {
+        # PowerShell drops the `--` of `ety run HOST -- COMMAND`: put it back.
+        $words = $args
+        $line = $MyInvocation.Line.Substring($MyInvocation.OffsetInLine - 1)
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($line, [ref]$null, [ref]$null)
+        $call = $ast.Find({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true)
+        $typed = @($call.CommandElements | ForEach-Object { $_.Extent.Text })
+        $dashes = [array]::IndexOf($typed, '--')
+        if ($dashes -ge 0) {
+            $words = [System.Collections.ArrayList]@($args)
+            $words.Insert([Math]::Max(0, $words.Count - ($typed.Count - $dashes - 1)), '--')
+            $words = $words.ToArray()
+        }
+        $tmp = [System.IO.Path]::GetTempFileName()
+        try {
+            & ethyr --print-dir $tmp @words
+            $dir = "$(Get-Content -LiteralPath $tmp -Raw -ErrorAction SilentlyContinue)".Trim()
+            if ($dir -and (Test-Path -LiteralPath $dir -PathType Container)) {
+                Set-Location -LiteralPath $dir
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Register-ArgumentCompleter -Native -CommandName ety -ScriptBlock $__ethyrCompleter
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,6 +824,10 @@ mod tests {
             (ShellKind::Bash, "complete -F _ethyr_completions ety"),
             (ShellKind::Zsh, "compdef _ethyr ety"),
             (ShellKind::Fish, "function ety --wraps ethyr"),
+            (
+                ShellKind::Powershell,
+                "-CommandName ety -ScriptBlock $__ethyrCompleter",
+            ),
         ] {
             let script = generate_shell_setup(shell);
             assert!(script.contains(generate_completion(shell)));
@@ -707,10 +839,18 @@ mod tests {
 
     #[test]
     fn generates_dynamic_completions_for_all_shells() {
-        for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
+        for shell in [
+            ShellKind::Bash,
+            ShellKind::Zsh,
+            ShellKind::Fish,
+            ShellKind::Powershell,
+        ] {
             let script = generate_completion(shell);
-            assert!(script.contains("ethyr host ls --names"));
-            assert!(script.contains("ethyr host tags"));
+            assert!(script.contains("ethyr host ls --names --no-tailscale"));
+            assert!(script.contains("ethyr host tags --no-tailscale"));
+            assert!(script.contains("--print-dir"));
+            assert!(script.contains("catppuccin-latte"));
+            assert!(script.contains("ansi"));
             assert!(script.contains("ethyr setup completion"));
             assert!(script.contains("doctor"));
             assert!(script.contains("session"));

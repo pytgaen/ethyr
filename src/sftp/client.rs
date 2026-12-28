@@ -238,6 +238,7 @@ pub struct RemoteSftpClient {
 
 struct Origin {
     config_path: Option<PathBuf>,
+    target: crate::ssh::route::SshTarget,
     host_key_policy: HostKeyPolicy,
     control_path: Option<PathBuf>,
 }
@@ -261,7 +262,7 @@ impl LinkMonitor {
             None => String::new(),
         };
         format!(
-            "Connection to '{}' lost{reason} — press 'r' in Files to reconnect",
+            "Connection to '{}' lost{reason} — press F5 in Files to reconnect",
             self.alias
         )
     }
@@ -328,6 +329,13 @@ impl TransferBatch {
     pub fn with_preserve(mut self, preserve: PreserveAttrs) -> Self {
         self.preserve = preserve;
         self
+    }
+
+    fn is_multi_file(&self) -> bool {
+        !matches!(
+            self.size.get(),
+            Some(TransferSize::Known(FileTotal { files: 1, .. }))
+        )
     }
 
     fn copied(&self) -> FileTotal {
@@ -400,20 +408,21 @@ impl RemoteSftpClient {
     /// Returns `(client, initial_remote_dir)`.
     pub async fn connect(
         config_path: Option<&Path>,
-        alias: &str,
+        target: &crate::ssh::route::SshTarget,
         host_key_policy: HostKeyPolicy,
     ) -> anyhow::Result<(Self, String)> {
-        Self::connect_with_control_path(config_path, alias, host_key_policy, None).await
+        Self::connect_with_control_path(config_path, target, host_key_policy, None).await
     }
 
     pub async fn connect_with_control_path(
         config_path: Option<&Path>,
-        alias: &str,
+        target: &crate::ssh::route::SshTarget,
         host_key_policy: HostKeyPolicy,
         control_path: Option<&Path>,
     ) -> anyhow::Result<(Self, String)> {
+        let alias = target.dest.as_str();
         let (stream, mut handle) =
-            spawn_sftp_subsystem(config_path, alias, host_key_policy, control_path)?;
+            spawn_sftp_subsystem(config_path, target, host_key_policy, control_path)?;
         let (stream, end) = WatchedStream::new(stream);
 
         // russh-sftp keeps waiting for a reply after the stream is closed, so watch `ssh` itself:
@@ -466,6 +475,7 @@ impl RemoteSftpClient {
             _transport: Some(Arc::new(handle)),
             origin: Some(Arc::new(Origin {
                 config_path: config_path.map(Path::to_path_buf),
+                target: target.clone(),
                 host_key_policy,
                 control_path: control_path.map(Path::to_path_buf),
             })),
@@ -609,6 +619,9 @@ impl RemoteSftpClient {
         let mut entries = Vec::new();
         for item in read_dir {
             let name = item.file_name();
+            if validate_single_entry_name(&name).is_err() {
+                continue;
+            }
             if !show_hidden && name.starts_with('.') {
                 continue;
             }
@@ -1020,7 +1033,8 @@ impl RemoteSftpClient {
         if ctx.cancel.load(Ordering::Relaxed) {
             bail!("Transfer cancelled");
         }
-        let local_dest = local_dir.join(&remote_entry.name);
+        let safe_name = validate_single_entry_name(&remote_entry.name)?;
+        let local_dest = local_dir.join(safe_name);
         let mut walk = TreeWalk::default();
         if remote_entry.is_dir {
             let real = self.real_dir_path(remote_entry, None).await?;
@@ -1116,7 +1130,11 @@ impl RemoteSftpClient {
                 ctx.file_progress(&file_name, transferred, total);
             }
             local_file.flush().await?;
-            local_file.sync_all().await?;
+            // Skip per-file fsync when downloading a directory tree to avoid crippling throughput
+            // on thousands of small files; single-file downloads remain fsynced before rename.
+            if !ctx.is_multi_file() {
+                local_file.sync_all().await?;
+            }
             Ok(())
         }
         .await;
@@ -1189,7 +1207,8 @@ impl RemoteSftpClient {
                 if ctx.cancel.load(Ordering::Relaxed) {
                     bail!("Transfer cancelled");
                 }
-                let local_child = local_dir.join(&entry.name);
+                let safe_name = validate_single_entry_name(&entry.name)?;
+                let local_child = local_dir.join(safe_name);
                 if entry.is_dir {
                     let real = self.real_dir_path(&entry, Some(&real)).await?;
                     self.download_dir_recursive(&entry, real, &local_child, ctx, walk)
@@ -1203,6 +1222,304 @@ impl RemoteSftpClient {
                 && let Ok(copy) = std::fs::File::open(local_dir)
             {
                 keep_local_date(&copy, source.as_ref());
+            }
+            walk.leave();
+            Ok(())
+        })
+    }
+
+    /// Copy or move `entries` directly from `src` remote session to `dst` remote session
+    /// (supports both same-host dual-pane and cross-host A -> B server-to-server transfers).
+    ///
+    /// Returns the list of skipped symlink-loop paths (empty in normal transfers).
+    pub async fn transfer_remote_to_remote(
+        src: &Self,
+        dst: &Self,
+        entries: &[FileEntry],
+        dest_dir: &str,
+        move_items: bool,
+        ctx: &TransferBatch,
+    ) -> anyhow::Result<Vec<String>> {
+        let same_host = src.id == dst.id || (!src.alias.is_empty() && src.alias == dst.alias);
+        let dest_real = if same_host {
+            dst.session.canonicalize(dest_dir).await.ok()
+        } else {
+            None
+        };
+
+        // Measure total size upfront in the background for progress bar accuracy.
+        let src_count = src.clone();
+        let items_for_count = entries.to_vec();
+        let cancel_count = Arc::clone(&ctx.cancel);
+        let total = src_count
+            .remote_entries_total(&items_for_count, &cancel_count)
+            .await;
+        let _ = ctx.size.set(total);
+
+        let mut all_loops = Vec::new();
+        for entry in entries {
+            if ctx.cancel.load(Ordering::Relaxed) {
+                bail!("Transfer cancelled");
+            }
+            let safe_name = validate_single_entry_name(&entry.name)?;
+            let dest_path = join_remote_path(dest_dir, safe_name);
+
+            if same_host {
+                let src_real = src.session.canonicalize(&entry.path).await.ok();
+                if let (Some(sr), Some(dr)) = (&src_real, &dest_real) {
+                    let sr_norm = sr.trim_end_matches('/');
+                    let dr_norm = dr.trim_end_matches('/');
+                    let src_parent = parent_remote_path(sr_norm);
+                    if src_parent == dr_norm {
+                        bail!("Source and destination are the same directory");
+                    }
+                    if entry.is_dir
+                        && (dr_norm == sr_norm || dr_norm.starts_with(&format!("{sr_norm}/")))
+                    {
+                        bail!("Cannot transfer directory '{}' into itself", entry.name);
+                    }
+                }
+            }
+
+            // Fast path: same-session Move into a non-existing target uses atomic SFTP rename.
+            if move_items
+                && src.id == dst.id
+                && remote_lstat(&dst.session, &dest_path).await?.is_none()
+                && dst.session.rename(&entry.path, &dest_path).await.is_ok()
+            {
+                ctx.file_done(entry.size);
+                continue;
+            }
+
+            let mut walk = TreeWalk::default();
+            if entry.is_dir {
+                let real = src.real_dir_path(entry, None).await?;
+                Self::copy_dir_between_remotes(src, dst, entry, real, &dest_path, ctx, &mut walk)
+                    .await?;
+            } else {
+                Self::copy_file_between_remotes(src, dst, &entry.path, &dest_path, ctx).await?;
+            }
+            all_loops.extend(walk.loops);
+
+            if move_items {
+                if ctx.cancel.load(Ordering::Relaxed) {
+                    bail!("Transfer cancelled");
+                }
+                src.remove(&entry.path).await.with_context(|| {
+                    format!(
+                        "Copied '{}', but failed to remove remote source",
+                        entry.name
+                    )
+                })?;
+            }
+        }
+        Ok(all_loops)
+    }
+
+    async fn remote_entries_total(
+        &self,
+        entries: &[FileEntry],
+        cancel: &AtomicBool,
+    ) -> TransferSize {
+        let mut total = FileTotal::default();
+        let mut walk = TreeWalk::default();
+        for entry in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return TransferSize::Unknown;
+            }
+            if entry.is_dir {
+                let Ok(real) = self.real_dir_path(entry, None).await else {
+                    return TransferSize::Unknown;
+                };
+                if self
+                    .measure_remote_dir_recursive(entry, real, &mut total, &mut walk, cancel)
+                    .await
+                    .is_err()
+                {
+                    return TransferSize::Unknown;
+                }
+            } else {
+                let sz = self.remote_file_size(entry).await.unwrap_or(entry.size);
+                total.add(sz);
+            }
+        }
+        TransferSize::Known(total)
+    }
+
+    fn measure_remote_dir_recursive<'a>(
+        &'a self,
+        dir: &'a FileEntry,
+        real: String,
+        total: &'a mut FileTotal,
+        walk: &'a mut TreeWalk,
+        cancel: &'a AtomicBool,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("cancelled");
+            }
+            if !walk.enter(&dir.path, real.clone()) {
+                return Ok(());
+            }
+            let children = self.list_dir_inner(&dir.path, true, SftpSort::Name).await?;
+            for child in children {
+                if child.is_parent {
+                    continue;
+                }
+                if child.is_dir {
+                    let child_real = self.real_dir_path(&child, Some(&real)).await?;
+                    self.measure_remote_dir_recursive(&child, child_real, total, walk, cancel)
+                        .await?;
+                } else {
+                    let sz = self.remote_file_size(&child).await.unwrap_or(child.size);
+                    total.add(sz);
+                }
+            }
+            walk.leave();
+            Ok(())
+        })
+    }
+
+    async fn copy_file_between_remotes(
+        src: &Self,
+        dst: &Self,
+        src_path: &str,
+        dst_path: &str,
+        ctx: &TransferBatch,
+    ) -> anyhow::Result<()> {
+        let meta = src.session.metadata(src_path).await.ok();
+        let total = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let file_name = Path::new(src_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(src_path)
+            .to_string();
+
+        let mut src_file = src
+            .session
+            .open(src_path)
+            .await
+            .with_context(|| format!("Failed to open source remote file '{src_path}'"))?;
+
+        let dest = dst.resolve_dest(dst_path).await?;
+        let new_mode = if ctx.preserve.permissions {
+            meta.as_ref().and_then(|m| m.permissions).unwrap_or(0o666)
+        } else {
+            0o666
+        };
+        let (temp_remote, mut dst_file) = dst
+            .open_staging(&dest, "r2r", new_mode, ctx.preserve.permissions)
+            .await?;
+
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut transferred = 0u64;
+        ctx.file_progress(&file_name, 0, total);
+
+        let written: anyhow::Result<()> = async {
+            loop {
+                if ctx.cancel.load(Ordering::Relaxed) {
+                    bail!("Transfer cancelled");
+                }
+                let n = src_file.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                dst_file.write_all(&buf[..n]).await?;
+                transferred += n as u64;
+                ctx.file_progress(&file_name, transferred, total);
+            }
+            Ok(())
+        }
+        .await;
+        let _ = src_file.close().await;
+
+        dst.commit_staging(
+            &dest,
+            &temp_remote,
+            dst_file,
+            written,
+            ctx.preserve.permissions,
+            None,
+        )
+        .await?;
+
+        if ctx.preserve.timestamps
+            && let Some(m) = &meta
+            && let (Some(atime), Some(mtime)) = (m.atime, m.mtime)
+        {
+            let mut attrs = FileAttributes::empty();
+            attrs.atime = Some(atime);
+            attrs.mtime = Some(mtime);
+            let _ = dst.session.set_metadata(&dest.path, attrs).await;
+        }
+        ctx.file_done(transferred);
+        Ok(())
+    }
+
+    fn copy_dir_between_remotes<'a>(
+        src: &'a Self,
+        dst: &'a Self,
+        src_dir: &'a FileEntry,
+        real: String,
+        dst_dir: &'a str,
+        ctx: &'a TransferBatch,
+        walk: &'a mut TreeWalk,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if ctx.cancel.load(Ordering::Relaxed) {
+                bail!("Transfer cancelled");
+            }
+            if !walk.enter(&src_dir.path, real.clone()) {
+                return Ok(());
+            }
+            let _ = dst.mkdir_inner(dst_dir).await;
+            let src_meta = if ctx.preserve.permissions || ctx.preserve.timestamps {
+                src.session.metadata(&src_dir.path).await.ok()
+            } else {
+                None
+            };
+            let entries = src
+                .list_dir_inner(&src_dir.path, true, SftpSort::Name)
+                .await?;
+            for entry in entries {
+                if entry.is_parent {
+                    continue;
+                }
+                if ctx.cancel.load(Ordering::Relaxed) {
+                    bail!("Transfer cancelled");
+                }
+                let safe_name = validate_single_entry_name(&entry.name)?;
+                let dst_child = join_remote_path(dst_dir, safe_name);
+                if entry.is_dir {
+                    let child_real = src.real_dir_path(&entry, Some(&real)).await?;
+                    Self::copy_dir_between_remotes(
+                        src, dst, &entry, child_real, &dst_child, ctx, walk,
+                    )
+                    .await?;
+                } else {
+                    Self::copy_file_between_remotes(src, dst, &entry.path, &dst_child, ctx).await?;
+                }
+            }
+            if let Some(m) = &src_meta {
+                let mut attrs = FileAttributes::empty();
+                let mut any = false;
+                if ctx.preserve.permissions
+                    && !src_dir.is_symlink
+                    && let Some(perm) = m.permissions
+                {
+                    attrs.permissions = Some(perm & 0o777);
+                    any = true;
+                }
+                if ctx.preserve.timestamps
+                    && let (Some(atime), Some(mtime)) = (m.atime, m.mtime)
+                {
+                    attrs.atime = Some(atime);
+                    attrs.mtime = Some(mtime);
+                    any = true;
+                }
+                if any {
+                    let _ = dst.session.set_metadata(dst_dir, attrs).await;
+                }
             }
             walk.leave();
             Ok(())
@@ -1448,6 +1765,12 @@ impl RemoteSftpClient {
     }
 
     async fn rename_inner(&self, old_path: &str, new_path: &str) -> anyhow::Result<()> {
+        if old_path == new_path {
+            return Ok(());
+        }
+        if remote_lstat(&self.session, new_path).await?.is_some() {
+            bail!("'{new_path}' already exists");
+        }
         self.session
             .rename(old_path, new_path)
             .await
@@ -1602,7 +1925,7 @@ impl RemoteSftpClient {
             Some(origin) if !self.is_connected() => {
                 (reopened, _) = Self::connect_with_control_path(
                     origin.config_path.as_deref(),
-                    &self.alias,
+                    &origin.target,
                     origin.host_key_policy,
                     origin.control_path.as_deref(),
                 )
@@ -1704,7 +2027,7 @@ pub(super) fn compute_speed_eta(
 /// Compute remote directory sizes via a single lightweight SSH `du` call (`du -sb` with `-sk` fallback).
 pub async fn remote_dir_sizes(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &crate::ssh::route::SshTarget,
     host_key_policy: HostKeyPolicy,
     control_path: Option<&Path>,
     paths: &[String],
@@ -1712,19 +2035,19 @@ pub async fn remote_dir_sizes(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let quoted: Vec<String> = paths
-        .iter()
-        .map(|p| format!("'{}'", p.replace('\'', "'\\''")))
-        .collect();
+    let quoted: Vec<String> = paths.iter().map(|p| crate::ssh::sh_quote(p)).collect();
     let args_str = quoted.join(" ");
+    // Probe GNU `du -sb` support on `/dev/null` once so partial permission errors in `du -sb`
+    // never trigger a second `du -sk` pass mixing bytes and kilobytes.
     let script = format!(
-        "if du -sb -- {args_str} 2>/dev/null; then :; else echo '__ETHYR_KB__'; du -sk -- {args_str} 2>/dev/null; fi"
+        "if du -sb /dev/null >/dev/null 2>&1; then du -sb -- {args_str} 2>/dev/null; else echo '__ETHYR_KB__'; du -sk -- {args_str} 2>/dev/null; fi"
     );
 
     let mut cmd = tokio::process::Command::new("ssh");
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    ssh_target.apply_tokio_option(&mut cmd);
     cmd.args(crate::ssh::options::NO_FORWARDS);
     cmd.args([
         "-T",
@@ -1741,12 +2064,21 @@ pub async fn remote_dir_sizes(
             .arg("-o")
             .arg(format!("ControlPath={}", sock.display()));
     }
-    cmd.arg(ssh_target).arg(script);
+    cmd.arg("--").arg(&ssh_target.dest).arg(script);
 
-    let output = match timeout(Duration::from_secs(30), cmd.output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => return Err(format!("ssh error: {err}")),
-        Err(_) => return Err("Remote dir size timed out".to_string()),
+    let output = match crate::ssh::run_capped_output(
+        &mut cmd,
+        Duration::from_secs(30),
+        1024 * 1024,
+        64 * 1024,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(crate::ssh::CappedCmdError::Timeout) => {
+            return Err("Remote dir size timed out".to_string());
+        }
+        Err(err) => return Err(format!("ssh error: {err}")),
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let parsed = parse_du_output(&stdout);
@@ -1756,6 +2088,25 @@ pub async fn remote_dir_sizes(
         return Err(first.to_string());
     }
     Ok(parsed)
+}
+
+/// Validate that an SFTP entry name is a single normal path component,
+/// preventing path traversal (`..`, `/`, `\`, absolute paths, NUL) during downloads.
+pub(crate) fn validate_single_entry_name(name: &str) -> anyhow::Result<&str> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        bail!("Refusing unsafe remote entry name '{name}'");
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name),
+        _ => bail!("Refusing unsafe remote entry name '{name}'"),
+    }
 }
 
 pub fn parse_du_output(raw: &str) -> Vec<(String, u64)> {

@@ -69,7 +69,7 @@ impl Bench {
     fn start(&self) -> Running {
         let link = SshLink {
             command: quote_for_rsync(&self.dir.path().join("fake ssh").display().to_string()),
-            target: self.job.ssh_target.clone(),
+            target: self.job.ssh_target.dest.clone(),
             policy: HostKeyPolicy::AcceptNew,
             own_socket: None,
         };
@@ -447,7 +447,7 @@ async fn watching_never_empties_the_other_side_by_itself() {
 fn the_ssh_command_survives_spaces_and_shares_the_connection_of_files() {
     let link = SshLink::new(
         Some(Path::new("/home/me/my config")),
-        "web",
+        &crate::ssh::route::SshTarget::new("web"),
         HostKeyPolicy::AcceptNew,
         Some(Path::new("/run/e.sock")),
     );

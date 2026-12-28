@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::actions::{ActionId, ActionScope, KeyBindingMap, all_actions};
-use crate::config::SshHost;
 use crate::config::state::{LocalState, StatePresence};
+use crate::config::{HostGroupBy, SshHost};
 use crate::fsutil::{WriteMode, atomic_write, parent_dir};
 use crate::ssh::options::HostKeyPolicy;
 use crate::ssh::route::RoutePolicy;
@@ -44,7 +44,7 @@ pub struct GeneralConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct HostsConfig {
     pub sort: Option<String>,
-    pub group_by_host: Option<bool>,
+    pub group_by: Option<String>,
     pub hide_git: Option<bool>,
     pub show_inspector: Option<bool>,
     pub auto_ping: Option<bool>,
@@ -199,6 +199,7 @@ pub struct ValidatedConfig {
     pub keybindings: KeyBindingMap,
     pub theme: Option<ThemeName>,
     pub sort: Option<SortOrderConfig>,
+    pub group_by: Option<HostGroupBy>,
     pub host_key_policy: Option<HostKeyPolicy>,
     pub route: Option<RoutePolicy>,
 }
@@ -212,6 +213,7 @@ impl Default for ValidatedConfig {
             keybindings: KeyBindingMap::default(),
             theme: None,
             sort: None,
+            group_by: None,
             host_key_policy: None,
             route: None,
         }
@@ -233,12 +235,11 @@ pub struct EffectiveSettings {
     // [general]
     pub theme: Sourced<ThemeName>,
     pub editor: Sourced<Option<String>>,
-    pub language: Sourced<String>,
     pub confirm_quit: Sourced<bool>,
 
     // [hosts]
     pub sort: Sourced<SortOrderConfig>,
-    pub group_by_host: Sourced<bool>,
+    pub group_by: Sourced<HostGroupBy>,
     pub hide_git: Sourced<bool>,
     pub show_inspector: Sourced<bool>,
     pub auto_ping: Sourced<bool>,
@@ -331,11 +332,6 @@ impl EffectiveSettings {
                 self.editor.source,
             ),
             (
-                "general.language",
-                self.language.value.clone(),
-                self.language.source,
-            ),
-            (
                 "general.confirm_quit",
                 self.confirm_quit.value.to_string(),
                 self.confirm_quit.source,
@@ -346,9 +342,9 @@ impl EffectiveSettings {
                 self.sort.source,
             ),
             (
-                "hosts.group_by_host",
-                self.group_by_host.value.to_string(),
-                self.group_by_host.source,
+                "hosts.group_by",
+                self.group_by.value.as_str().to_string(),
+                self.group_by.source,
             ),
             (
                 "hosts.hide_git",
@@ -528,8 +524,8 @@ impl ConfigFile {
         if let Some(v) = &self.hosts.sort {
             hosts.push(format!("sort = {}", q(v)));
         }
-        if let Some(v) = self.hosts.group_by_host {
-            hosts.push(format!("group_by_host = {v}"));
+        if let Some(v) = &self.hosts.group_by {
+            hosts.push(format!("group_by = {}", q(v)));
         }
         if let Some(v) = self.hosts.hide_git {
             hosts.push(format!("hide_git = {v}"));
@@ -678,7 +674,7 @@ pub enum SettingId {
     Editor,
     ConfirmQuit,
     HostSort,
-    GroupByHost,
+    HostGroupBy,
     HideGit,
     ShowInspector,
     AutoPing,
@@ -715,8 +711,17 @@ pub struct SettingDescriptor {
     pub kind: SettingKind,
 }
 
-const THEME_CHOICES: &[&str] = &["catppuccin", "tokyo-night", "gruvbox", "nord", "dracula"];
+const THEME_CHOICES: &[&str] = &[
+    "catppuccin",
+    "tokyo-night",
+    "gruvbox",
+    "nord",
+    "dracula",
+    "catppuccin-latte",
+    "ansi",
+];
 const SORT_CHOICES: &[&str] = &["alias", "recent", "latency"];
+const GROUP_BY_CHOICES: &[&str] = &["logical", "hostname", "auto", "none"];
 const HOST_KEY_CHOICES: &[&str] = &["accept-new", "ask"];
 const ROUTE_CHOICES: &[&str] = &["lan-first", "ts-first", "config", "tailscale"];
 
@@ -730,7 +735,7 @@ pub fn all_setting_descriptors() -> Vec<SettingDescriptor> {
             label: "Color Theme".into(),
             description: "TUI color palette (updates live).",
             default_display: "catppuccin".into(),
-            possible_values: "catppuccin | tokyo-night | gruvbox | nord | dracula",
+            possible_values: "catppuccin | tokyo-night | gruvbox | nord | dracula | catppuccin-latte | ansi",
             kind: SettingKind::Choice(THEME_CHOICES),
         },
         SettingDescriptor {
@@ -764,14 +769,14 @@ pub fn all_setting_descriptors() -> Vec<SettingDescriptor> {
             kind: SettingKind::Choice(SORT_CHOICES),
         },
         SettingDescriptor {
-            id: SettingId::GroupByHost,
+            id: SettingId::HostGroupBy,
             category: "Hosts",
-            key: "hosts.group_by_host".into(),
-            label: "Group By Hostname".into(),
-            description: "Group multiple identities sharing a hostname or `<group>--<profile>` prefix.",
-            default_display: "true".into(),
-            possible_values: "true | false",
-            kind: SettingKind::Bool,
+            key: "hosts.group_by".into(),
+            label: "Group Hosts By".into(),
+            description: "Group hosts by logical name (`<name>--<suffix>`), HostName/Tailscale, both (`auto`), or flat list (`none`).",
+            default_display: "logical".into(),
+            possible_values: "logical | hostname | auto | none",
+            kind: SettingKind::Choice(GROUP_BY_CHOICES),
         },
         SettingDescriptor {
             id: SettingId::HideGit,
@@ -1041,9 +1046,9 @@ impl EffectiveSettings {
                 self.confirm_quit.source,
             ),
             SettingId::HostSort => (self.sort.value.as_str().to_string(), self.sort.source),
-            SettingId::GroupByHost => (
-                self.group_by_host.value.to_string(),
-                self.group_by_host.source,
+            SettingId::HostGroupBy => (
+                self.group_by.value.as_str().to_string(),
+                self.group_by.source,
             ),
             SettingId::HideGit => (self.hide_git.value.to_string(), self.hide_git.source),
             SettingId::ShowInspector => (
@@ -1278,6 +1283,17 @@ pub fn parse_and_validate_str(
         },
     };
 
+    let group_by = match raw.hosts.group_by.as_deref() {
+        None => None,
+        Some(v) => match HostGroupBy::parse(v) {
+            Ok(g) => Some(g),
+            Err(msg) => {
+                errors.push(value_error(path, raw_str, "hosts.group_by", msg));
+                None
+            }
+        },
+    };
+
     let host_key_policy = match raw.ssh.host_key_policy.as_deref() {
         None => None,
         Some(v) => match parse_host_key_policy(v) {
@@ -1378,6 +1394,7 @@ pub fn parse_and_validate_str(
         keybindings,
         theme,
         sort,
+        group_by,
         host_key_policy,
         route,
     })
@@ -1410,11 +1427,6 @@ pub fn resolve_effective(
         None => Sourced::new(None, SettingSource::Default),
     };
 
-    let language = match cfg.raw.general.language.clone() {
-        Some(l) => Sourced::new(l.to_ascii_lowercase(), SettingSource::ConfigToml),
-        None => Sourced::new("en".to_string(), SettingSource::Default),
-    };
-
     let confirm_quit = match cfg.raw.general.confirm_quit {
         Some(b) => Sourced::new(b, SettingSource::ConfigToml),
         None => Sourced::new(false, SettingSource::Default),
@@ -1425,9 +1437,9 @@ pub fn resolve_effective(
         None => Sourced::new(SortOrderConfig::Alias, SettingSource::Default),
     };
 
-    let group_by_host = match cfg.raw.hosts.group_by_host {
-        Some(b) => Sourced::new(b, SettingSource::ConfigToml),
-        None => Sourced::new(true, SettingSource::Default),
+    let group_by = match cfg.group_by {
+        Some(g) => Sourced::new(g, SettingSource::ConfigToml),
+        None => Sourced::new(HostGroupBy::default(), SettingSource::Default),
     };
 
     let hide_git = if let Some(b) = cfg.raw.hosts.hide_git {
@@ -1569,10 +1581,9 @@ pub fn resolve_effective(
         config_exists: cfg.exists,
         theme,
         editor,
-        language,
         confirm_quit,
         sort,
-        group_by_host,
+        group_by,
         hide_git,
         show_inspector,
         auto_ping,
@@ -1640,8 +1651,10 @@ fn parse_theme(raw: &str) -> Result<ThemeName, String> {
         "gruvbox" => Ok(ThemeName::Gruvbox),
         "nord" => Ok(ThemeName::Nord),
         "dracula" => Ok(ThemeName::Dracula),
+        "catppuccin-latte" | "light" => Ok(ThemeName::CatppuccinLatte),
+        "ansi" | "terminal" => Ok(ThemeName::Ansi),
         _ => Err(format!(
-            "invalid theme '{raw}' (expected: catppuccin, tokyo-night, gruvbox, nord, dracula)"
+            "invalid theme '{raw}' (expected: catppuccin, tokyo-night, gruvbox, nord, dracula, catppuccin-latte, ansi)"
         )),
     }
 }
@@ -1653,6 +1666,8 @@ fn theme_config_name(theme: ThemeName) -> &'static str {
         ThemeName::Gruvbox => "gruvbox",
         ThemeName::Nord => "nord",
         ThemeName::Dracula => "dracula",
+        ThemeName::CatppuccinLatte => "catppuccin-latte",
+        ThemeName::Ansi => "ansi",
     }
 }
 
@@ -1702,7 +1717,7 @@ confirm_quit = false
 
 [hosts]
 sort = "recent"
-group_by_host = true
+group_by = "hostname"
 hide_git = true
 show_inspector = true
 auto_ping = false
@@ -1778,6 +1793,8 @@ preview = "v"
         assert_eq!(eff.theme.source, SettingSource::ConfigToml);
         assert_eq!(eff.host_key_policy.value, HostKeyPolicy::Ask);
         assert_eq!(eff.sort.value, SortOrderConfig::Recent);
+        assert_eq!(eff.group_by.value, HostGroupBy::Hostname);
+        assert_eq!(eff.group_by.source, SettingSource::ConfigToml);
         // Protected host MUST still require overwrite confirmation even when confirm_overwrite = false
         assert!(!eff.must_confirm_overwrite(false));
         assert!(eff.must_confirm_overwrite(true));
@@ -1809,14 +1826,18 @@ preview = "v"
         assert!(syn_err[0].line.is_some());
 
         // Unknown value includes key & line
-        let val_err =
-            parse_and_validate_str(path, "[general]\ntheme = \"neon\"\nlanguage = \"fr\"\n")
-                .unwrap_err();
-        assert_eq!(val_err.len(), 2);
+        let val_err = parse_and_validate_str(
+            path,
+            "[general]\ntheme = \"neon\"\nlanguage = \"fr\"\n[hosts]\ngroup_by = \"bogus\"\n",
+        )
+        .unwrap_err();
+        assert_eq!(val_err.len(), 3);
         assert_eq!(val_err[0].key.as_deref(), Some("general.theme"));
         assert_eq!(val_err[0].line, Some(2));
         assert_eq!(val_err[1].key.as_deref(), Some("general.language"));
         assert_eq!(val_err[1].line, Some(3));
+        assert_eq!(val_err[2].key.as_deref(), Some("hosts.group_by"));
+        assert_eq!(val_err[2].line, Some(5));
 
         // Keybinding collision caught offline
         let col_err =

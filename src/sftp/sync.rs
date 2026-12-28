@@ -123,7 +123,7 @@ impl SyncDirection {
 pub struct RsyncJob {
     pub direction: SyncDirection,
     pub host_alias: String,
-    pub ssh_target: String,
+    pub ssh_target: crate::ssh::route::SshTarget,
     pub local_dir: String,
     pub remote_dir: String,
     pub dry_run: bool,
@@ -191,7 +191,7 @@ impl RsyncJob {
             Ok(quoted) if !literal_paths => quoted.into_owned(),
             _ => remote_dir,
         };
-        let remote = format!("{}:{remote_dir}", self.ssh_target);
+        let remote = format!("{}:{remote_dir}", self.ssh_target.dest);
         match self.direction {
             SyncDirection::LocalToRemote => (left, remote),
             SyncDirection::RemoteToLocal => (remote, left),
@@ -263,6 +263,7 @@ pub fn rsync_args(
         args.extend(["-e".to_string(), ssh.to_string()]);
     }
     let (source, destination) = job.ends(features.literal_paths);
+    args.push("--".to_string());
     args.extend([source, destination]);
     args
 }
@@ -343,10 +344,11 @@ mod tests {
         assert!(has(&args, "--delete") && has(&args, "--info=progress2"));
         assert!(!has(&args, "--dry-run"));
         assert_eq!(
-            args[args.len() - 4..],
+            args[args.len() - 5..],
             [
                 "-e",
                 "ssh -F /tmp/ssh_cfg",
+                "--",
                 "/tmp/app/",
                 "prod.ts.net:/srv/my app/"
             ]
@@ -368,7 +370,7 @@ mod tests {
         let mut local_job = RsyncJob {
             direction: SyncDirection::LocalToRemote,
             host_alias: "Local".into(),
-            ssh_target: String::new(),
+            ssh_target: crate::ssh::route::SshTarget::default(),
             local_dir: "/tmp/left".into(),
             remote_dir: "/tmp/right dir".into(),
             dry_run: false,
@@ -382,6 +384,7 @@ mod tests {
         let local_args = rsync_args(&local_job, "", false, recent);
         assert_eq!(local_args[0], "-a");
         assert!(!local_args.iter().any(|a| a == "-e"));
+        assert_eq!(local_args[local_args.len() - 3], "--");
         assert_eq!(local_args[local_args.len() - 2], "/tmp/left/");
         assert_eq!(local_args[local_args.len() - 1], "/tmp/right dir/");
         assert_eq!(

@@ -21,7 +21,7 @@ pub struct LocalState {
     pub host_route_policies: HashMap<String, RoutePolicy>,
     /// OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`).
     pub host_key_checking: HostKeyPolicy,
-    /// Active TUI color theme (`catppuccin`, `tokyo-night`, `gruvbox`, `nord`, `dracula`).
+    /// Active TUI color theme (`catppuccin`, `tokyo-night`, `gruvbox`, `nord`, `dracula`, `catppuccin-latte`, `ansi`).
     pub theme: ThemeName,
     /// Hide Git forge hosts (`User git`, e.g. github.com/gitlab.com) in the Hosts table.
     pub hide_git_hosts: bool,

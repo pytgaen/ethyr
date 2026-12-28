@@ -6,6 +6,7 @@ pub mod state;
 pub mod store;
 pub mod writer;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -141,6 +142,89 @@ pub enum HostSource {
     Tailscale,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HostGroupBy {
+    #[default]
+    Logical,
+    Hostname,
+    Auto,
+    None,
+}
+
+impl HostGroupBy {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "logical" => Ok(Self::Logical),
+            "hostname" => Ok(Self::Hostname),
+            "auto" => Ok(Self::Auto),
+            "none" => Ok(Self::None),
+            _ => Err(format!(
+                "invalid value '{raw}' (expected one of: logical, hostname, auto, none)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Logical => "logical",
+            Self::Hostname => "hostname",
+            Self::Auto => "auto",
+            Self::None => "none",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Logical => "Logical",
+            Self::Hostname => "Host",
+            Self::Auto => "Auto",
+            Self::None => "Flat",
+        }
+    }
+
+    pub fn status_label(self) -> &'static str {
+        match self {
+            Self::Logical => "grouped by logical name",
+            Self::Hostname => "grouped by HostName",
+            Self::Auto => "grouped by logical name & HostName",
+            Self::None => "flat list",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Logical => Self::Hostname,
+            Self::Hostname => Self::Auto,
+            Self::Auto => Self::None,
+            Self::None => Self::Logical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostGroupKind {
+    Logical,
+    Hostname,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostGroup {
+    pub kind: HostGroupKind,
+    pub key: String,
+    pub label: String,
+}
+
+/// Collect lowercased logical names that appear with an explicit `<name>--<suffix>` alias.
+///
+/// Used in `HostGroupBy::Auto` so a bare alias like `truc-bidule` unifies with
+/// `truc-bidule--root` instead of falling back to `HostName`.
+pub fn active_logical_groups<'a>(hosts: impl IntoIterator<Item = &'a SshHost>) -> HashSet<String> {
+    hosts
+        .into_iter()
+        .filter_map(|h| h.alias_group().map(str::to_ascii_lowercase))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshHost {
     pub alias: String,
@@ -226,8 +310,8 @@ impl SshHost {
         self.hostname.as_deref().unwrap_or(&self.alias)
     }
 
-    /// If the alias follows the `<group>--<profile>` convention (e.g. `git--devops`, `lab1--root`),
-    /// returns the group prefix before `--`.
+    /// If the alias follows the `<logical>--<suffix>` convention (e.g. `git--devops`,
+    /// `truc-bidule--root`), returns the logical name prefix before `--`.
     pub fn alias_group(&self) -> Option<&str> {
         let (group, profile) = self.alias.split_once("--")?;
         if !group.is_empty() && !profile.is_empty() {
@@ -237,16 +321,26 @@ impl SshHost {
         }
     }
 
-    /// Canonical key used to group multiple aliases/identities in the Hosts table.
-    ///
-    /// Priority:
-    /// 1. Explicit `<group>--<profile>` convention in the alias (e.g. `git--devops` -> `git`)
-    /// 2. Tailscale node identity (unifies Tailscale IP and MagicDNS)
-    /// 3. Normalized `HostName`
-    pub fn group_key(&self) -> String {
-        if let Some(group) = self.alias_group() {
-            return format!("alias:{}", group.to_ascii_lowercase());
+    /// If the alias follows the `<logical>--<suffix>` convention, returns the profile suffix after `--`.
+    pub fn alias_profile(&self) -> Option<&str> {
+        let (group, profile) = self.alias.split_once("--")?;
+        if !group.is_empty() && !profile.is_empty() {
+            Some(profile)
+        } else {
+            None
         }
+    }
+
+    /// Logical host name: the prefix before `--` when using `<logical>--<suffix>`,
+    /// or the full alias otherwise.
+    ///
+    /// Thus `truc-bidule` and `truc-bidule--suffix` share the logical name `truc-bidule`.
+    pub fn logical_name(&self) -> &str {
+        self.alias_group().unwrap_or(self.alias.as_str())
+    }
+
+    /// Canonical key based on Tailscale node identity or normalized `HostName`.
+    pub fn hostname_group_key(&self) -> String {
         if let Some(ts) = &self.tailscale {
             if let Some(ip) = &ts.tailscale_ip {
                 return format!("ts:{ip}");
@@ -255,25 +349,68 @@ impl SshHost {
                 return format!("ts:{}", ts.dns_name.to_ascii_lowercase());
             }
         }
-        self.effective_host()
-            .trim_end_matches('.')
-            .to_ascii_lowercase()
+        format!(
+            "host:{}",
+            self.effective_host()
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        )
     }
 
-    /// Human-readable label shown in the group header when >= 2 entries share a group.
-    pub fn group_label(&self) -> String {
-        if let Some(group) = self.alias_group() {
-            return group.to_string();
-        }
+    /// Human-readable label for a Tailscale / `HostName` group header.
+    pub fn hostname_group_label(&self) -> String {
         if let Some(ts) = &self.tailscale {
-            match (&ts.dns_name.is_empty(), &ts.tailscale_ip) {
+            match (ts.dns_name.is_empty(), &ts.tailscale_ip) {
                 (false, Some(ip)) => format!("{} ({ip})", ts.dns_name),
                 (false, None) => ts.dns_name.clone(),
                 (true, Some(ip)) => ip.clone(),
-                (true, None) => self.effective_host().to_string(),
+                (true, None) => self.effective_host().trim_end_matches('.').to_string(),
             }
         } else {
             self.effective_host().trim_end_matches('.').to_string()
+        }
+    }
+
+    /// Resolve the grouping key and label for this host under `mode`.
+    ///
+    /// `active_logical` should be built via [`active_logical_groups`] when `mode == HostGroupBy::Auto`.
+    pub fn resolve_group(
+        &self,
+        mode: HostGroupBy,
+        active_logical: &HashSet<String>,
+    ) -> Option<HostGroup> {
+        match mode {
+            HostGroupBy::None => None,
+            HostGroupBy::Logical => {
+                let logical = self.logical_name();
+                Some(HostGroup {
+                    kind: HostGroupKind::Logical,
+                    key: format!("logical:{}", logical.to_ascii_lowercase()),
+                    label: logical.to_string(),
+                })
+            }
+            HostGroupBy::Hostname => Some(HostGroup {
+                kind: HostGroupKind::Hostname,
+                key: self.hostname_group_key(),
+                label: self.hostname_group_label(),
+            }),
+            HostGroupBy::Auto => {
+                let logical = self.logical_name();
+                let logical_lower = logical.to_ascii_lowercase();
+                if self.alias_group().is_some() || active_logical.contains(&logical_lower) {
+                    Some(HostGroup {
+                        kind: HostGroupKind::Logical,
+                        key: format!("logical:{logical_lower}"),
+                        label: logical.to_string(),
+                    })
+                } else {
+                    Some(HostGroup {
+                        kind: HostGroupKind::Hostname,
+                        key: self.hostname_group_key(),
+                        label: self.hostname_group_label(),
+                    })
+                }
+            }
         }
     }
 
@@ -329,16 +466,22 @@ impl HostDraft {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        trimmed
+        let port = trimmed
             .parse::<u16>()
-            .map(Some)
-            .map_err(|_| format!("Invalid port: '{trimmed}'"))
+            .map_err(|_| format!("Invalid port: '{trimmed}'"))?;
+        if port == 0 {
+            return Err("Invalid port: '0' (must be between 1 and 65535)".to_string());
+        }
+        Ok(Some(port))
     }
 
     pub fn validate(&self) -> Result<(), String> {
         let alias = self.alias.trim();
         if alias.is_empty() {
             return Err("Alias is required".to_string());
+        }
+        if alias.starts_with('-') {
+            return Err("Alias cannot start with '-'".to_string());
         }
         if alias.contains(char::is_whitespace) {
             return Err("Alias cannot contain whitespace".to_string());
@@ -347,6 +490,25 @@ impl HostDraft {
             return Err(
                 "Wildcard patterns are not supported for individual host entries".to_string(),
             );
+        }
+        for (label, value) in [
+            ("Alias", self.alias.as_str()),
+            ("HostName", self.hostname.as_str()),
+            ("User", self.user.as_str()),
+            ("IdentityFile", self.identity_file.as_str()),
+            ("ProxyJump", self.proxy_jump.as_str()),
+            ("Tags", self.tags.as_str()),
+            ("Landing Dir", self.landing_dir.as_str()),
+        ] {
+            if value.contains(['\n', '\r', '\0']) {
+                return Err(format!("{label} cannot contain control characters"));
+            }
+        }
+        if self.hostname.trim().starts_with('-') {
+            return Err("HostName cannot start with '-'".to_string());
+        }
+        if self.user.trim().starts_with('-') {
+            return Err("User cannot start with '-'".to_string());
         }
         self.parsed_port()?;
         self.parsed_landing_dir()?;
@@ -427,12 +589,36 @@ mod tests {
         draft.port = "not-a-port".into();
         assert!(draft.validate().is_err());
 
+        draft.port = "0".into();
+        assert!(draft.validate().is_err());
+
         draft.port = "2222".into();
         assert!(draft.validate().is_ok());
+
+        // Reject option-like leading '-' and directive-injecting newlines.
+        let mut evil = draft.clone();
+        evil.alias = "-oProxyCommand=id".into();
+        assert!(evil.validate().is_err());
+
+        let mut nl_host = draft.clone();
+        nl_host.hostname = "10.0.0.1\nProxyCommand id".into();
+        assert!(nl_host.validate().is_err());
+
+        let mut nl_user = draft.clone();
+        nl_user.user = "deploy\r\nLocalCommand id".into();
+        assert!(nl_user.validate().is_err());
+
+        let mut dash_user = draft.clone();
+        dash_user.user = "-oProxyCommand=id".into();
+        assert!(dash_user.validate().is_err());
+
+        let mut nl_tags = draft.clone();
+        nl_tags.tags = "prod\nHost *".into();
+        assert!(nl_tags.validate().is_err());
     }
 
     #[test]
-    fn alias_double_dash_convention_groups_independently_of_hostname() {
+    fn host_grouping_modes_resolve_logical_hostname_auto_and_none() {
         let mk = |alias: &str, hostname: &str| SshHost {
             alias: alias.into(),
             hostname: Some(hostname.into()),
@@ -455,18 +641,56 @@ mod tests {
             line_end: 1,
         };
 
-        let a = mk("git--devops", "gitlab.com");
-        let b = mk("git--work", "github.com");
-        assert_eq!(a.alias_group(), Some("git"));
-        assert_eq!(a.group_key(), b.group_key());
-        assert_eq!(a.group_label(), "git");
+        let bare = mk("truc-bidule", "192.168.1.3");
+        let suffixed = mk("truc-bidule--root", "10.0.0.9");
+        let git_a = mk("git--devops", "gitlab.com");
+        let git_b = mk("git--work", "github.com");
+        let same_ip = mk("other-box", "192.168.1.3");
+        let empty = HashSet::new();
+        let active = active_logical_groups([&bare, &suffixed, &git_a, &git_b, &same_ip]);
 
-        let single_dash = mk("lab1-server01", "192.168.1.3");
-        assert_eq!(single_dash.alias_group(), None);
-        assert_eq!(single_dash.group_key(), "192.168.1.3");
+        // Logical name extraction: prefix before `--` or full alias.
+        assert_eq!(bare.alias_group(), None);
+        assert_eq!(bare.logical_name(), "truc-bidule");
+        assert_eq!(suffixed.alias_group(), Some("truc-bidule"));
+        assert_eq!(suffixed.logical_name(), "truc-bidule");
 
-        let plain = mk("gitlab.com", "gitlab.com");
-        assert_eq!(plain.alias_group(), None);
-        assert_eq!(plain.group_key(), "gitlab.com");
+        // Logical mode: bare + suffixed unify, same-IP different-name stays separate.
+        let g_bare = bare.resolve_group(HostGroupBy::Logical, &empty).unwrap();
+        let g_suf = suffixed
+            .resolve_group(HostGroupBy::Logical, &empty)
+            .unwrap();
+        let g_other = same_ip.resolve_group(HostGroupBy::Logical, &empty).unwrap();
+        assert_eq!(g_bare.kind, HostGroupKind::Logical);
+        assert_eq!(g_bare.key, g_suf.key);
+        assert_eq!(g_bare.label, "truc-bidule");
+        assert_ne!(g_bare.key, g_other.key);
+
+        // Hostname mode: ignores `--`, groups strictly by HostName / Tailscale.
+        let h_bare = bare.resolve_group(HostGroupBy::Hostname, &empty).unwrap();
+        let h_suf = suffixed
+            .resolve_group(HostGroupBy::Hostname, &empty)
+            .unwrap();
+        let h_other = same_ip
+            .resolve_group(HostGroupBy::Hostname, &empty)
+            .unwrap();
+        let h_git_a = git_a.resolve_group(HostGroupBy::Hostname, &empty).unwrap();
+        let h_git_b = git_b.resolve_group(HostGroupBy::Hostname, &empty).unwrap();
+        assert_eq!(h_bare.kind, HostGroupKind::Hostname);
+        assert_eq!(h_bare.key, h_other.key);
+        assert_ne!(h_bare.key, h_suf.key);
+        assert_ne!(h_git_a.key, h_git_b.key);
+
+        // Auto mode: active `--` logical groups unify with bare alias; others fall back to HostName.
+        let a_bare = bare.resolve_group(HostGroupBy::Auto, &active).unwrap();
+        let a_suf = suffixed.resolve_group(HostGroupBy::Auto, &active).unwrap();
+        let a_other = same_ip.resolve_group(HostGroupBy::Auto, &active).unwrap();
+        assert_eq!(a_bare.kind, HostGroupKind::Logical);
+        assert_eq!(a_bare.key, a_suf.key);
+        assert_eq!(a_other.kind, HostGroupKind::Hostname);
+        assert_eq!(a_other.label, "192.168.1.3");
+
+        // None mode: no grouping.
+        assert!(bare.resolve_group(HostGroupBy::None, &active).is_none());
     }
 }

@@ -4,6 +4,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 
+use crate::actions::ActionId;
 use crate::app::{App, SnippetFocus};
 use crate::ssh::snippets::{SnippetExecStatus, SnippetKind};
 use crate::ui::text::{truncate_end, truncate_middle, width};
@@ -21,10 +22,17 @@ pub fn render_snippets(frame: &mut Frame, area: Rect, app: &mut App) {
     app.ui_rects.snippets_scope_bar = outer[0];
     render_target_bar(frame, outer[0], app);
 
-    let split = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
-        .split(outer[1]);
+    let split = if outer[1].width < 80 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(outer[1])
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .split(outer[1])
+    };
 
     app.ui_rects.snippets_list = split[0];
     app.ui_rects.snippets_output = split[1];
@@ -51,9 +59,14 @@ fn render_target_bar(frame: &mut Frame, area: Rect, app: &App) {
         .add_modifier(Modifier::BOLD);
     let scope = format!(" {} ({}) ", app.snippet_scope.label(), targets.len());
 
+    let scope_key = app
+        .settings
+        .keybindings
+        .label_for(ActionId::SnippetCycleScope);
+
     if is_compact(frame) {
         let lead = vec![
-            Span::styled(" t", theme::key_badge_style()),
+            Span::styled(format!(" {scope_key}"), theme::key_badge_style()),
             Span::styled(" Targets: ", theme::muted_style()),
             Span::styled(scope, scope_style),
         ];
@@ -68,7 +81,7 @@ fn render_target_bar(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let block = Block::default()
-        .title(" Multi-Host Target Scope [t to cycle] ")
+        .title(format!(" Multi-Host Target Scope [{scope_key} to cycle] "))
         .title_style(theme::muted_style())
         .borders(Borders::ALL)
         .border_style(theme::border_style(false));
@@ -86,9 +99,12 @@ fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let active = app.snippet_focus == SnippetFocus::List;
     let visible = app.visible_snippet_indices();
     let filter_tag = app.snippet_kind_filter.label();
+    let kb = &app.settings.keybindings;
+    let filter_key = kb.label_for(ActionId::SnippetFilterKind);
+    let add_key = kb.label_for(ActionId::SnippetAdd);
     let block = Block::default()
         .title(format!(
-            " Snippets & Actions ({}) [f: {filter_tag}] ",
+            " Snippets & Actions ({}) [{filter_key}: {filter_tag}] ",
             visible.len()
         ))
         .title_style(if active {
@@ -108,9 +124,9 @@ fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
             )),
             Line::from(vec![
                 Span::styled("  Press ", theme::muted_style()),
-                Span::styled("a", theme::key_badge_style()),
+                Span::styled(add_key, theme::key_badge_style()),
                 Span::styled(" to add one or ", theme::muted_style()),
-                Span::styled("f", theme::key_badge_style()),
+                Span::styled(filter_key, theme::key_badge_style()),
                 Span::styled(" to change filter.", theme::muted_style()),
             ]),
         ])
@@ -194,6 +210,18 @@ fn render_snippet_output(frame: &mut Frame, area: Rect, app: &App) {
         .borders(Borders::ALL)
         .border_style(theme::border_style(false));
 
+    let kb = &app.settings.keybindings;
+    let run_key = kb.label_for(ActionId::SnippetRun);
+    let filter_key = kb.label_for(ActionId::SnippetFilterKind);
+    let crud_keys = format!(
+        "{}/{}/{}",
+        kb.label_for(ActionId::SnippetAdd),
+        kb.label_for(ActionId::SnippetEdit),
+        kb.label_for(ActionId::SnippetDelete),
+    );
+    let files_act_key = kb.label_for(ActionId::FilesRunAction);
+    let host_tag_key = kb.label_for(ActionId::HostTagFilter);
+
     let detail_lines = if let Some(s) = app.selected_snippet() {
         let mut meta = format!(" Kind: {}", s.kind.label());
         if !s.ext_filter.trim().is_empty() {
@@ -225,13 +253,13 @@ fn render_snippet_output(frame: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(theme::accent_teal()),
             )),
             Line::from(vec![
-                Span::styled(" Enter", theme::key_badge_style()),
+                Span::styled(format!(" {run_key}"), theme::key_badge_style()),
                 Span::styled(" run  ", theme::muted_style()),
-                Span::styled("f", theme::key_badge_style()),
+                Span::styled(filter_key, theme::key_badge_style()),
                 Span::styled(" filter  ", theme::muted_style()),
-                Span::styled("a/e/d", theme::key_badge_style()),
+                Span::styled(crud_keys, theme::key_badge_style()),
                 Span::styled(" add/edit/del  ", theme::muted_style()),
-                Span::styled("!", theme::key_badge_style()),
+                Span::styled(files_act_key, theme::key_badge_style()),
                 Span::styled(" use in [2] Files", theme::muted_style()),
             ]),
         ]
@@ -269,11 +297,11 @@ fn render_snippet_output(frame: &mut Frame, area: Rect, app: &App) {
         let p = Paragraph::new(vec![
             Line::raw(""),
             Line::from(Span::styled(
-                "  Press Enter to run the selected snippet across your target host(s).",
+                format!("  Press {run_key} to run the selected snippet across your target host(s)."),
                 theme::muted_style(),
             )),
             Line::from(Span::styled(
-                "  Tip: Mark multiple hosts with Space in [1] Hosts or filter by tag with 'g'.",
+                format!("  Tip: Mark multiple hosts with Space in [1] Hosts or filter by tag with '{host_tag_key}'."),
                 theme::muted_style(),
             )),
         ])
@@ -282,71 +310,113 @@ fn render_snippet_output(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let mut lines: Vec<Line> = Vec::new();
-    for res in &app.snippet_results {
+    let inner_height = chunks[1].height.saturating_sub(2) as usize;
+    let total: usize = app
+        .snippet_results
+        .iter()
+        .map(|res| {
+            let body_lines = match &res.status {
+                SnippetExecStatus::Done { output, .. } => output.lines().count(),
+                _ => 0,
+            };
+            body_lines + 2
+        })
+        .sum();
+    let scroll = app.snippet_output_scroll.min(total.saturating_sub(1));
+    let end = (scroll + inner_height).min(total);
+
+    let mut visible: Vec<Line> = Vec::with_capacity(inner_height);
+    let mut row_idx = 0usize;
+    'outer: for res in &app.snippet_results {
+        let block_lines = match &res.status {
+            SnippetExecStatus::Done { output, .. } => output.lines().count() + 2,
+            _ => 2,
+        };
+        if row_idx + block_lines <= scroll {
+            row_idx += block_lines;
+            continue;
+        }
+        if row_idx >= end {
+            break;
+        }
         match &res.status {
             SnippetExecStatus::Running => {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!(" ⟳ {} ", res.alias),
-                        Style::default()
-                            .fg(theme::accent_yellow())
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("running...", theme::muted_style()),
-                ]));
+                if row_idx >= scroll {
+                    visible.push(Line::from(vec![
+                        Span::styled(
+                            format!(" ⟳ {} ", res.alias),
+                            Style::default()
+                                .fg(theme::accent_yellow())
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("running...", theme::muted_style()),
+                    ]));
+                }
+                row_idx += 1;
             }
             SnippetExecStatus::Done {
                 exit_code,
                 duration_ms,
                 output,
             } => {
-                let (icon, color) = if *exit_code == 0 {
-                    ("✓", theme::accent_green())
-                } else {
-                    ("✗", theme::accent_red())
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!(" {icon} {} ", res.alias),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("[exit {exit_code} • {duration_ms} ms]"),
-                        theme::muted_style(),
-                    ),
-                ]));
+                if row_idx >= scroll {
+                    let (icon, color) = if *exit_code == 0 {
+                        ("✓", theme::accent_green())
+                    } else {
+                        ("✗", theme::accent_red())
+                    };
+                    visible.push(Line::from(vec![
+                        Span::styled(
+                            format!(" {icon} {} ", res.alias),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("[exit {exit_code} • {duration_ms} ms]"),
+                            theme::muted_style(),
+                        ),
+                    ]));
+                }
+                row_idx += 1;
                 for out_line in output.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!("   {out_line}"),
-                        Style::default().fg(theme::text_primary()),
-                    )));
+                    if row_idx >= end {
+                        break 'outer;
+                    }
+                    if row_idx >= scroll {
+                        visible.push(Line::from(Span::styled(
+                            format!("   {out_line}"),
+                            Style::default().fg(theme::text_primary()),
+                        )));
+                    }
+                    row_idx += 1;
                 }
             }
             SnippetExecStatus::Error {
                 duration_ms,
                 message,
             } => {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!(" ✗ {} ", res.alias),
-                        Style::default()
-                            .fg(theme::accent_red())
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("[{duration_ms} ms] "), theme::muted_style()),
-                    Span::styled(message.as_str(), Style::default().fg(theme::accent_red())),
-                ]));
+                if row_idx >= scroll {
+                    visible.push(Line::from(vec![
+                        Span::styled(
+                            format!(" ✗ {} ", res.alias),
+                            Style::default()
+                                .fg(theme::accent_red())
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!("[{duration_ms} ms] "), theme::muted_style()),
+                        Span::styled(message.as_str(), Style::default().fg(theme::accent_red())),
+                    ]));
+                }
+                row_idx += 1;
             }
         }
-        lines.push(Line::raw(""));
+        if row_idx >= end {
+            break;
+        }
+        if row_idx >= scroll {
+            visible.push(Line::raw(""));
+        }
+        row_idx += 1;
     }
-
-    let total = lines.len();
-    let scroll = app.snippet_output_scroll.min(total.saturating_sub(1));
-    let inner_height = chunks[1].height.saturating_sub(2) as usize;
-    let end = (scroll + inner_height).min(total);
-    let visible = lines[scroll..end].to_vec();
 
     frame.render_widget(Paragraph::new(visible).block(out_block), chunks[1]);
 }

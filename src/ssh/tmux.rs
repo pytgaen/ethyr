@@ -6,7 +6,6 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use chrono::{DateTime, Local, TimeZone};
 use tokio::process::Command as TokioCommand;
-use tokio::time::timeout;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteTmuxSession {
@@ -32,14 +31,7 @@ pub fn in_local_tmux() -> bool {
 
 /// Safely single-quote an argument for POSIX shells (`sh -c`).
 pub fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@')
-        })
-    {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
+    crate::ssh::shell_quote_compact(s)
 }
 
 /// Build the remote shell command that attaches/creates `session` via `tmux`,
@@ -62,11 +54,12 @@ pub fn build_remote_attach_cmd(session: &str, landing_dir: Option<&str>) -> Stri
 }
 
 use crate::ssh::options::{HostKeyPolicy, NO_FORWARDS, enrich_host_key_error};
+use crate::ssh::route::SshTarget;
 
 /// Build an `ssh` command string suitable for passing to local `tmux new-window` / `split-window`.
 pub fn build_ssh_shell_command(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &SshTarget,
     remote_tmux_session: Option<&str>,
     host_key_policy: HostKeyPolicy,
 ) -> String {
@@ -75,14 +68,20 @@ pub fn build_ssh_shell_command(
         parts.push("-F".to_string());
         parts.push(shell_quote(&cfg.display().to_string()));
     }
+    for opt in ssh_target.ssh_option_args() {
+        parts.push("-o".to_string());
+        parts.push(shell_quote(&opt));
+    }
     parts.push("-o".to_string());
     parts.push(host_key_policy.ssh_option_arg().to_string());
     if let Some(sess) = remote_tmux_session {
         parts.push("-t".to_string());
-        parts.push(shell_quote(ssh_target));
+        parts.push("--".to_string());
+        parts.push(shell_quote(&ssh_target.dest));
         parts.push(shell_quote(&build_remote_attach_cmd(sess, None)));
     } else {
-        parts.push(shell_quote(ssh_target));
+        parts.push("--".to_string());
+        parts.push(shell_quote(&ssh_target.dest));
     }
     parts.join(" ")
 }
@@ -90,13 +89,14 @@ pub fn build_ssh_shell_command(
 /// List active remote `tmux` sessions on `ssh_target`.
 pub async fn list_remote_sessions(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &SshTarget,
     host_key_policy: HostKeyPolicy,
 ) -> Result<Vec<RemoteTmuxSession>, String> {
     let mut cmd = TokioCommand::new("ssh");
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    ssh_target.apply_tokio_option(&mut cmd);
     let remote_cmd = "if ! command -v tmux >/dev/null 2>&1; then echo '__NO_TMUX__'; exit 0; fi; tmux list-sessions -F '#{session_name}|#{session_windows}|#{session_attached}|#{session_activity}' 2>/dev/null || true";
     cmd.args(NO_FORWARDS);
     cmd.args([
@@ -107,22 +107,45 @@ pub async fn list_remote_sessions(
         host_key_policy.ssh_option_arg(),
         "-o",
         "ConnectTimeout=6",
-        ssh_target,
+        "--",
+        &ssh_target.dest,
         remote_cmd,
     ]);
 
-    let output = match timeout(Duration::from_secs(8), cmd.output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => return Err(format!("ssh error: {err}")),
-        Err(_) => return Err("Timed out listing remote tmux sessions".to_string()),
+    let output = match crate::ssh::run_capped_output(
+        &mut cmd,
+        Duration::from_secs(8),
+        256 * 1024,
+        64 * 1024,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(crate::ssh::CappedCmdError::Timeout) => {
+            return Err("Timed out listing remote tmux sessions".to_string());
+        }
+        Err(err) => return Err(format!("ssh error: {err}")),
     };
 
     if !output.status.success() {
         let raw_stderr = String::from_utf8_lossy(&output.stderr);
-        let enriched = enrich_host_key_error(&raw_stderr, ssh_target, host_key_policy);
+        if crate::ssh::tailscale_auth::is_tailscale_check_mode_error(
+            &raw_stderr,
+            ssh_target.port_override == Some(22),
+        ) {
+            return Err(crate::ssh::tailscale_auth::format_tailscale_auth_summary(
+                &raw_stderr,
+            ));
+        }
+        let enriched = enrich_host_key_error(
+            &raw_stderr,
+            ssh_target.effective_host_for_error(),
+            host_key_policy,
+        );
         let stderr = enriched
             .lines()
-            .next()
+            .find(|l| !l.trim().is_empty() && !l.trim().starts_with("sign_and_send_pubkey:"))
+            .or_else(|| enriched.lines().next())
             .unwrap_or("failed to query remote tmux")
             .trim()
             .to_string();
@@ -168,7 +191,7 @@ pub fn parse_tmux_sessions(raw: &str) -> Vec<RemoteTmuxSession> {
 /// Kill a remote `tmux` session.
 pub async fn kill_remote_session(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &SshTarget,
     session_name: &str,
     host_key_policy: HostKeyPolicy,
 ) -> Result<(), String> {
@@ -176,6 +199,7 @@ pub async fn kill_remote_session(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    ssh_target.apply_tokio_option(&mut cmd);
     let remote_cmd = format!("tmux kill-session -t {}", shell_quote(session_name));
     cmd.args(NO_FORWARDS);
     cmd.args([
@@ -186,16 +210,19 @@ pub async fn kill_remote_session(
         host_key_policy.ssh_option_arg(),
         "-o",
         "ConnectTimeout=6",
-        ssh_target,
+        "--",
+        &ssh_target.dest,
         &remote_cmd,
     ]);
 
-    match timeout(Duration::from_secs(8), cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => Ok(()),
-        Ok(Ok(out)) => {
+    match crate::ssh::run_capped_output(&mut cmd, Duration::from_secs(8), 64 * 1024, 64 * 1024)
+        .await
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
             let err = enrich_host_key_error(
                 &String::from_utf8_lossy(&out.stderr),
-                ssh_target,
+                ssh_target.effective_host_for_error(),
                 host_key_policy,
             );
             Err(if err.is_empty() {
@@ -204,15 +231,17 @@ pub async fn kill_remote_session(
                 err
             })
         }
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err("Timed out killing remote tmux session".to_string()),
+        Err(crate::ssh::CappedCmdError::Timeout) => {
+            Err("Timed out killing remote tmux session".to_string())
+        }
+        Err(err) => Err(err.to_string()),
     }
 }
 
 /// Rename a remote `tmux` session.
 pub async fn rename_remote_session(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &SshTarget,
     old_name: &str,
     new_name: &str,
     host_key_policy: HostKeyPolicy,
@@ -221,6 +250,7 @@ pub async fn rename_remote_session(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    ssh_target.apply_tokio_option(&mut cmd);
     let remote_cmd = format!(
         "tmux rename-session -t {} {}",
         shell_quote(old_name),
@@ -235,16 +265,19 @@ pub async fn rename_remote_session(
         host_key_policy.ssh_option_arg(),
         "-o",
         "ConnectTimeout=6",
-        ssh_target,
+        "--",
+        &ssh_target.dest,
         &remote_cmd,
     ]);
 
-    match timeout(Duration::from_secs(8), cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => Ok(()),
-        Ok(Ok(out)) => {
+    match crate::ssh::run_capped_output(&mut cmd, Duration::from_secs(8), 64 * 1024, 64 * 1024)
+        .await
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
             let err = enrich_host_key_error(
                 &String::from_utf8_lossy(&out.stderr),
-                ssh_target,
+                ssh_target.effective_host_for_error(),
                 host_key_policy,
             );
             Err(if err.is_empty() {
@@ -253,15 +286,17 @@ pub async fn rename_remote_session(
                 err
             })
         }
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err("Timed out renaming remote tmux session".to_string()),
+        Err(crate::ssh::CappedCmdError::Timeout) => {
+            Err("Timed out renaming remote tmux session".to_string())
+        }
+        Err(err) => Err(err.to_string()),
     }
 }
 
 /// Command attaching to a remote tmux session: `ssh -t <target> "tmux new-session -A -s <session>"`.
 pub fn remote_attach_command(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &SshTarget,
     session_name: &str,
     host_key_policy: HostKeyPolicy,
     landing_dir: Option<&str>,
@@ -271,10 +306,12 @@ pub fn remote_attach_command(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    ssh_target.apply_std_option(&mut cmd);
     let effective_dir = if let Some(dir) = landing_dir {
         if has_remote_command {
             eprintln!(
-                "ethyr: warning: host '{ssh_target}' defines OpenSSH RemoteCommand; preserving RemoteCommand instead of applying # dir: {dir}"
+                "ethyr: warning: host '{}' defines OpenSSH RemoteCommand; preserving RemoteCommand instead of applying # dir: {dir}",
+                ssh_target.dest
             );
             None
         } else {
@@ -285,7 +322,8 @@ pub fn remote_attach_command(
     };
     cmd.args(["-o", host_key_policy.ssh_option_arg()])
         .arg("-t")
-        .arg(ssh_target)
+        .arg("--")
+        .arg(&ssh_target.dest)
         .arg(build_remote_attach_cmd(session_name, effective_dir))
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -297,7 +335,7 @@ pub fn remote_attach_command(
 pub fn open_in_local_tmux_window(
     config_path: Option<&Path>,
     window_name: &str,
-    ssh_target: &str,
+    ssh_target: &SshTarget,
     remote_tmux_session: Option<&str>,
     host_key_policy: HostKeyPolicy,
 ) -> anyhow::Result<()> {
@@ -323,7 +361,7 @@ pub fn open_in_local_tmux_window(
 /// Open an SSH (or SSH+remote tmux) session in a vertical split pane of the current local `tmux` window.
 pub fn open_in_local_tmux_split(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &SshTarget,
     remote_tmux_session: Option<&str>,
     host_key_policy: HostKeyPolicy,
 ) -> anyhow::Result<()> {
@@ -354,7 +392,7 @@ pub fn open_in_local_tmux_split(
 pub fn open_local_tmux_cluster(
     config_path: Option<&Path>,
     window_name: &str,
-    targets: &[(String, String)], // (alias, ssh_target)
+    targets: &[(String, SshTarget)], // (alias, ssh_target)
     remote_tmux_session: Option<&str>,
     synchronize_panes: bool,
     host_key_policy: HostKeyPolicy,
@@ -489,15 +527,13 @@ mod tests {
 
         let cmd = build_ssh_shell_command(
             Some(Path::new("/tmp/ssh cfg")),
-            "prod.ts.net",
+            &SshTarget::new("prod.ts.net"),
             Some("work"),
             HostKeyPolicy::AcceptNew,
         );
-        assert!(
-            cmd.contains(
-                "ssh -F '/tmp/ssh cfg' -o StrictHostKeyChecking=accept-new -t prod.ts.net"
-            )
-        );
+        assert!(cmd.contains(
+            "ssh -F '/tmp/ssh cfg' -o StrictHostKeyChecking=accept-new -t -- prod.ts.net"
+        ));
         assert!(cmd.contains("tmux new-session -A -s work"));
 
         // `# dir:` applies `-c "$target_dir"` to tmux new-session (only affects new sessions, preserves existing)

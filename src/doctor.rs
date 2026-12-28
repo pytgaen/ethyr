@@ -537,7 +537,15 @@ fn check_optional_tailscale(path_dirs: &[PathBuf], enabled: bool) -> DoctorCheck
         };
     }
 
-    match find_executable_in_dirs(path_dirs, "tailscale") {
+    let found_tailscale = find_executable_in_dirs(path_dirs, "tailscale").or_else(|| {
+        let mac_bin = Path::new(crate::ssh::tailscale::MACOS_TAILSCALE_APP_BIN);
+        if cfg!(target_os = "macos") && is_executable_file(mac_bin) {
+            Some(mac_bin.to_path_buf())
+        } else {
+            None
+        }
+    });
+    match found_tailscale {
         Some(path) => DoctorCheck {
             id: "optional.tailscale",
             status: CheckStatus::Ok,
@@ -561,6 +569,22 @@ fn check_optional_tailscale(path_dirs: &[PathBuf], enabled: bool) -> DoctorCheck
 }
 
 fn find_executable_in_dirs(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let exts: Vec<String> = {
+        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        raw.split(';')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    };
+    #[cfg(not(windows))]
+    let exts: Vec<String> = Vec::new();
+    find_executable_with_exts(dirs, name, &exts)
+}
+
+fn find_executable_with_exts(dirs: &[PathBuf], name: &str, exts: &[String]) -> Option<PathBuf> {
+    let has_ext = Path::new(name).extension().is_some();
     for dir in dirs {
         if dir.as_os_str().is_empty() {
             continue;
@@ -568,6 +592,21 @@ fn find_executable_in_dirs(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
         let candidate = dir.join(name);
         if is_executable_file(&candidate) {
             return Some(candidate);
+        }
+        if !has_ext {
+            for ext in exts {
+                let with_ext = dir.join(format!("{name}{ext}"));
+                if is_executable_file(&with_ext) {
+                    return Some(with_ext);
+                }
+                let lower = ext.to_ascii_lowercase();
+                if lower != *ext {
+                    let with_lower = dir.join(format!("{name}{lower}"));
+                    if is_executable_file(&with_lower) {
+                        return Some(with_lower);
+                    }
+                }
+            }
         }
     }
     None
@@ -627,6 +666,16 @@ mod tests {
             .iter()
             .find(|c| c.id == id)
             .unwrap_or_else(|| panic!("missing check {id}"))
+    }
+
+    #[test]
+    fn pathext_lookup_finds_exe_extension_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = mk_fake_bin(dir.path(), "ssh.exe", "binary");
+        let exts = vec![".COM".to_string(), ".EXE".to_string(), ".CMD".to_string()];
+        let found = find_executable_with_exts(&[dir.path().to_path_buf()], "ssh", &exts).unwrap();
+        // Where the case of names does not matter, `ssh.EXE` is this file too.
+        assert!(found.as_os_str().eq_ignore_ascii_case(&fake), "{found:?}");
     }
 
     #[test]

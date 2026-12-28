@@ -1,5 +1,9 @@
 /target
-Cargo.lock
+/.zig-cache
+/dist
+/site
+__pycache__/
+*.pyc
 .DS_Store
 *.swp
 *.swo

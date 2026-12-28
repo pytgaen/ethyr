@@ -1,24 +1,266 @@
 name: CI
 
 # Manual only while the repository is private: every run costs Actions minutes.
+# Run it locally first, with act: see docs/maintainers/development.md.
 on:
   workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Also test and build on macOS and Windows (costs many more minutes)
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      all_platforms:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
 
 jobs:
-  check:
+  toolchain:
+    name: Read Rust version
     runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.version.outputs.rust }}
+      uv: ${{ steps.version.outputs.uv }}
+      zig: ${{ steps.version.outputs.zig }}
+      cargo-zigbuild: ${{ steps.version.outputs.cargo-zigbuild }}
+      msrv: ${{ steps.version.outputs.msrv }}
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - id: version
+        run: python3 scripts/ci-versions.py >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Lint
+    needs: toolchain
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
+        with:
+          toolchain: ${{ needs.toolchain.outputs.rust }}
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Run tests
-        run: cargo test
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo fmt --all -- --check
+      - name: Verify release scripts
+        run: python3 -m unittest discover -s tests -p 'test_release_scripts.py'
+      - name: Check install script
+        run: |
+          command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
+          shellcheck -s sh scripts/install.sh
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    needs: toolchain
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest is Apple silicon (arm64), the platform of the macOS archive.
+        os: ${{ fromJSON(inputs.all_platforms && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
+        with:
+          toolchain: ${{ needs.toolchain.outputs.rust }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked --all-features
+      # The tests are built apart: they leave no target/debug/ethyr.
+      - run: cargo build --locked
+      - name: Verify CLI reference
+        run: python scripts/generate-cli-reference.py --check
+
+  msrv:
+    # Stable name: the main branch ruleset requires this check by name.
+    name: Minimum Rust
+    needs: toolchain
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
+        with:
+          toolchain: ${{ needs.toolchain.outputs.msrv }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo check --locked --all-targets --all-features
+
+  security:
+    name: Advisories, licenses and sources
+    needs: toolchain
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+        with:
+          command: check advisories licenses sources
+          arguments: --locked --all-features
+          rust-version: ${{ needs.toolchain.outputs.rust }}
+
+  docs:
+    name: Documentation
+    needs: toolchain
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: ${{ needs.toolchain.outputs.uv }}
+      - run: uvx --with-requirements docs/requirements.txt zensical build --strict
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !env.ACT }}
+        with:
+          name: documentation-site
+          path: site/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Store documentation with act
+        if: ${{ env.ACT }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: documentation-site
+          path: site/
+          if-no-files-found: error
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: [toolchain, lint, test, msrv, security, docs]
+    runs-on: ${{ contains(matrix.target, 'apple') && 'macos-latest' || contains(matrix.target, 'windows') && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.all_platforms && '["x86_64-unknown-linux-musl","aarch64-unknown-linux-musl","aarch64-apple-darwin","x86_64-pc-windows-msvc"]' || '["x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"]') }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      BINARY: ${{ contains(matrix.target, 'windows') && 'ethyr.exe' || 'ethyr' }}
+      ASSET: ethyr-v${{ needs.toolchain.outputs.version }}-${{ matrix.target }}.${{ contains(matrix.target, 'windows') && 'zip' || 'tar.gz' }}
+      # Linux archives are cross-built, and the runner cannot start the arm64 one.
+      CROSS: ${{ contains(matrix.target, 'linux') }}
+      RUNNABLE: ${{ matrix.target != 'aarch64-unknown-linux-musl' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
+        with:
+          toolchain: ${{ needs.toolchain.outputs.rust }}
+          targets: ${{ matrix.target }}
+      # No cache here: release archives are built from a clean state.
+      - name: Install Zig
+        if: env.CROSS == 'true'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ needs.toolchain.outputs.zig }}
+          use-cache: false
+      - name: Install cargo-zigbuild
+        if: env.CROSS == 'true'
+        env:
+          CARGO_ZIGBUILD_VERSION: ${{ needs.toolchain.outputs.cargo-zigbuild }}
+        run: cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked
+      - name: Build Linux musl
+        if: env.CROSS == 'true'
+        run: |
+          ulimit -n 65536
+          cargo zigbuild --locked --release --target "$BUILD_TARGET"
+      - name: Build native macOS or Windows
+        if: env.CROSS == 'false'
+        env:
+          # Oldest macOS the archive runs on; other targets ignore it.
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --locked --release --target "$BUILD_TARGET"
+      - name: Check macOS architecture and minimum version
+        if: runner.os == 'macOS'
+        run: |
+          binary_path="target/$BUILD_TARGET/release/$BINARY"
+          test "$(lipo -archs "$binary_path")" = arm64
+          otool -l "$binary_path" | grep -A4 LC_BUILD_VERSION | grep -Eq '^ *minos 11\.0$'
+      - name: Check release CLI
+        if: env.RUNNABLE == 'true'
+        run: |
+          binary_path="target/$BUILD_TARGET/release/$BINARY"
+          "$binary_path" --version
+          "$binary_path" --help
+          "$binary_path" doctor --json
+      - name: Package executable, offline guide and provenance
+        run: |
+          extra=""
+          if [ "$RUNNABLE" = "false" ]; then
+            extra="--no-run-check"
+          fi
+          python scripts/package-release.py \
+            --binary "target/$BUILD_TARGET/release/$BINARY" \
+            --target "$BUILD_TARGET" \
+            --label "v${{ needs.toolchain.outputs.version }}" \
+            $extra
+      - name: Verify and exercise extracted archive
+        run: |
+          extra=""
+          if [ "$RUNNABLE" = "false" ]; then
+            extra="--skip-run"
+          fi
+          python scripts/smoke-archive.py "dist/$ASSET" $extra
+      - name: Install with the release install script
+        if: env.RUNNABLE == 'true' && runner.os != 'Windows'
+        run: python scripts/smoke-install.py "dist/$ASSET"
+      - name: Install with the release install script (Windows PowerShell and PowerShell 7)
+        if: env.RUNNABLE == 'true' && runner.os == 'Windows'
+        run: |
+          python scripts/smoke-install.py "dist/$ASSET" --shell powershell --modify-path
+          python scripts/smoke-install.py "dist/$ASSET" --shell pwsh
+      - name: Upload binary artifact
+        if: ${{ !env.ACT }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: binary-${{ matrix.target }}
+          path: |
+            dist/${{ env.ASSET }}
+            dist/${{ env.ASSET }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+      - name: Store binary artifact with act
+        if: ${{ env.ACT }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: |
+            dist/${{ env.ASSET }}
+            dist/${{ env.ASSET }}.sha256
+          if-no-files-found: error

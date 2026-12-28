@@ -302,21 +302,24 @@ impl SshLink {
     /// `socket` is the connection Files already shares, when the user had to type a password.
     pub fn new(
         config_path: Option<&Path>,
-        target: &str,
+        target: &crate::ssh::route::SshTarget,
         policy: HostKeyPolicy,
         socket: Option<&Path>,
     ) -> Self {
         let own_socket = match socket {
             Some(_) => None,
-            None => socket_dir()
-                .ok()
-                .map(|dir| socket_path_for(&dir, config_path, &format!("sync:{target}"))),
+            None => socket_dir().ok().map(|dir| {
+                socket_path_for(&dir, config_path, &format!("sync:{}", target.cache_key()))
+            }),
         };
         let mut args = vec!["ssh".to_string()];
         if let Some(cfg) = config_path {
             args.extend(["-F".to_string(), cfg.display().to_string()]);
         }
         let mut option = |value: String| args.extend(["-o".to_string(), value]);
+        for opt in target.ssh_option_args() {
+            option(opt);
+        }
         option("BatchMode=yes".into());
         option(policy.ssh_option_arg().to_string());
         option("ConnectTimeout=10".into());
@@ -336,7 +339,7 @@ impl SshLink {
                 .map(|arg| quote_for_rsync(arg))
                 .collect::<Vec<_>>()
                 .join(" "),
-            target: target.to_string(),
+            target: target.dest.clone(),
             policy,
             own_socket,
         }
@@ -349,6 +352,7 @@ impl SshLink {
         let _ = Command::new("ssh")
             .args(["-O", "exit", "-o"])
             .arg(format!("ControlPath={}", socket.display()))
+            .arg("--")
             .arg(&self.target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

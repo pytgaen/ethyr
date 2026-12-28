@@ -1,13 +1,12 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::config::SshHost;
 use crate::ssh::options::{HostKeyPolicy, NO_FORWARDS};
-use crate::ssh::route;
+use crate::ssh::{CappedCmdError, connect_host_port, route, run_capped_output};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PingStatus {
@@ -46,14 +45,18 @@ pub async fn probe_host(
         return probe_via_ssh(config_path, &host.alias, host_key_policy, start).await;
     }
 
-    let addr = format!("{}:{}", host.effective_host(), host.effective_port());
     let lan_timeout = if route::has_tailscale_fallback(host) {
         Duration::from_millis(600)
     } else {
         Duration::from_millis(2500)
     };
 
-    match timeout(lan_timeout, TcpStream::connect(&addr)).await {
+    match timeout(
+        lan_timeout,
+        connect_host_port(host.effective_host(), host.effective_port()),
+    )
+    .await
+    {
         Ok(Ok(_stream)) => PingStatus::Online(start.elapsed().as_millis()),
         lan_err => {
             if route::has_tailscale_fallback(host)
@@ -64,10 +67,15 @@ pub async fn probe_host(
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(ts.dns_name.as_str());
+                let ts_port = if ts.tailscale_ssh {
+                    22
+                } else {
+                    host.effective_port()
+                };
                 let ts_start = Instant::now();
                 if let Ok(Ok(_)) = timeout(
                     Duration::from_millis(2000),
-                    TcpStream::connect(format!("{ts_host}:22")),
+                    connect_host_port(ts_host, ts_port),
                 )
                 .await
                 {
@@ -103,12 +111,13 @@ async fn probe_via_ssh(
         "ConnectTimeout=3",
         "-o",
         "ConnectionAttempts=1",
+        "--",
         alias,
         "exit",
     ]);
 
-    match timeout(Duration::from_secs(4), cmd.output()).await {
-        Ok(Ok(out)) => {
+    match run_capped_output(&mut cmd, Duration::from_secs(4), 16 * 1024, 64 * 1024).await {
+        Ok(out) => {
             let ms = start.elapsed().as_millis();
             if out.status.success() {
                 return PingStatus::Online(ms);
@@ -127,7 +136,7 @@ async fn probe_via_ssh(
                 PingStatus::Offline(first_line)
             }
         }
-        Ok(Err(err)) => PingStatus::Offline(err.to_string()),
-        Err(_) => PingStatus::Offline("timeout".to_string()),
+        Err(CappedCmdError::Timeout) => PingStatus::Offline("timeout".to_string()),
+        Err(err) => PingStatus::Offline(err.to_string()),
     }
 }

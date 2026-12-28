@@ -4,12 +4,16 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-use crate::app::{App, SettingsModalState};
+use crate::app::{App, ModalListRect, SettingsModalState};
 use crate::config::settings::{SettingKind, SettingSource};
 use crate::ui::modals::centered_rect;
 use crate::ui::theme;
 
-pub fn render_settings_modal(frame: &mut Frame, app: &App, state: &SettingsModalState) {
+pub fn render_settings_modal(
+    frame: &mut Frame,
+    app: &App,
+    state: &SettingsModalState,
+) -> ModalListRect {
     let full = frame.area();
     let pct_x = if full.width < 80 { 96 } else { 86 };
     let height = full.height.saturating_sub(2).clamp(14, 34);
@@ -27,7 +31,7 @@ pub fn render_settings_modal(frame: &mut Frame, app: &App, state: &SettingsModal
     frame.render_widget(block, area);
 
     if inner.height < 8 || inner.width < 24 {
-        return;
+        return ModalListRect::default();
     }
 
     let chunks = Layout::default()
@@ -86,6 +90,7 @@ pub fn render_settings_modal(frame: &mut Frame, app: &App, state: &SettingsModal
 
     // Build visual rows (category headers + item rows) and track selected visual row
     let mut visual_rows: Vec<Line> = Vec::new();
+    let mut visual_row_map: Vec<Option<usize>> = Vec::new();
     let mut selected_visual_row = 0usize;
     let mut last_cat: Option<&str> = None;
     let total_w = chunks[1].width as usize;
@@ -99,12 +104,14 @@ pub fn render_settings_modal(frame: &mut Frame, app: &App, state: &SettingsModal
                     .fg(theme::accent_mauve())
                     .add_modifier(Modifier::BOLD),
             )));
+            visual_row_map.push(None);
         }
 
         let is_sel = pos == selected_pos;
         if is_sel {
             selected_visual_row = visual_rows.len();
         }
+        visual_row_map.push(Some(pos));
 
         let (val_str, source) = app.settings.display_value_and_source(&desc.id);
         let bg = if is_sel {
@@ -215,6 +222,11 @@ pub fn render_settings_modal(frame: &mut Frame, app: &App, state: &SettingsModal
     };
 
     let visible_slice: Vec<Line> = visual_rows.into_iter().skip(scroll).take(list_h).collect();
+    let row_map: Vec<Option<usize>> = visual_row_map
+        .into_iter()
+        .skip(scroll)
+        .take(list_h)
+        .collect();
     frame.render_widget(Paragraph::new(visible_slice), chunks[1]);
 
     // 3. Bottom detail inspector + feedback + hints
@@ -273,7 +285,7 @@ pub fn render_settings_modal(frame: &mut Frame, app: &App, state: &SettingsModal
         Line::from(vec![
             Span::styled(" Enter", theme::key_badge_style()),
             Span::styled(" Save value  ", theme::muted_style()),
-            Span::styled("Ctrl+u", theme::key_badge_style()),
+            Span::styled("Ctrl+U", theme::key_badge_style()),
             Span::styled(" Clear  ", theme::muted_style()),
             Span::styled("Esc", theme::key_badge_style()),
             Span::styled(" Cancel edit", theme::muted_style()),
@@ -290,25 +302,24 @@ pub fn render_settings_modal(frame: &mut Frame, app: &App, state: &SettingsModal
             Span::styled(" Filter  ", theme::muted_style()),
             Span::styled("E", theme::key_badge_style()),
             Span::styled(" Raw TOML  ", theme::muted_style()),
-            Span::styled("Esc", theme::key_badge_style()),
+            Span::styled("Esc/q", theme::key_badge_style()),
             Span::styled(" Close", theme::muted_style()),
         ])
     };
     detail_lines.push(hints);
 
     frame.render_widget(Paragraph::new(detail_lines), chunks[2]);
+    ModalListRect {
+        list_area: chunks[1],
+        row_map,
+    }
 }
 
-fn truncate_pad(text: &str, width: usize) -> String {
-    if width == 0 {
+fn truncate_pad(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
         return String::new();
     }
-    let count = text.chars().count();
-    if count > width {
-        let mut s: String = text.chars().take(width.saturating_sub(1)).collect();
-        s.push('…');
-        s
-    } else {
-        format!("{text}{}", " ".repeat(width - count))
-    }
+    let truncated = crate::ui::text::truncate_end(text, max_width);
+    let w = crate::ui::text::width(&truncated);
+    format!("{truncated}{}", " ".repeat(max_width.saturating_sub(w)))
 }

@@ -104,6 +104,7 @@ fn decoration_pills(
     decorations: &str,
     worktree_hint: Option<&str>,
     is_base: bool,
+    branches: &[GitBranchInfo],
     bg: Color,
     max_width: usize,
 ) -> (Vec<Span<'static>>, usize) {
@@ -154,29 +155,36 @@ fn decoration_pills(
             );
         } else if let Some(tag) = tok.strip_prefix("tag: ") {
             push_pill(
-                format!("[🏷 {}]", truncate_middle(tag.trim(), 16)),
+                format!("[# {}]", truncate_middle(tag.trim(), 16)),
                 theme::accent_yellow(),
                 bg,
                 true,
             );
-        } else if tok.contains('/')
-            && !tok.starts_with("agent/")
-            && !tok.starts_with("feat/")
-            && !tok.starts_with("fix/")
-        {
-            push_pill(
-                format!("[{}]", truncate_middle(tok, 18)),
-                theme::text_muted(),
-                bg,
-                false,
-            );
         } else {
-            push_pill(
-                format!("[{}]", truncate_middle(tok, 20)),
-                theme::accent_blue(),
-                bg,
-                true,
-            );
+            let is_known_remote = branches.iter().any(|b| b.is_remote && b.name == tok);
+            let is_known_local = branches.iter().any(|b| !b.is_remote && b.name == tok);
+            let treat_as_remote = if is_known_remote {
+                true
+            } else if is_known_local {
+                false
+            } else {
+                tok.starts_with("origin/") || tok.starts_with("upstream/")
+            };
+            if treat_as_remote {
+                push_pill(
+                    format!("[{}]", truncate_middle(tok, 18)),
+                    theme::text_muted(),
+                    bg,
+                    false,
+                );
+            } else {
+                push_pill(
+                    format!("[{}]", truncate_middle(tok, 20)),
+                    theme::accent_blue(),
+                    bg,
+                    true,
+                );
+            }
         }
     }
 
@@ -247,8 +255,9 @@ fn divergence_cell(b: &GitBranchInfo) -> Cell<'static> {
 pub fn render_git_tower_modal(frame: &mut Frame, state: &GitTowerState) -> GitTowerLayoutRect {
     let mut layout = GitTowerLayoutRect::default();
     let full = frame.area();
-    let height = full.height.saturating_sub(2).max(18);
-    let area = centered_rect(95, height, full);
+    let pct_x = if full.width < 80 { 98 } else { 95 };
+    let height = full.height.saturating_sub(2).min(full.height).max(12);
+    let area = centered_rect(pct_x, height, full);
     frame.render_widget(Clear, area);
 
     let r = &state.radar;
@@ -344,36 +353,53 @@ fn render_tab_and_filter_bar(
         }
     };
 
-    let tab_items = [
-        (
-            GitTowerTab::Graph,
-            format!("[1] {}", GitTowerTab::Graph.label()),
-        ),
-        (
-            GitTowerTab::Branches,
-            format!(
-                "[2] {} ({})",
-                GitTowerTab::Branches.label(),
-                state.bundle.branches.len().max(r.branch_count)
+    let compact_tabs = area.width < 82;
+    let tab_items = if compact_tabs {
+        [
+            (GitTowerTab::Graph, "[1]Gr".to_string()),
+            (
+                GitTowerTab::Branches,
+                format!("[2]Br({})", state.bundle.branches.len().max(r.branch_count)),
             ),
-        ),
-        (
-            GitTowerTab::Worktrees,
-            format!("[3] {} ({})", GitTowerTab::Worktrees.label(), wt_count),
-        ),
-        (
-            GitTowerTab::Tags,
-            format!(
-                "[4] {} ({})",
-                GitTowerTab::Tags.label(),
-                state.bundle.tags.len().max(r.tag_count)
+            (GitTowerTab::Worktrees, format!("[3]Wt({wt_count})")),
+            (
+                GitTowerTab::Tags,
+                format!("[4]Tg({})", state.bundle.tags.len().max(r.tag_count)),
             ),
-        ),
-        (
-            GitTowerTab::Dirty,
-            format!("[5] {} (*{})", GitTowerTab::Dirty.label(), r.dirty_count()),
-        ),
-    ];
+            (GitTowerTab::Dirty, format!("[5]*{}", r.dirty_count())),
+        ]
+    } else {
+        [
+            (
+                GitTowerTab::Graph,
+                format!("[1] {}", GitTowerTab::Graph.label()),
+            ),
+            (
+                GitTowerTab::Branches,
+                format!(
+                    "[2] {} ({})",
+                    GitTowerTab::Branches.label(),
+                    state.bundle.branches.len().max(r.branch_count)
+                ),
+            ),
+            (
+                GitTowerTab::Worktrees,
+                format!("[3] {} ({})", GitTowerTab::Worktrees.label(), wt_count),
+            ),
+            (
+                GitTowerTab::Tags,
+                format!(
+                    "[4] {} ({})",
+                    GitTowerTab::Tags.label(),
+                    state.bundle.tags.len().max(r.tag_count)
+                ),
+            ),
+            (
+                GitTowerTab::Dirty,
+                format!("[5] {} (*{})", GitTowerTab::Dirty.label(), r.dirty_count()),
+            ),
+        ]
+    };
 
     let mut x = area.x;
     let mut spans = Vec::new();
@@ -566,6 +592,7 @@ fn render_graph_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) -> us
                 &g.decorations,
                 g.worktree_hint.as_deref(),
                 is_base,
+                &state.bundle.branches,
                 bg,
                 max_dec,
             );
@@ -1121,6 +1148,7 @@ fn render_bottom_context_pane(frame: &mut Frame, area: Rect, state: &GitTowerSta
                         &m.decorations,
                         None,
                         false,
+                        &state.bundle.branches,
                         bg,
                         w.saturating_sub(used + 12),
                     );
@@ -1377,7 +1405,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &GitTowerState) {
             Span::styled(" filter  ", theme::muted_style()),
             Span::styled("Enter", theme::key_badge_style()),
             Span::styled(" lock filter  ", theme::muted_style()),
-            Span::styled("Ctrl+u", theme::key_badge_style()),
+            Span::styled("Ctrl+U", theme::key_badge_style()),
             Span::styled(" clear  ", theme::muted_style()),
             Span::styled("Esc", theme::key_badge_style()),
             Span::styled(" exit filter", theme::muted_style()),
@@ -1389,38 +1417,38 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &GitTowerState) {
                 Span::styled(" tabs  ", theme::muted_style()),
                 Span::styled("/", theme::key_badge_style()),
                 Span::styled(" filter  ", theme::muted_style()),
-                Span::styled("a", theme::key_badge_style()),
-                Span::styled(" all/cur  ", theme::muted_style()),
-                Span::styled("Tab", theme::key_badge_style()),
-                Span::styled(" files  ", theme::muted_style()),
+                Span::styled("f", theme::key_badge_style()),
+                Span::styled(" fetch  ", theme::muted_style()),
+                Span::styled("P", theme::key_badge_style()),
+                Span::styled(" pull ff  ", theme::muted_style()),
+                Span::styled("F5", theme::key_badge_style()),
+                Span::styled(" refresh  ", theme::muted_style()),
                 Span::styled("F", theme::key_badge_style()),
                 Span::styled(" diff  ", theme::muted_style()),
                 Span::styled("b/B", theme::key_badge_style()),
                 Span::styled(" base  ", theme::muted_style()),
                 Span::styled("K", theme::key_badge_style()),
-                Span::styled(" checkpoint  ", theme::muted_style()),
-                Span::styled("p", theme::key_badge_style()),
-                Span::styled(" panelize  ", theme::muted_style()),
+                Span::styled(" cp  ", theme::muted_style()),
                 Span::styled("Esc", theme::key_badge_style()),
                 Span::styled(" close", theme::muted_style()),
             ]),
             GitTowerTab::Branches => Line::from(vec![
                 Span::styled(" 1-5", theme::key_badge_style()),
                 Span::styled(" tabs  ", theme::muted_style()),
-                Span::styled("/", theme::key_badge_style()),
-                Span::styled(" filter  ", theme::muted_style()),
+                Span::styled("c", theme::key_badge_style()),
+                Span::styled(" switch  ", theme::muted_style()),
+                Span::styled("f", theme::key_badge_style()),
+                Span::styled(" fetch  ", theme::muted_style()),
+                Span::styled("P", theme::key_badge_style()),
+                Span::styled(" pull ff  ", theme::muted_style()),
                 Span::styled("n", theme::key_badge_style()),
                 Span::styled(" new  ", theme::muted_style()),
-                Span::styled("c", theme::key_badge_style()),
-                Span::styled(" checkout  ", theme::muted_style()),
                 Span::styled("d", theme::key_badge_style()),
                 Span::styled(" del  ", theme::muted_style()),
-                Span::styled("Tab", theme::key_badge_style()),
-                Span::styled(" files  ", theme::muted_style()),
+                Span::styled("F5", theme::key_badge_style()),
+                Span::styled(" refresh  ", theme::muted_style()),
                 Span::styled("F", theme::key_badge_style()),
                 Span::styled(" diff  ", theme::muted_style()),
-                Span::styled("b/B", theme::key_badge_style()),
-                Span::styled(" base  ", theme::muted_style()),
                 Span::styled("Esc", theme::key_badge_style()),
                 Span::styled(" close", theme::muted_style()),
             ]),
@@ -1430,13 +1458,13 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &GitTowerState) {
                 Span::styled("Enter", theme::key_badge_style()),
                 Span::styled(" jump  ", theme::muted_style()),
                 Span::styled("=", theme::key_badge_style()),
-                Span::styled(" dual-pane diff  ", theme::muted_style()),
+                Span::styled(" dual-pane  ", theme::muted_style()),
                 Span::styled("d", theme::key_badge_style()),
                 Span::styled(" remove  ", theme::muted_style()),
-                Span::styled("Tab/F", theme::key_badge_style()),
-                Span::styled(" files/diff  ", theme::muted_style()),
-                Span::styled("K", theme::key_badge_style()),
-                Span::styled(" checkpoint  ", theme::muted_style()),
+                Span::styled("f/P", theme::key_badge_style()),
+                Span::styled(" fetch/pull  ", theme::muted_style()),
+                Span::styled("F5", theme::key_badge_style()),
+                Span::styled(" refresh  ", theme::muted_style()),
                 Span::styled("Esc", theme::key_badge_style()),
                 Span::styled(" close", theme::muted_style()),
             ]),
@@ -1446,15 +1474,15 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &GitTowerState) {
                 Span::styled("/", theme::key_badge_style()),
                 Span::styled(" filter  ", theme::muted_style()),
                 Span::styled("K", theme::key_badge_style()),
-                Span::styled(" +checkpoint  ", theme::muted_style()),
+                Span::styled(" +cp  ", theme::muted_style()),
                 Span::styled("R", theme::key_badge_style()),
-                Span::styled(" restore file  ", theme::muted_style()),
+                Span::styled(" restore  ", theme::muted_style()),
                 Span::styled("d", theme::key_badge_style()),
-                Span::styled(" del CP  ", theme::muted_style()),
-                Span::styled("Tab/F", theme::key_badge_style()),
-                Span::styled(" files/diff  ", theme::muted_style()),
-                Span::styled("b/B", theme::key_badge_style()),
-                Span::styled(" base  ", theme::muted_style()),
+                Span::styled(" del cp  ", theme::muted_style()),
+                Span::styled("f", theme::key_badge_style()),
+                Span::styled(" fetch  ", theme::muted_style()),
+                Span::styled("F5", theme::key_badge_style()),
+                Span::styled(" refresh  ", theme::muted_style()),
                 Span::styled("Esc", theme::key_badge_style()),
                 Span::styled(" close", theme::muted_style()),
             ]),
@@ -1462,17 +1490,17 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &GitTowerState) {
                 Span::styled(" 1-5", theme::key_badge_style()),
                 Span::styled(" tabs  ", theme::muted_style()),
                 Span::styled("Enter/F", theme::key_badge_style()),
-                Span::styled(" diff HEAD  ", theme::muted_style()),
+                Span::styled(" diff  ", theme::muted_style()),
                 Span::styled("e", theme::key_badge_style()),
                 Span::styled(" edit  ", theme::muted_style()),
                 Span::styled("s/Space", theme::key_badge_style()),
                 Span::styled(" stage  ", theme::muted_style()),
                 Span::styled("u", theme::key_badge_style()),
                 Span::styled(" revert  ", theme::muted_style()),
-                Span::styled("K", theme::key_badge_style()),
-                Span::styled(" checkpoint  ", theme::muted_style()),
-                Span::styled("p", theme::key_badge_style()),
-                Span::styled(" panelize  ", theme::muted_style()),
+                Span::styled("f/P", theme::key_badge_style()),
+                Span::styled(" fetch/pull  ", theme::muted_style()),
+                Span::styled("F5", theme::key_badge_style()),
+                Span::styled(" refresh  ", theme::muted_style()),
                 Span::styled("Esc", theme::key_badge_style()),
                 Span::styled(" close", theme::muted_style()),
             ]),

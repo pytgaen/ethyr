@@ -1,0 +1,38 @@
+name: Bug report
+description: Report an unexpected TUI, CLI, SSH, SFTP, editor or Git behavior
+body:
+  - type: markdown
+    attributes:
+      value: "Mask private hostnames, IP addresses, usernames, SSH keys, and sensitive file paths."
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: "OS, terminal emulator (e.g. Ghostty, Kitty, iTerm2, tmux), and output of `ethyr --version`"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - "[1] Hosts / SSH / Tailscale"
+        - "[2] Files / SFTP / Rsync"
+        - "Mini-editor / Preview / Diff"
+        - "Git Control Tower / Staging"
+        - "[3] Tunnels / [4] Snippets"
+        - "CLI / Settings / Completions"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Diagnostics
+      description: "Sanitized output of `ethyr doctor --json` (optional but helpful)"
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: "Steps or command, expected behavior, observed behavior, and sanitized errors."
+    validations:
+      required: true

@@ -56,6 +56,44 @@ pub fn resolve_write_target(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other("too many levels of symbolic links"))
 }
 
+/// Create `dir` if missing and enforce private `0o700` permissions on Unix.
+/// Refuses symlinks so pre-created links in shared directories cannot redirect writes.
+pub fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                bail!("Refusing symlink for private directory {}", dir.display());
+            }
+            if !meta.is_dir() {
+                bail!("{} exists and is not a directory", dir.display());
+            }
+        } else {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("Failed to create private directory {}", dir.display()))?;
+        }
+        let meta = fs::symlink_metadata(dir)
+            .with_context(|| format!("Failed to inspect directory {}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            bail!("Refusing invalid private directory {}", dir.display());
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("Failed to set 0700 permissions on {}", dir.display()))?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create private directory {}", dir.display()))?;
+        Ok(())
+    }
+}
+
 /// Directory holding `path` (`.` for a bare file name).
 pub fn parent_dir(path: &Path) -> &Path {
     path.parent()
@@ -202,5 +240,19 @@ mod tests {
         symlink("loop", &looped).unwrap();
         assert!(atomic_write(&looped, b"x", WriteMode::Force(0o600)).is_err());
         assert!(atomic_write(dir.path(), b"x", WriteMode::Force(0o600)).is_err());
+    }
+
+    #[test]
+    fn ensure_private_dir_sets_0700_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let priv_dir = dir.path().join("private");
+        ensure_private_dir(&priv_dir).unwrap();
+        assert_eq!(mode_of(&priv_dir), 0o700);
+
+        let target = dir.path().join("real");
+        fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link_dir");
+        symlink(&target, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
     }
 }

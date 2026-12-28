@@ -9,7 +9,7 @@ use super::parser::{
     split_directive, split_inline_comment,
 };
 use super::{ForwardRule, HostDraft};
-use crate::fsutil::{WriteMode, atomic_write, parent_dir};
+use crate::fsutil::{WriteMode, atomic_write, ensure_private_dir, parent_dir};
 
 const MAX_BACKUPS: usize = 20;
 
@@ -21,7 +21,7 @@ pub fn backup_config(config_path: &Path) -> anyhow::Result<Option<PathBuf>> {
 
     let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
     let backup_dir = parent.join(".ethyr-backups");
-    fs::create_dir_all(&backup_dir).with_context(|| {
+    ensure_private_dir(&backup_dir).with_context(|| {
         format!(
             "Failed to create backup directory: {}",
             backup_dir.display()
@@ -601,6 +601,17 @@ pub fn remove_forward_in_str(
     Ok(join_lines(&lines))
 }
 
+fn format_ssh_directive_value(val: &str) -> String {
+    let trimmed = val.trim();
+    if trimmed.chars().any(char::is_whitespace)
+        && !(trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+    {
+        format!("\"{trimmed}\"")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn apply_directive(block: &mut Vec<String>, indent: &str, directive: &str, value: Option<&str>) {
     let mut found_idx = None;
     for (i, line) in block.iter().enumerate().skip(1) {
@@ -614,17 +625,29 @@ fn apply_directive(block: &mut Vec<String>, indent: &str, directive: &str, value
 
     match (found_idx, value) {
         (Some(i), Some(val)) => {
+            if let Some((_, existing_raw)) = split_directive(&block[i]) {
+                let existing_clean = split_inline_comment(existing_raw)
+                    .0
+                    .trim()
+                    .trim_matches('"');
+                if existing_clean == val.trim().trim_matches('"') {
+                    // Preserve unchanged directive verbatim (including existing quoting/comments).
+                    return;
+                }
+            }
             let comment_suffix = split_directive(&block[i])
                 .and_then(|(_, v)| split_inline_comment(v).1)
                 .unwrap_or("")
                 .to_string();
-            block[i] = format!("{indent}{directive} {val}{comment_suffix}");
+            let formatted = format_ssh_directive_value(val);
+            block[i] = format!("{indent}{directive} {formatted}{comment_suffix}");
         }
         (Some(i), None) => {
             block.remove(i);
         }
         (None, Some(val)) => {
-            block.push(format!("{indent}{directive} {val}"));
+            let formatted = format_ssh_directive_value(val);
+            block.push(format!("{indent}{directive} {formatted}"));
         }
         (None, None) => {}
     }
@@ -650,7 +673,10 @@ fn render_new_host_block(draft: &HostDraft) -> Vec<String> {
         out.push(format!("    Port {port}"));
     }
     if let Some(v) = non_empty(&draft.identity_file) {
-        out.push(format!("    IdentityFile {v}"));
+        out.push(format!(
+            "    IdentityFile {}",
+            format_ssh_directive_value(&v)
+        ));
     }
     if let Some(v) = non_empty(&draft.proxy_jump) {
         out.push(format!("    ProxyJump {v}"));
@@ -1068,5 +1094,32 @@ Host api-prod
             assert!(err.to_string().contains("Windows-1252"), "{err}");
             assert_eq!(fs::read(&cfg).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn preserves_and_requotes_identity_file_paths_containing_spaces() {
+        let content = "\
+Host spaced
+    HostName 192.0.2.10
+    User deploy
+    IdentityFile \"/home/dev/my keys/id ed25519\"
+";
+        let hosts =
+            crate::config::parser::parse_config_str(content, Path::new("/tmp/config"), false).0;
+        assert_eq!(hosts.len(), 1);
+        let unchanged = hosts[0].to_draft();
+        let saved = update_host_in_str(content, "spaced", &unchanged).unwrap();
+        assert!(
+            saved.contains("IdentityFile \"/home/dev/my keys/id ed25519\""),
+            "unchanged quoted IdentityFile must keep quotes:\n{saved}"
+        );
+
+        let mut modified = unchanged;
+        modified.identity_file = "/tmp/other key dir/id_ed25519".into();
+        let updated = update_host_in_str(content, "spaced", &modified).unwrap();
+        assert!(
+            updated.contains("IdentityFile \"/tmp/other key dir/id_ed25519\""),
+            "updated IdentityFile with space must be quoted:\n{updated}"
+        );
     }
 }

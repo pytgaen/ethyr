@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 744 744" role="img" aria-labelledby="mark-title mark-desc">
+  <title id="mark-title">ethyr</title>
+  <desc id="mark-desc">A rounded dark slate terminal mark with a cyan prompt chevron and dual-pane amber bars.</desc>
+  <defs>
+    <linearGradient id="mark-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#1a1f36"/>
+      <stop offset="1" stop-color="#0f1324"/>
+    </linearGradient>
+    <linearGradient id="mark-cyan" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#58b9f6"/>
+      <stop offset="1" stop-color="#89e0ff"/>
+    </linearGradient>
+    <linearGradient id="mark-amber" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#f3b659"/>
+      <stop offset="1" stop-color="#ffd584"/>
+    </linearGradient>
+  </defs>
+  <rect width="744" height="744" rx="152" fill="url(#mark-bg)"/>
+  <rect x="96" y="128" width="552" height="488" rx="64" fill="none" stroke="#39446b" stroke-width="26"/>
+  <line x1="372" y1="142" x2="372" y2="602" stroke="#39446b" stroke-width="22"/>
+  <path d="M180 286l96 86-96 86" fill="none" stroke="url(#mark-cyan)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="210" y1="498" x2="312" y2="498" stroke="#f1f5ff" stroke-width="34" stroke-linecap="round"/>
+  <rect x="430" y="246" width="154" height="42" rx="21" fill="url(#mark-amber)"/>
+  <rect x="430" y="348" width="118" height="42" rx="21" fill="url(#mark-cyan)"/>
+  <rect x="430" y="450" width="154" height="42" rx="21" fill="#8fa0cb"/>
+</svg>

@@ -1,0 +1,54 @@
+# Example ~/.ssh/config annotated for ethyr
+#
+# Standard OpenSSH ignores `#` comments, so this file remains 100% compatible
+# with plain `ssh`, `scp`, `rsync`, and `sftp`.
+#
+# ethyr recognizes three optional comment directives before or inside a Host block:
+#   # tags: a, b, c        (or `# ethyr-tags:`)  -> filter with `tag:a` and prod guard
+#   # dir: /path/on/host   (or `# ethyr-dir:`)   -> landing directory for SSH & SFTP
+#   # pinned: true                               -> pin the host to the top of [1] Hosts
+# Any other comment directly above a `Host` block is shown as the host note.
+
+# Include modular host files (ethyr resolves Includes recursively)
+Include config.d/*.conf
+
+# Primary production web node (protected by default prod_guard via `prod` tag)
+# tags: prod, web, eu-west
+# dir: /srv/app
+# pinned: true
+Host web-prod-1
+    HostName 198.51.100.10
+    User deploy
+    Port 22
+    IdentityFile ~/.ssh/id_ed25519_prod
+    LocalForward 127.0.0.1:8080 127.0.0.1:80
+
+# Internal database reachable through a bastion (Jump host)
+# tags: prod, db
+# dir: /var/lib/postgresql
+Host db-prod-1
+    HostName 10.20.0.42
+    User postgres
+    ProxyJump bastion
+    LocalForward 127.0.0.1:15432 127.0.0.1:5432
+
+# Bastion / SOCKS5 proxy
+# tags: infra, jump
+Host bastion
+    HostName bastion.example.com
+    User ops
+    IdentityFile ~/.ssh/id_ed25519_prod
+    DynamicForward 127.0.0.1:1080
+
+# Homelab workstation (auto-matched with Tailscale peer if hostname/IP matches)
+# tags: homelab, dev
+# dir: ~/src
+Host homelab
+    HostName 192.0.2.50
+    User dev
+
+# Git forge entry (can be hidden in [1] Hosts via `hide_git = true`)
+Host github.com
+    HostName github.com
+    User git
+    IdentityFile ~/.ssh/id_ed25519

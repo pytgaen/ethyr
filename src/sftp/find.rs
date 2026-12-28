@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use anyhow::bail;
 use chrono::DateTime;
-use tokio::time::timeout;
 
 use crate::ssh::options::{HostKeyPolicy, NO_FORWARDS};
 
@@ -216,21 +215,24 @@ fn file_contains_text(path: &Path, size: u64, needle: &str, case_sensitive: bool
     }
 }
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+use crate::ssh::sh_quote;
 
 /// Recursively search a remote directory via SSH (`find`, plus `grep -I -l` if content is set).
 pub async fn remote_find(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &crate::ssh::route::SshTarget,
     host_key_policy: HostKeyPolicy,
     control_path: Option<&Path>,
     root_dir: &str,
     query: &FindQuery,
 ) -> Result<(Vec<FileEntry>, bool), String> {
     let limit = query.max_results.max(1);
-    let root_q = sh_quote(root_dir);
+    let safe_root = if root_dir.starts_with(['-', '!', '(', ')']) {
+        format!("./{root_dir}")
+    } else {
+        root_dir.to_string()
+    };
+    let root_q = sh_quote(&safe_root);
     let mut parts = vec![format!("find {root_q}")];
 
     // Prune ignored or hidden directories cleanly before descending.
@@ -298,6 +300,7 @@ pub async fn remote_find(
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    ssh_target.apply_tokio_option(&mut cmd);
     cmd.args(NO_FORWARDS);
     cmd.args([
         "-T",
@@ -314,15 +317,38 @@ pub async fn remote_find(
             .arg("-o")
             .arg(format!("ControlPath={}", sock.display()));
     }
-    cmd.arg(ssh_target).arg(script);
+    cmd.arg("--").arg(&ssh_target.dest).arg(script);
 
-    let output = match timeout(Duration::from_secs(30), cmd.output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => return Err(format!("ssh error: {err}")),
-        Err(_) => return Err("Remote search timed out".to_string()),
+    let output = match crate::ssh::run_capped_output(
+        &mut cmd,
+        Duration::from_secs(30),
+        8 * 1024 * 1024,
+        128 * 1024,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(crate::ssh::CappedCmdError::Timeout) => {
+            return Err("Remote search timed out".to_string());
+        }
+        Err(err) => return Err(format!("ssh error: {err}")),
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() && stdout.trim().is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr.lines().next().unwrap_or("").trim();
+        if !first.is_empty() || output.status.code() == Some(255) {
+            return Err(if first.is_empty() {
+                format!(
+                    "Remote search failed (exit {})",
+                    output.status.code().unwrap_or(-1)
+                )
+            } else {
+                first.to_string()
+            });
+        }
+    }
     Ok(parse_remote_find_output(root_dir, &stdout, limit))
 }
 

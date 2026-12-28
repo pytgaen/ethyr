@@ -5,12 +5,17 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-use crate::app::{App, HistoryModalState};
+use crate::app::{App, HistoryModalState, ModalListRect};
 use crate::config::history::ConnectionKind;
 use crate::ui::modals::centered_rect;
+use crate::ui::text::{truncate_end, truncate_middle, width};
 use crate::ui::theme;
 
-pub fn render_history_modal(frame: &mut Frame, app: &App, state: &HistoryModalState) {
+pub fn render_history_modal(
+    frame: &mut Frame,
+    app: &App,
+    state: &HistoryModalState,
+) -> ModalListRect {
     let full = frame.area();
     let pct_x = if full.width < 80 { 94 } else { 78 };
     let height = full.height.saturating_sub(2).clamp(12, 24);
@@ -36,7 +41,7 @@ pub fn render_history_modal(frame: &mut Frame, app: &App, state: &HistoryModalSt
     frame.render_widget(block, area);
 
     if inner.height < 4 || inner.width < 16 {
-        return;
+        return ModalListRect::default();
     }
 
     let chunks = Layout::default()
@@ -82,15 +87,33 @@ pub fn render_history_modal(frame: &mut Frame, app: &App, state: &HistoryModalSt
     let now_ts = Utc::now().timestamp();
 
     let mut rows = Vec::with_capacity(list_h);
+    let mut row_map = Vec::with_capacity(list_h);
     if matched.is_empty() {
-        rows.push(Line::from(Span::styled(
-            "   No recorded connections yet.",
-            theme::muted_style(),
-        )));
+        let msg = if state.query.is_empty() {
+            "   No recorded connections yet.".to_string()
+        } else {
+            format!(
+                "   No history entries match '{}' — press Esc or Ctrl+U to clear.",
+                state.query
+            )
+        };
+        rows.push(Line::from(Span::styled(msg, theme::muted_style())));
     } else {
+        let inner_w = chunks[1].width as usize;
+        let kind_col = 12usize.min(inner_w / 4).max(6);
+        let elapsed_col = 10usize;
+        let target_col = inner_w
+            .saturating_sub(3 + kind_col + 1 + elapsed_col + 1)
+            .max(8);
         for (vis_idx, &entry_idx) in matched.iter().enumerate().skip(scroll).take(list_h) {
+            row_map.push(Some(vis_idx));
             let entry = &app.history.entries[entry_idx];
             let is_sel = vis_idx == selected;
+            let row_style = if is_sel {
+                theme::selected_row_style(true)
+            } else {
+                Style::default().bg(theme::bg_surface())
+            };
             let bg = if is_sel {
                 theme::bg_highlight()
             } else {
@@ -111,38 +134,45 @@ pub fn render_history_modal(frame: &mut Frame, app: &App, state: &HistoryModalSt
                 None => entry.alias.clone(),
             };
             let elapsed = entry.elapsed_label(now_ts);
+            let kind_t = truncate_end(&kind_badge, kind_col);
+            let kind_pad = " ".repeat(kind_col.saturating_sub(width(&kind_t)));
+            let target_t = truncate_middle(&target, target_col);
+            let target_pad = " ".repeat(target_col.saturating_sub(width(&target_t)));
 
-            rows.push(Line::from(vec![
-                Span::styled(
-                    marker,
-                    Style::default()
-                        .fg(if is_sel {
-                            theme::accent_blue()
-                        } else {
-                            theme::text_muted()
-                        })
-                        .bg(bg),
-                ),
-                Span::styled(
-                    format!("{:<12} ", kind_badge),
-                    Style::default()
-                        .fg(kind_color)
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{:<28} ", target),
-                    Style::default()
-                        .fg(theme::text_primary())
-                        .bg(bg)
-                        .add_modifier(if is_sel {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                ),
-                Span::styled(elapsed, Style::default().fg(theme::text_muted()).bg(bg)),
-            ]));
+            rows.push(
+                Line::from(vec![
+                    Span::styled(
+                        marker,
+                        Style::default()
+                            .fg(if is_sel {
+                                theme::accent_blue()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{kind_t}{kind_pad} "),
+                        Style::default()
+                            .fg(kind_color)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{target_t}{target_pad} "),
+                        Style::default()
+                            .fg(theme::text_primary())
+                            .bg(bg)
+                            .add_modifier(if is_sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(elapsed, Style::default().fg(theme::text_muted()).bg(bg)),
+                ])
+                .style(row_style),
+            );
         }
     }
     frame.render_widget(Paragraph::new(rows), chunks[1]);
@@ -160,18 +190,46 @@ pub fn render_history_modal(frame: &mut Frame, app: &App, state: &HistoryModalSt
             Span::styled("n/Esc", theme::key_badge_style()),
             Span::styled(" cancel", theme::muted_style()),
         ])
+    } else if let Some(entry_idx) = state.confirm_delete {
+        let alias = app
+            .history
+            .entries
+            .get(entry_idx)
+            .map(|e| e.alias.as_str())
+            .unwrap_or("entry");
+        Line::from(vec![
+            Span::styled(
+                format!(" Delete '{alias}' from history? "),
+                Style::default()
+                    .fg(theme::accent_red())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("y", theme::key_badge_style()),
+            Span::styled(" confirm  ", theme::muted_style()),
+            Span::styled("n/Esc", theme::key_badge_style()),
+            Span::styled(" cancel", theme::muted_style()),
+        ])
     } else {
         Line::from(vec![
             Span::styled(" Enter", theme::key_badge_style()),
             Span::styled(" Reconnect  ", theme::muted_style()),
-            Span::styled("f", theme::key_badge_style()),
+            Span::styled("Ctrl+F", theme::key_badge_style()),
             Span::styled(" SFTP  ", theme::muted_style()),
-            Span::styled("d", theme::key_badge_style()),
+            Span::styled("Ctrl+D", theme::key_badge_style()),
             Span::styled(" Del  ", theme::muted_style()),
-            Span::styled("X", theme::key_badge_style()),
-            Span::styled(" Clear All  ", theme::muted_style()),
+            Span::styled("Ctrl+X", theme::key_badge_style()),
+            Span::styled(" Clear  ", theme::muted_style()),
+            Span::styled("Ctrl+U", theme::key_badge_style()),
+            Span::styled(" Reset  ", theme::muted_style()),
             Span::styled("Esc", theme::key_badge_style()),
-            Span::styled(" Close", theme::muted_style()),
+            Span::styled(
+                if state.query.is_empty() {
+                    " Close"
+                } else {
+                    " Clear"
+                },
+                theme::muted_style(),
+            ),
         ])
     };
 
@@ -183,4 +241,8 @@ pub fn render_history_modal(frame: &mut Frame, app: &App, state: &HistoryModalSt
         footer_hint,
     ];
     frame.render_widget(Paragraph::new(footer), chunks[2]);
+    ModalListRect {
+        list_area: chunks[1],
+        row_map,
+    }
 }

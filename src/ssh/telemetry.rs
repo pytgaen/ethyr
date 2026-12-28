@@ -2,7 +2,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use tokio::process::Command;
-use tokio::time::timeout;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostTelemetry {
@@ -70,6 +69,12 @@ const TELEMETRY_SCRIPT: &str = r#"
 printf 'KERNEL=%s\n' "$(uname -sr 2>/dev/null || echo unknown)"
 if [ -r /proc/uptime ]; then
   printf 'UPTIME_SECS=%s\n' "$(cut -d. -f1 /proc/uptime)"
+elif command -v sysctl >/dev/null 2>&1; then
+  boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9][0-9]*\).*/\1/p')
+  now=$(date +%s 2>/dev/null || echo '')
+  if [ -n "$boot" ] && [ -n "$now" ] && [ "$now" -ge "$boot" ]; then
+    printf 'UPTIME_SECS=%s\n' "$((now - boot))"
+  fi
 fi
 if [ -r /proc/loadavg ]; then
   printf 'LOAD=%s\n' "$(awk '{print $1" "$2" "$3}' /proc/loadavg)"
@@ -79,6 +84,33 @@ fi
 printf 'CORES=%s\n' "$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo '')"
 if [ -r /proc/meminfo ]; then
   awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if(t>0) printf "MEM_KB=%d %d\n", t-a, t}' /proc/meminfo
+elif command -v vm_stat >/dev/null 2>&1 && command -v sysctl >/dev/null 2>&1; then
+  total_b=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+  if [ "$total_b" -gt 0 ] 2>/dev/null; then
+    vm_stat 2>/dev/null | awk -v tb="$total_b" '
+      /page size of/ { for(i=1;i<=NF;i++) if($i~/^[0-9]+$/) ps=$i }
+      /^Pages active:/ { gsub(/\./,"",$NF); act=$NF }
+      /^Pages wired down:/ { gsub(/\./,"",$NF); wired=$NF }
+      /^Pages occupied by compressor:/ { gsub(/\./,"",$NF); comp=$NF }
+      END {
+        if (ps <= 0) ps = 4096;
+        used_kb = int(((act + wired + comp) * ps) / 1024);
+        tot_kb = int(tb / 1024);
+        if (tot_kb > 0) printf "MEM_KB=%d %d\n", used_kb, tot_kb;
+      }'
+  fi
+elif command -v sysctl >/dev/null 2>&1; then
+  total_b=$(sysctl -n hw.physmem 2>/dev/null || echo 0)
+  ps=$(sysctl -n hw.pagesize 2>/dev/null || echo 4096)
+  free_p=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null || echo 0)
+  inact_p=$(sysctl -n vm.stats.vm.v_inactive_count 2>/dev/null || echo 0)
+  if [ "$total_b" -gt 0 ] 2>/dev/null; then
+    tot_kb=$((total_b / 1024))
+    avail_kb=$(((free_p + inact_p) * ps / 1024))
+    used_kb=$((tot_kb - avail_kb))
+    [ "$used_kb" -lt 0 ] && used_kb=0
+    printf 'MEM_KB=%d %d\n' "$used_kb" "$tot_kb"
+  fi
 fi
 df -kP / 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); printf "DISK_KB=%s %s %s\n", $3, $2, $5}'
 if command -v tmux >/dev/null 2>&1; then
@@ -90,13 +122,14 @@ use crate::ssh::options::{HostKeyPolicy, NO_FORWARDS, enrich_host_key_error};
 
 pub async fn fetch_telemetry(
     config_path: Option<&Path>,
-    ssh_target: &str,
+    ssh_target: &crate::ssh::route::SshTarget,
     host_key_policy: HostKeyPolicy,
 ) -> Result<HostTelemetry, String> {
     let mut cmd = Command::new("ssh");
     if let Some(cfg) = config_path {
         cmd.arg("-F").arg(cfg);
     }
+    ssh_target.apply_tokio_option(&mut cmd);
     cmd.args(NO_FORWARDS);
     cmd.args([
         "-T",
@@ -108,22 +141,43 @@ pub async fn fetch_telemetry(
         "ConnectTimeout=6",
         "-o",
         "ConnectionAttempts=1",
-        ssh_target,
+        "--",
+        &ssh_target.dest,
         TELEMETRY_SCRIPT,
     ]);
 
-    let output = match timeout(Duration::from_secs(8), cmd.output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => return Err(format!("ssh error: {err}")),
-        Err(_) => return Err("telemetry timed out".to_string()),
+    let output = match crate::ssh::run_capped_output(
+        &mut cmd,
+        Duration::from_secs(8),
+        256 * 1024,
+        64 * 1024,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(crate::ssh::CappedCmdError::Timeout) => return Err("telemetry timed out".to_string()),
+        Err(err) => return Err(format!("ssh error: {err}")),
     };
 
     if !output.status.success() {
         let raw_stderr = String::from_utf8_lossy(&output.stderr);
-        let enriched = enrich_host_key_error(&raw_stderr, ssh_target, host_key_policy);
+        if crate::ssh::tailscale_auth::is_tailscale_check_mode_error(
+            &raw_stderr,
+            ssh_target.port_override == Some(22),
+        ) {
+            return Err(crate::ssh::tailscale_auth::format_tailscale_auth_summary(
+                &raw_stderr,
+            ));
+        }
+        let enriched = enrich_host_key_error(
+            &raw_stderr,
+            ssh_target.effective_host_for_error(),
+            host_key_policy,
+        );
         let first = enriched
             .lines()
-            .next()
+            .find(|l| !l.trim().is_empty() && !l.trim().starts_with("sign_and_send_pubkey:"))
+            .or_else(|| enriched.lines().next())
             .unwrap_or("telemetry failed")
             .trim()
             .to_string();

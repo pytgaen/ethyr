@@ -1,37 +1,119 @@
 [tools]
-rust = "stable"
+rust = "1.100.1"
 
 [tasks.dev]
 description = "Run ethyr in development mode"
-run = "cargo run"
+run = "cargo run --locked"
 
 [tasks.check]
 description = "Type-check the workspace"
-run = "cargo check --all-targets"
+run = "cargo check --locked --all-targets"
+
+[tasks.build]
+description = "Build the native CLI/TUI"
+run = "cargo build --locked"
+
+[tasks.release]
+description = "Build the optimized release binary"
+run = "cargo build --locked --release"
+
+[tasks.dist]
+description = "Package the native release binary, offline guide and SHA-256 (local -dev archive)"
+depends = ["release"]
+run = "python3 scripts/package-release.py"
+
+[tasks.release-local]
+description = "Cross-build Linux musl (x86_64, aarch64) and Windows GNU binaries with Zig into dist/local"
+tools = { zig = "0.15.2", cargo-zigbuild = "0.23.4" }
+env = { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "{{config_root}}/scripts/zig-cc", CC_x86_64_unknown_linux_gnu = "{{config_root}}/scripts/zig-cc" }
+run = [
+  "rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu",
+  "cargo zigbuild --locked --release --target x86_64-unknown-linux-musl",
+  "cargo zigbuild --locked --release --target aarch64-unknown-linux-musl",
+  "cargo zigbuild --locked --release --target x86_64-pc-windows-gnu",
+  "mkdir -p dist/local",
+  "cp target/x86_64-unknown-linux-musl/release/ethyr dist/local/ethyr-x86_64-unknown-linux-musl",
+  "cp target/aarch64-unknown-linux-musl/release/ethyr dist/local/ethyr-aarch64-unknown-linux-musl",
+  "cp target/x86_64-pc-windows-gnu/release/ethyr.exe dist/local/ethyr-x86_64-pc-windows-gnu.exe",
+  "dist/local/ethyr-x86_64-unknown-linux-musl --version",
+]
+
+[tasks."dist:smoke"]
+description = "Verify checksums, provenance and CLI behavior using extracted archives outside the checkout"
+run = "python3 scripts/smoke-archive.py"
+
+[tasks."dist:install"]
+description = "Install the local archive with the release install script from a local release server"
+run = "python3 scripts/smoke-install.py"
 
 [tasks.test]
-description = "Run unit and integration tests"
-run = "cargo test"
-
-[tasks.lint]
-description = "Run clippy and rustfmt check"
-run = """
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-"""
+description = "Run Rust unit and integration tests"
+run = "cargo test --locked --all-features"
 
 [tasks.fmt]
 description = "Format Rust source files"
 run = "cargo fmt --all"
 
-[tasks.build]
-description = "Build optimized release binary"
-run = "cargo build --release"
+[tasks."lint:rust"]
+description = "Check Rust formatting and warnings without dependency-network checks"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --locked --all-targets --all-features -- -D warnings",
+]
+
+[tasks.lint]
+description = "Check formatting, Rust warnings, release scripts, advisories, licenses and sources"
+tools = { cargo-deny = "0.19.4" }
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --locked --all-targets --all-features -- -D warnings",
+  "python3 -m unittest discover -s tests -p 'test_release_scripts.py'",
+  "cargo deny --locked --all-features check advisories licenses sources",
+]
+
+[tasks."lint:msrv"]
+description = "Check all targets with the minimum Rust version declared in Cargo.toml"
+run = '''python3 -c "import subprocess, sys, tomllib; from pathlib import Path; rust_min = tomllib.loads(Path('Cargo.toml').read_text())['package']['rust-version']; sys.exit(subprocess.call(['cargo', '+' + rust_min, 'check', '--locked', '--all-targets', '--all-features']))"'''
+
+[tasks.outdated]
+description = "Check for updates to direct dependencies"
+tools = { "cargo:cargo-outdated" = "0.20.0" }
+run = "cargo outdated --root-deps-only --exit-code 1"
+
+[tasks.audit]
+description = "Check dependency advisories, licenses and sources"
+tools = { cargo-deny = "0.19.4" }
+run = "cargo deny --locked --all-features check advisories licenses sources"
+
+[tasks."docs:build"]
+description = "Build the Zensical documentation with strict validation"
+tools = { uv = "0.13.17" }
+run = "uvx --with-requirements docs/requirements.txt zensical build --strict"
+
+[tasks."docs:serve"]
+description = "Preview the Zensical documentation locally"
+tools = { uv = "0.13.17" }
+run = "uvx --with-requirements docs/requirements.txt zensical serve"
+
+[tasks."docs:cli"]
+description = "Regenerate the CLI reference from the compiled command"
+depends = ["build"]
+run = "python3 scripts/generate-cli-reference.py"
+
+[tasks."docs:check"]
+description = "Verify the generated CLI reference"
+depends = ["build"]
+run = "python3 scripts/generate-cli-reference.py --check"
+
+[tasks."demo:record"]
+description = "Record the animated README demo with VHS"
+depends = ["release"]
+run = "vhs scripts/demo/hero.tape"
 
 [tasks.install]
 description = "Install ethyr binary atomically into ~/.cargo/bin (safe while running)"
 run = """
-cargo build --release
+cargo build --locked --release
 mkdir -p ~/.cargo/bin
 install -m 755 target/release/ethyr ~/.cargo/bin/.ethyr.new
 mv -f ~/.cargo/bin/.ethyr.new ~/.cargo/bin/ethyr

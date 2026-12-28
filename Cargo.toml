@@ -2,8 +2,14 @@
 name = "ethyr"
 version = "0.2.0"
 edition = "2024"
-description = "Keyboard- & mouse-driven SSH, Files/SFTP, mini-editor, tunnels, tmux & snippets TUI/CLI built on ~/.ssh/config & Tailscale"
+rust-version = "1.89"
+description = "Keyboard- & mouse-driven SSH, dual-pane SFTP, mini-editor, Git tower, tunnels & snippets TUI/CLI built on ~/.ssh/config & Tailscale"
 license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/pytgaen/ethyr"
+documentation = "https://pytgaen.github.io/ethyr/"
+keywords = ["ssh", "tui", "sftp", "tailscale", "terminal"]
+categories = ["command-line-utilities", "network-programming"]
 
 [dependencies]
 anyhow = "1"
@@ -18,9 +24,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shlex = "1"
 tempfile = "3"
-thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
 
-[dev-dependencies]
-tempfile = "3"
+[build-dependencies]
+toml = "0.8"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

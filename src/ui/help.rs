@@ -11,32 +11,53 @@ use crate::ui::theme;
 /// Keys handled by the tabs themselves, which cannot be rebound.
 fn fixed_keys(scope: ActionScope) -> &'static [(&'static str, &'static str)] {
     match scope {
-        ActionScope::Global => &[("Ctrl+C", "Quit (copies the selection in the editor)")],
+        ActionScope::Global => &[
+            ("Ctrl+C", "Quit (copies the selection in the editor)"),
+            ("F1", "Show Keybindings & Help (same as ?)"),
+            ("F7", "Open Command Palette (same as Ctrl+P)"),
+            ("F9", "Open Settings & Keybindings (same as ,)"),
+        ],
         ActionScope::Hosts => &[
             ("↑/↓ or k/j", "Select a host"),
+            ("Home/End", "Jump to first / last host"),
+            ("PgUp/PgDn", "Page through hosts"),
             ("s", "Connect via SSH (same key as in Files)"),
+            ("t", "Open Tunnels tab"),
+            ("F4", "Edit selected SSH host (same as e)"),
+            ("F6", "Toggle Host Inspector panel (same as I)"),
             ("Space", "Mark / Unmark host (same key as in Files)"),
             ("Esc", "Clear search, tag filter, then marks"),
         ],
         ActionScope::Files => &[
             ("↑/↓ or k/j", "Select an entry"),
-            ("Tab or h/l", "Switch between local and remote panes"),
+            ("Home/End", "Jump to first / last entry"),
+            ("PgUp/PgDn", "Page through entries"),
+            ("Tab / h,l / ←,→", "Switch between panes"),
             ("Enter", "Open directory"),
             ("Bksp", "Parent directory"),
-            ("Space or m", "Mark / Unmark entry"),
-            ("a", "Mark / Unmark every entry of the pane"),
+            ("Space", "Mark / Unmark entry"),
             ("u", "Upload / Download too"),
-            ("Ctrl+X", "Cancel the running transfer or sync"),
-            ("Esc", "Clear filter, then marks, then leave"),
+            (":", "Open File Actions picker (same as !)"),
+            ("F2", "Rename selected entry (same as r)"),
+            ("F4 / Shift+F4", "Edit built-in / external $EDITOR (e / E)"),
+            ("F6", "Toggle dual-pane layout (same as p)"),
+            ("Esc", "Clear filter, Find view, marks, then leave"),
         ],
         ActionScope::Tunnels => &[
             ("↑/↓ or k/j", "Select a tunnel"),
+            ("Home/End", "Jump to first / last tunnel"),
+            ("PgUp/PgDn", "Page through tunnels"),
             ("Space", "Start / Stop selected tunnel"),
+            ("Esc", "Back to Hosts"),
         ],
         ActionScope::Snippets => &[
             ("↑/↓ or k/j", "Select a snippet, or scroll the output"),
+            ("Home/End", "Jump to first / last item"),
+            ("PgUp/PgDn", "Page the output"),
             ("Tab", "Switch between the list and the output"),
             ("J/K", "Scroll the output"),
+            ("F4", "Edit selected snippet (same as e)"),
+            ("Esc", "Back to Hosts"),
         ],
     }
 }
@@ -148,4 +169,34 @@ pub fn render_help_modal(frame: &mut Frame, scroll: usize, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_help_never_documents_m_as_mark() {
+        let kb = KeyBindingMap::default();
+        let lines = help_lines(ActiveTab::Sftp, &kb);
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            !rendered.iter().any(|l| l.contains("Space or m")),
+            "help must not document `m` as Mark (it triggers Move)"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("Space") && l.contains("Mark / Unmark entry")),
+            "Space should be documented as Mark / Unmark entry"
+        );
+    }
 }

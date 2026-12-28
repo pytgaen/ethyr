@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use clap::ValueEnum;
@@ -23,6 +24,12 @@ pub enum ThemeName {
     /// Dracula
     #[value(name = "dracula")]
     Dracula,
+    /// Catppuccin Latte (light theme)
+    #[value(name = "catppuccin-latte")]
+    CatppuccinLatte,
+    /// Native 16-color terminal ANSI palette
+    #[value(name = "ansi")]
+    Ansi,
 }
 
 impl ThemeName {
@@ -33,6 +40,8 @@ impl ThemeName {
             Self::Gruvbox => "Gruvbox",
             Self::Nord => "Nord",
             Self::Dracula => "Dracula",
+            Self::CatppuccinLatte => "Catppuccin Latte",
+            Self::Ansi => "ANSI (Terminal)",
         }
     }
 
@@ -42,7 +51,9 @@ impl ThemeName {
             Self::TokyoNight => Self::Gruvbox,
             Self::Gruvbox => Self::Nord,
             Self::Nord => Self::Dracula,
-            Self::Dracula => Self::Catppuccin,
+            Self::Dracula => Self::CatppuccinLatte,
+            Self::CatppuccinLatte => Self::Ansi,
+            Self::Ansi => Self::Catppuccin,
         }
     }
 
@@ -53,6 +64,8 @@ impl ThemeName {
             Self::Gruvbox => 2,
             Self::Nord => 3,
             Self::Dracula => 4,
+            Self::CatppuccinLatte => 5,
+            Self::Ansi => 6,
         }
     }
 
@@ -62,6 +75,8 @@ impl ThemeName {
             2 => Self::Gruvbox,
             3 => Self::Nord,
             4 => Self::Dracula,
+            5 => Self::CatppuccinLatte,
+            6 => Self::Ansi,
             _ => Self::Catppuccin,
         }
     }
@@ -138,9 +153,52 @@ impl ThemeName {
                 accent_yellow: Color::Rgb(241, 250, 140),
                 accent_red: Color::Rgb(255, 85, 85),
             },
+            Self::CatppuccinLatte => Palette {
+                bg_surface: Color::Rgb(239, 241, 245),
+                bg_highlight: Color::Rgb(204, 208, 218),
+                border_inactive: Color::Rgb(156, 160, 176),
+                border_active: Color::Rgb(30, 102, 245),
+                text_primary: Color::Rgb(76, 79, 105),
+                text_muted: Color::Rgb(108, 111, 133),
+                accent_blue: Color::Rgb(30, 102, 245),
+                accent_mauve: Color::Rgb(136, 57, 239),
+                accent_teal: Color::Rgb(23, 146, 153),
+                accent_green: Color::Rgb(64, 160, 43),
+                accent_yellow: Color::Rgb(223, 142, 29),
+                accent_red: Color::Rgb(210, 15, 57),
+            },
+            Self::Ansi => Palette {
+                bg_surface: Color::Reset,
+                bg_highlight: Color::Reset,
+                border_inactive: Color::DarkGray,
+                border_active: Color::Blue,
+                text_primary: Color::Reset,
+                text_muted: Color::DarkGray,
+                accent_blue: Color::Blue,
+                accent_mauve: Color::Magenta,
+                accent_teal: Color::Cyan,
+                accent_green: Color::Green,
+                accent_yellow: Color::Yellow,
+                accent_red: Color::Red,
+            },
         }
     }
 }
+
+const NO_COLOR_PALETTE: Palette = Palette {
+    bg_surface: Color::Reset,
+    bg_highlight: Color::Reset,
+    border_inactive: Color::Reset,
+    border_active: Color::Reset,
+    text_primary: Color::Reset,
+    text_muted: Color::Reset,
+    accent_blue: Color::Reset,
+    accent_mauve: Color::Reset,
+    accent_teal: Color::Reset,
+    accent_green: Color::Reset,
+    accent_yellow: Color::Reset,
+    accent_red: Color::Reset,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -159,19 +217,44 @@ pub struct Palette {
 }
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+// 0 = inspect NO_COLOR env var, 1 = force off, 2 = force on (used by tests)
+static NO_COLOR_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static ENV_NO_COLOR: OnceLock<bool> = OnceLock::new();
+
+pub fn is_no_color() -> bool {
+    match NO_COLOR_OVERRIDE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => *ENV_NO_COLOR
+            .get_or_init(|| std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())),
+    }
+}
 
 pub fn set_theme(theme: ThemeName) {
     ACTIVE_THEME.store(theme.as_u8(), Ordering::Relaxed);
 }
 
 #[inline]
+pub fn current_theme() -> ThemeName {
+    ThemeName::from_u8(ACTIVE_THEME.load(Ordering::Relaxed))
+}
+
+#[inline]
 pub fn current_palette() -> Palette {
+    if is_no_color() {
+        return NO_COLOR_PALETTE;
+    }
     ThemeName::from_u8(ACTIVE_THEME.load(Ordering::Relaxed)).palette()
 }
 
 #[inline]
 pub fn bg_surface() -> Color {
     current_palette().bg_surface
+}
+
+#[inline]
+pub fn has_explicit_bg() -> bool {
+    bg_surface() != Color::Reset
 }
 
 #[inline]
@@ -236,6 +319,13 @@ pub fn title_style() -> Style {
 }
 
 pub fn border_style(active: bool) -> Style {
+    if is_no_color() {
+        return if active {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::DIM)
+        };
+    }
     if active {
         Style::default().fg(border_active())
     } else {
@@ -244,6 +334,13 @@ pub fn border_style(active: bool) -> Style {
 }
 
 pub fn selected_row_style(active: bool) -> Style {
+    if bg_highlight() == Color::Reset {
+        return if active {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::REVERSED)
+        };
+    }
     if active {
         Style::default()
             .bg(bg_highlight())
@@ -254,8 +351,25 @@ pub fn selected_row_style(active: bool) -> Style {
     }
 }
 
+pub fn tab_highlight_style() -> Style {
+    if bg_highlight() == Color::Reset {
+        Style::default()
+            .fg(accent_blue())
+            .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(accent_blue())
+            .bg(bg_highlight())
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
 pub fn muted_style() -> Style {
-    Style::default().fg(text_muted())
+    if is_no_color() {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(text_muted())
+    }
 }
 
 pub fn key_badge_style() -> Style {
@@ -272,7 +386,7 @@ mod tests {
     fn cycles_and_serializes_all_themes() {
         let mut t = ThemeName::Catppuccin;
         let mut seen = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..7 {
             seen.push(t);
             let json = serde_json::to_string(&t).unwrap();
             let restored: ThemeName = serde_json::from_str(&json).unwrap();
@@ -280,6 +394,27 @@ mod tests {
             t = t.next();
         }
         assert_eq!(t, ThemeName::Catppuccin);
-        assert_eq!(seen.len(), 5);
+        assert_eq!(seen.len(), 7);
+    }
+
+    #[test]
+    fn light_and_ansi_and_no_color_palettes_behave_properly() {
+        let latte = ThemeName::CatppuccinLatte.palette();
+        assert!(matches!(latte.bg_surface, Color::Rgb(r, g, b) if r > 200 && g > 200 && b > 200));
+
+        let ansi = ThemeName::Ansi.palette();
+        assert_eq!(ansi.bg_surface, Color::Reset);
+        assert_eq!(ansi.bg_highlight, Color::Reset);
+
+        NO_COLOR_OVERRIDE.store(2, Ordering::Relaxed);
+        assert!(is_no_color());
+        assert_eq!(bg_surface(), Color::Reset);
+        assert_eq!(accent_blue(), Color::Reset);
+        assert!(
+            selected_row_style(true)
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+        NO_COLOR_OVERRIDE.store(0, Ordering::Relaxed);
     }
 }
