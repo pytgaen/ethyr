@@ -94,10 +94,9 @@ pub fn build_local_git_diff_context(repo_root: &str, paths: &[String]) -> Result
     if rels.is_empty() {
         return Err("No staged files belong to the active Git repository".to_string());
     }
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(root)
-        .args(["diff", "HEAD", "--"])
+    let mut cmd = git_command(Path::new(root), GitMode::ReadOnly);
+    cmd.args(["diff", "--no-ext-diff", "--no-textconv"])
+        .args(["--ignore-submodules=dirty", "HEAD", "--"])
         .args(&rels);
     let out = cmd.output().map_err(|e| e.to_string())?;
     let diff = String::from_utf8_lossy(&out.stdout).into_owned();

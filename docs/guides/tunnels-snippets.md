@@ -47,7 +47,7 @@ Host snippets and file actions share one catalog at
 ### Parallel CLI execution
 
 ```sh
-ethyr run --tag prod -- uptime
+ethyr run --tag prod -- uptime        # asks first on protected hosts (--yes in scripts)
 ethyr run web-1 web-2 --json -- df -h /
 ```
 

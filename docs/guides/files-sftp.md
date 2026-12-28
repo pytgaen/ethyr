@@ -32,6 +32,17 @@ ethyr offers interactive OpenSSH authentication inside a private `0700`
 ControlMaster socket directory (`sftp.interactive_auth = true`,
 `sftp.control_persist_seconds = 300`).
 
+## One connection per host
+
+On Linux and macOS, everything Files does on a host goes through the connection
+it opened: Git status and commands, recursive search, directory sizes and file
+actions. You log in once, and touch a security key once. The connection closes
+when you leave the host, after the transfers and commands still using it.
+
+If `~/.ssh/config` already sets a `ControlPath` for the host, ethyr leaves
+connection sharing to your configuration. On Windows, OpenSSH cannot share
+connections, so each of these commands opens its own.
+
 ## Navigation, filtering & commander actions
 
 - **Fast filter (`/`):** fuzzy-matched and score-sorted, supporting prefixes:
@@ -67,6 +78,10 @@ ControlMaster socket directory (`sftp.interactive_auth = true`,
 - **Copy / Move:** `c`/`u` quick copy, `C` copy with permission/timestamp
   options, `m` move, `n` new file, `N` new directory, `R` rename, `d` delete,
   `M` `chmod`. Overwrite confirmation is always enforced on protected hosts.
+  - Small files are copied up to 8 at a time over the same connection, fewer on
+    a slow link, so that you can keep browsing. Big files go one by one.
+  - A move between two servers removes the originals once everything is copied:
+    if it fails or you cancel it, they are all still there.
 - **Rsync (`y`):** works for local ↔ remote and local ↔ local dual-pane.
   Supports dry-run (`n`, immediately runnable with `Enter`), `--delete` (`x`),
   update/newer-kept (`u`, flagged `▲`), separate permissions (`p`) and

@@ -252,12 +252,15 @@ fn divergence_cell(b: &GitBranchInfo) -> Cell<'static> {
     Cell::from(Line::from(spans))
 }
 
-pub fn render_git_tower_modal(frame: &mut Frame, state: &GitTowerState) -> GitTowerLayoutRect {
+/// `available` leaves out the status line: it says how the actions of this window went.
+pub fn render_git_tower_modal(
+    frame: &mut Frame,
+    available: Rect,
+    state: &GitTowerState,
+) -> GitTowerLayoutRect {
     let mut layout = GitTowerLayoutRect::default();
-    let full = frame.area();
-    let pct_x = if full.width < 80 { 98 } else { 95 };
-    let height = full.height.saturating_sub(2).min(full.height).max(12);
-    let area = centered_rect(pct_x, height, full);
+    let pct_x = if available.width < 80 { 98 } else { 95 };
+    let area = centered_rect(pct_x, available.height, available);
     frame.render_widget(Clear, area);
 
     let r = &state.radar;

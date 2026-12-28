@@ -24,7 +24,7 @@ pub struct Cli {
     #[arg(long = "route", value_enum, global = true)]
     pub route: Option<route::RoutePolicy>,
 
-    /// OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+    /// Host key policy (`inherit` by default: follow ~/.ssh/config)
     #[arg(long = "host-key", value_enum, global = true)]
     pub host_key: Option<options::HostKeyPolicy>,
 
@@ -63,6 +63,9 @@ pub enum CliCommand {
         /// Override SSH username for target host(s)
         #[arg(short = 'l', long = "user")]
         user: Option<String>,
+        /// Do not ask before running on protected hosts (required in scripts)
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
         /// Emit structured JSON output
         #[arg(long)]
         json: bool,

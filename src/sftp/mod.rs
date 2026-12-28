@@ -3,6 +3,8 @@ pub mod diff;
 pub mod editor;
 pub mod find;
 pub mod local;
+pub mod session;
+mod side_by_side;
 pub mod sync;
 pub mod sync_run;
 pub mod transport;

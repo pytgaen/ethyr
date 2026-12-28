@@ -288,7 +288,11 @@ pub(super) fn render_interactive_auth_modal(frame: &mut Frame, state: &Interacti
     frame.render_widget(Clear, area);
 
     let block = Block::default()
-        .title(format!(" Interactive SFTP Auth — {} ", state.alias))
+        .title(if state.unknown_key {
+            format!(" First Connection — {} ", state.alias)
+        } else {
+            format!(" Interactive SFTP Auth — {} ", state.alias)
+        })
         .title_style(theme::title_style())
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_yellow()))
@@ -296,28 +300,41 @@ pub(super) fn render_interactive_auth_modal(frame: &mut Frame, state: &Interacti
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let lines = vec![
-        Line::from(Span::styled(
+    let (problem, detail, remedy, accept) = if state.unknown_key {
+        (
+            format!(" '{}' is not in known_hosts yet.", state.target),
+            " Compare its fingerprint with one you got another way before you accept it."
+                .to_string(),
+            " OpenSSH shows it and asks, then authenticates if needed.",
+            " Verify in OpenSSH   ",
+        )
+    } else {
+        (
             format!(
                 " Non-interactive SFTP auth was refused for '{}'.",
                 state.target
             ),
+            format!(" Detail: {}", state.error_summary),
+            " OpenSSH can authenticate interactively (password / passphrase / 2FA) via an isolated ControlMaster socket.",
+            " Authenticate in OpenSSH   ",
+        )
+    };
+    let lines = vec![
+        Line::from(Span::styled(
+            problem,
             Style::default().fg(theme::text_primary()),
         )),
         Line::raw(""),
-        Line::from(Span::styled(
-            format!(" Detail: {}", state.error_summary),
-            theme::muted_style(),
-        )),
+        Line::from(Span::styled(detail, theme::muted_style())),
         Line::raw(""),
         Line::from(Span::styled(
-            " OpenSSH can authenticate interactively (password / passphrase / 2FA) via an isolated ControlMaster socket.",
+            remedy,
             Style::default().fg(theme::accent_teal()),
         )),
         Line::raw(""),
         Line::from(vec![
             Span::styled(" Enter/y", theme::key_badge_style()),
-            Span::styled(" Authenticate in OpenSSH   ", theme::muted_style()),
+            Span::styled(accept, theme::muted_style()),
             Span::styled("Esc/n", theme::key_badge_style()),
             Span::styled(" Cancel", theme::muted_style()),
         ]),

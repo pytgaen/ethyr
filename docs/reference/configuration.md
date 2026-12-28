@@ -44,7 +44,7 @@ hide_git = false
 show_inspector = true           # toggle live with 'I'
 
 [ssh]
-host_key_policy = "accept-new"  # accept-new | ask
+host_key_policy = "inherit"     # inherit (~/.ssh/config decides) | accept-new | ask
 route = "lan-first"             # lan-first | ts-first | config | tailscale
 default_session = "main"
 return_to_tui = false           # true: return to TUI after SSH/tmux exits

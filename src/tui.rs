@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -18,6 +19,7 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use tokio::sync::Notify;
 
 use crate::app::{App, PendingSuspend};
 use crate::config::writer;
@@ -28,23 +30,44 @@ use crate::ui;
 /// Run the interactive TUI lifecycle, tear down background work cleanly on exit,
 /// and hand off to any requested foreground SSH/tmux session via `exec(2)`.
 pub async fn run_tui(mut app: App, print_dir: Option<PathBuf>) -> anyhow::Result<()> {
-    let (mut terminal, keyboard_enhanced) = setup_terminal()?;
+    restore_terminal_on_panic();
+    stop_on_signals()?;
+    let (mut terminal, keyboard_enhanced) =
+        setup_terminal().inspect_err(|_| leave_tui(&mut io::stdout()))?;
     app.keyboard_enhanced = keyboard_enhanced;
     let run_result = run_event_loop(&mut terminal, &mut app).await;
-    restore_terminal(&mut terminal)?;
-    drop(terminal);
+    leave_tui(terminal.backend_mut());
+    // Dropped, it would show the cursor again and, on a closed terminal, panic on the way to say
+    // that it cannot: nothing below would run.
+    std::mem::forget(terminal);
 
     if app.interrupted_by_quitting().is_some() {
-        eprintln!("ethyr: waiting for the running transfer or save to end…");
+        // Not `eprintln!`: it panics when the terminal is gone.
+        let mut err = io::stderr();
+        let _ = writeln!(
+            err,
+            "ethyr: waiting for the running transfer or save to end…"
+        );
         for note in app.finish_background_work().await {
-            eprintln!("ethyr: {note}");
+            let _ = writeln!(err, "ethyr: {note}");
         }
     }
     app.tunnels.stop_all();
     app.sftp.remote_client = None;
+    app.sftp.left_remote = None;
     app.control_masters.close_all_owned();
 
-    match run_result? {
+    let signal = STOP_SIGNAL.load(Ordering::Relaxed);
+    if signal != 0 {
+        std::process::exit(128 + signal);
+    }
+    let opened = run_result.unwrap_or_else(|err| {
+        // Mostly a closed terminal, noticed before its signal. Returning would wait for the
+        // keyboard to be read, which then never ends.
+        let _ = writeln!(io::stderr(), "Error: {err:?}");
+        std::process::exit(1);
+    });
+    match opened {
         Some(fg) => fg.command(&app)?.map_or(Ok(()), session::replace_process),
         None => {
             if let (Some(out_file), Some(dir)) = (print_dir, app.exit_cd_dir) {
@@ -150,6 +173,11 @@ impl ForegroundSession {
 }
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+/// Whether the terminal shows the TUI, not the shell or a program started from ethyr.
+static IN_TUI: AtomicBool = AtomicBool::new(false);
+/// The signal that asked ethyr to stop, 0 before that.
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static STOP: Notify = Notify::const_new();
 
 fn keyboard_enhancement_flags() -> KeyboardEnhancementFlags {
     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
@@ -159,6 +187,7 @@ fn keyboard_enhancement_flags() -> KeyboardEnhancementFlags {
 }
 
 fn setup_terminal() -> anyhow::Result<(Terminal<CrosstermBackend<io::Stdout>>, bool)> {
+    IN_TUI.store(true, Ordering::Relaxed);
     enable_raw_mode()?;
     let enhanced = supports_keyboard_enhancement().unwrap_or(false);
     KEYBOARD_ENHANCED.store(enhanced, Ordering::Relaxed);
@@ -184,24 +213,79 @@ fn setup_terminal() -> anyhow::Result<(Terminal<CrosstermBackend<io::Stdout>>, b
     Ok((terminal, enhanced))
 }
 
-fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow::Result<()> {
-    if KEYBOARD_ENHANCED.load(Ordering::Relaxed) {
-        let _ = execute!(
-            terminal.backend_mut(),
-            PopKeyboardEnhancementFlags,
-            DisableFocusChange
-        );
+/// Give the terminal back as it was found. Does nothing when the TUI is not on it.
+fn leave_tui(out: &mut impl Write) {
+    if !IN_TUI.swap(false, Ordering::Relaxed) {
+        return;
     }
+    if KEYBOARD_ENHANCED.load(Ordering::Relaxed) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags, DisableFocusChange);
+    }
+    // Before raw mode: on Windows, this puts back the input mode it found, which was raw.
+    let _ = execute!(out, DisableMouseCapture);
     let _ = disable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        DisableBracketedPaste,
-        DisableMouseCapture,
-        LeaveAlternateScreen,
-        Show
-    );
-    let _ = terminal.backend_mut().flush();
+    // One by one: `execute!` stops at the first command that fails.
+    let _ = execute!(out, DisableBracketedPaste);
+    let _ = execute!(out, LeaveAlternateScreen);
+    let _ = execute!(out, Show);
+    let _ = out.flush();
+}
+
+/// Without this a crash leaves the shell in the alternate screen, without echo, and hides the
+/// message that explains it.
+fn restore_terminal_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Development builds unwind: there, a background task that panics does not end the TUI.
+        if cfg!(panic = "abort") || std::thread::current().name() == Some("main") {
+            leave_tui(&mut io::stdout());
+        }
+        report(info);
+    }));
+}
+
+/// Leave properly on `kill` and when the terminal is closed: give the terminal back, cancel the
+/// running transfer, stop the tunnels.
+fn stop_on_signals() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        /// Longer than [`App::finish_background_work`] ever takes.
+        const PATIENCE: Duration = Duration::from_secs(15);
+
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        tokio::spawn(async move {
+            let mut next = async || {
+                tokio::select! {
+                    _ = terminate.recv() => SignalKind::terminate().as_raw_value(),
+                    _ = hangup.recv() => SignalKind::hangup().as_raw_value(),
+                }
+            };
+            let received = next().await;
+            if IN_TUI.load(Ordering::Relaxed) {
+                STOP_SIGNAL.store(received, Ordering::Relaxed);
+                STOP.notify_one();
+                // Asked twice, or the interface does not react: stop at once.
+                let _ = tokio::time::timeout(PATIENCE, next()).await;
+            }
+            leave_tui(&mut io::stdout());
+            std::process::exit(128 + received);
+        });
+    }
     Ok(())
+}
+
+/// What is typed in the next 100 ms. Not for the event loop itself: once the terminal is closed,
+/// crossterm tries to read it forever.
+fn read_terminal() -> io::Result<Vec<Event>> {
+    let mut events = Vec::new();
+    let mut wait = Duration::from_millis(100);
+    while event::poll(wait)? {
+        events.push(event::read()?);
+        wait = Duration::ZERO;
+    }
+    Ok(events)
 }
 
 async fn run_event_loop(
@@ -211,11 +295,28 @@ async fn run_event_loop(
     survive_keyboard_signals()?;
     let tick_rate = Duration::from_millis(250);
     let mut dirty = true;
-    // Reuse at most one blocking stdin poller task at a time and always join it before
+    // Reuse at most one blocking stdin reader task at a time and always join it before
     // suspending or exiting so child processes (`ssh`, `$EDITOR`, `tmux`) get exclusive tty access.
-    let mut stdin_poll: Option<tokio::task::JoinHandle<io::Result<bool>>> = None;
+    let mut reading: Option<tokio::task::JoinHandle<io::Result<Vec<Event>>>> = None;
+    let mut typed = VecDeque::new();
 
     loop {
+        // Handle every queued terminal event before drawing once.
+        while !app.should_quit
+            && app.pending_suspend.is_none()
+            && let Some(event) = typed.pop_front()
+        {
+            match event {
+                Event::Key(key) => app.handle_key_event(key),
+                Event::FocusLost => app.clear_modifier_state(),
+                Event::Mouse(mouse) => app.handle_mouse(mouse),
+                Event::Paste(text) => app.handle_paste(&text),
+                Event::Resize(_, _) => {}
+                Event::FocusGained => continue,
+            }
+            dirty = true;
+        }
+
         // Drain all ready async events (pings, SFTP progress, telemetry, snippets, Tailscale)
         while let Ok(app_evt) = app.event_rx.try_recv() {
             app.handle_async_event(app_evt);
@@ -231,14 +332,17 @@ async fn run_event_loop(
         }
 
         if app.should_quit {
-            if let Some(handle) = stdin_poll.take() {
+            // Once the terminal is closed, crossterm tries to read it forever.
+            if STOP_SIGNAL.load(Ordering::Relaxed) == 0
+                && let Some(handle) = reading.take()
+            {
                 let _ = handle.await;
             }
             return Ok(None);
         }
 
         if let Some(suspend) = app.pending_suspend.take() {
-            if let Some(handle) = stdin_poll.take() {
+            if let Some(handle) = reading.take() {
                 let _ = handle.await;
             }
             let opened = match suspend {
@@ -355,47 +459,13 @@ async fn run_event_loop(
 
         // Wait without busy-spinning or blocking a Tokio worker thread:
         // wake immediately on stdin input, async AppEvent arrival, or (when active) periodic tick.
-        let poll_handle = stdin_poll.get_or_insert_with(|| {
-            tokio::task::spawn_blocking(|| event::poll(Duration::from_millis(100)))
-        });
+        let keyboard = reading.get_or_insert_with(|| tokio::task::spawn_blocking(read_terminal));
         let needs_tick = app.needs_periodic_tick();
 
         tokio::select! {
-            poll_res = poll_handle => {
-                stdin_poll = None;
-                if poll_res.map_err(io::Error::other)?? {
-                    // Drain every queued terminal event before drawing once.
-                    loop {
-                        match event::read()? {
-                            Event::Key(key) => {
-                                app.handle_key_event(key);
-                                dirty = true;
-                            }
-                            Event::FocusLost => {
-                                app.clear_modifier_state();
-                                dirty = true;
-                            }
-                            Event::Mouse(mouse) => {
-                                app.handle_mouse(mouse);
-                                dirty = true;
-                            }
-                            Event::Paste(text) => {
-                                app.handle_paste(&text);
-                                dirty = true;
-                            }
-                            Event::Resize(_, _) => {
-                                dirty = true;
-                            }
-                            _ => {}
-                        }
-                        if app.should_quit || app.pending_suspend.is_some() {
-                            break;
-                        }
-                        if !event::poll(Duration::ZERO)? {
-                            break;
-                        }
-                    }
-                }
+            read = keyboard => {
+                reading = None;
+                typed.extend(read.map_err(io::Error::other)??);
             }
             maybe_evt = app.event_rx.recv() => {
                 if let Some(app_evt) = maybe_evt {
@@ -408,6 +478,7 @@ async fn run_event_loop(
                     dirty = true;
                 }
             }
+            _ = STOP.notified() => app.should_quit = true,
         }
     }
 }
@@ -434,7 +505,7 @@ fn run_session_and_return(
 ) -> anyhow::Result<()> {
     let label = opened.label();
     app.clear_modifier_state();
-    restore_terminal(terminal)?;
+    leave_tui(terminal.backend_mut());
     let outcome = opened.command(app).and_then(|command| {
         command
             .map(|mut cmd| cmd.status().context("Failed to launch the session"))
@@ -469,7 +540,7 @@ async fn handle_suspend(
     suspend: PendingSuspend,
 ) -> anyhow::Result<()> {
     app.clear_modifier_state();
-    restore_terminal(terminal)?;
+    leave_tui(terminal.backend_mut());
 
     match suspend {
         PendingSuspend::Ssh { .. }
@@ -596,6 +667,7 @@ async fn handle_suspend(
 }
 
 fn reenter_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow::Result<()> {
+    IN_TUI.store(true, Ordering::Relaxed);
     enable_raw_mode()?;
     // Drain any stray escape/key bytes left in stdin after a child process exits
     while event::poll(Duration::ZERO).unwrap_or(false) {
@@ -640,4 +712,28 @@ async fn ensure_resolved_target(
         return resolved.target;
     }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_terminal_is_given_back_once_and_only_when_it_was_taken() {
+        let mut out = Vec::new();
+        leave_tui(&mut out);
+        assert!(out.is_empty(), "a program started from ethyr has it");
+
+        IN_TUI.store(true, Ordering::Relaxed);
+        leave_tui(&mut out);
+        let sent = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        // Alternate screen and bracketed paste off, cursor back, mouse off.
+        let sequences = ["\x1b[?1049l", "\x1b[?2004l", "\x1b[?25h", "\x1b[?1000l"];
+        // On Windows the mouse goes through the console.
+        for sequence in &sequences[..if cfg!(windows) { 3 } else { 4 }] {
+            assert!(sent.contains(sequence), "{sequence:?} in {sent:?}");
+        }
+        leave_tui(&mut out);
+        assert!(out.is_empty());
+    }
 }

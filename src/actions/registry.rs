@@ -126,6 +126,7 @@ pub enum ActionId {
     FilesOpenStaging,
     FilesRunAction,
     FilesGitTower,
+    FilesGitRevokeTrust,
     FilesQuitCd,
     FilesRsyncSync,
     FilesDisconnect,
@@ -233,6 +234,7 @@ impl ActionId {
             Self::FilesOpenStaging => "open_staging",
             Self::FilesRunAction => "run_action",
             Self::FilesGitTower => "git_tower",
+            Self::FilesGitRevokeTrust => "git_revoke_trust",
             Self::FilesQuitCd => "quit_cd",
             Self::FilesRsyncSync => "rsync",
             Self::FilesDisconnect => "disconnect",
@@ -669,6 +671,7 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
         | ActionId::FilesOpenStaging
         | ActionId::FilesRunAction
         | ActionId::FilesGitTower
+        | ActionId::FilesGitRevokeTrust
         | ActionId::FilesQuitCd => ActionAvailability::available(),
         ActionId::FilesDisconnect => match remote_alias {
             Some(a) => ActionAvailability::available_with(format!("Disconnect SFTP ({a})")),
@@ -1053,7 +1056,7 @@ static ACTIONS: &[ActionSpec] = &[
     },
     ActionSpec {
         id: ActionId::HostKeyPolicy,
-        label: "Toggle host key policy (accept-new / ask)",
+        label: "Cycle host key policy (inherit / accept-new / ask)",
         keywords: "host key checking strict known_hosts security",
         category: "Hosts",
         scope: ActionScope::Hosts,
@@ -1379,6 +1382,14 @@ static ACTIONS: &[ActionSpec] = &[
         category: "Files",
         scope: ActionScope::Files,
         default_key: "G",
+    },
+    ActionSpec {
+        id: ActionId::FilesGitRevokeTrust,
+        label: "Stop trusting this Git repository",
+        keywords: "git trust revoke untrust filter security",
+        category: "Files",
+        scope: ActionScope::Files,
+        default_key: "",
     },
     ActionSpec {
         id: ActionId::FilesQuitCd,

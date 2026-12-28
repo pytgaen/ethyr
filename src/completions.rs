@@ -75,7 +75,7 @@ _ethyr_completions() {
             return 0
             ;;
         --host-key)
-            COMPREPLY=( $(compgen -W "accept-new ask" -- "$cur") )
+            COMPREPLY=( $(compgen -W "inherit accept-new ask" -- "$cur") )
             return 0
             ;;
         --theme)
@@ -119,7 +119,7 @@ _ethyr_completions() {
             ;;
         run)
             if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--tag -c --cmd -l --user --json $global_opts" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--tag -c --cmd -l --user -y --yes --json $global_opts" -- "$cur") )
             else
                 local hosts
                 hosts="$(ethyr host ls --names --no-tailscale 2>/dev/null)"
@@ -274,7 +274,7 @@ _ethyr() {
     global_args=(
         '(-F --config)'{-F,--config}'[Alternate OpenSSH config file]:file:_files'
         '--route[Routing policy]:policy:(lan-first ts-first config tailscale)'
-        '--host-key[StrictHostKeyChecking policy]:policy:(accept-new ask)'
+        '--host-key[StrictHostKeyChecking policy]:policy:(inherit accept-new ask)'
         '--theme[TUI color theme]:theme:(catppuccin tokyo-night gruvbox nord dracula catppuccin-latte ansi)'
         '--print-dir[Write active local directory on exit]:file:_files'
     )
@@ -305,6 +305,7 @@ _ethyr() {
                         '--tag[Target hosts by tag]:tag:_ethyr_tags' \
                         '(-c --cmd)'{-c,--cmd}'[Explicit command string]:command:' \
                         '(-l --user)'{-l,--user}'[Override SSH username]:user:' \
+                        '(-y --yes)'{-y,--yes}'[Do not ask before running on protected hosts]' \
                         '--json[Emit structured JSON output]' \
                         '*:host:_ethyr_hosts'
                     ;;
@@ -539,7 +540,7 @@ complete -c ethyr -n __ethyr_at_root -a doctor -d 'Diagnose local environment, c
 # Global options
 complete -c ethyr -s F -l config -rF -d 'Alternate OpenSSH config file'
 complete -c ethyr -l route -xa 'lan-first ts-first config tailscale' -d 'Routing policy'
-complete -c ethyr -l host-key -xa 'accept-new ask' -d 'StrictHostKeyChecking policy'
+complete -c ethyr -l host-key -xa 'inherit accept-new ask' -d 'StrictHostKeyChecking policy'
 complete -c ethyr -l theme -xa 'catppuccin tokyo-night gruvbox nord dracula catppuccin-latte ansi' -d 'TUI color theme'
 complete -c ethyr -l print-dir -rF -d 'Write active local directory on exit'
 
@@ -566,6 +567,7 @@ complete -c ethyr -n '__ethyr_in_sub1 run' -a '(__ethyr_hosts)'
 complete -c ethyr -n '__ethyr_in_sub1 run' -l tag -xa '(__ethyr_tags)' -d 'Target hosts by tag'
 complete -c ethyr -n '__ethyr_in_sub1 run' -s c -l cmd -x -d 'Explicit command string'
 complete -c ethyr -n '__ethyr_in_sub1 run' -s l -l user -x -d 'Override SSH username'
+complete -c ethyr -n '__ethyr_in_sub1 run' -s y -l yes -d 'Do not ask before running on protected hosts'
 complete -c ethyr -n '__ethyr_in_sub1 run' -l json -d 'Emit JSON output'
 
 complete -c ethyr -n '__ethyr_in_sub1 doctor' -l json -d 'Emit JSON diagnostic report'
@@ -639,7 +641,7 @@ $__ethyrCompleter = {
 
     $candidates = switch ($prev) {
         '--route' { @('lan-first', 'ts-first', 'config', 'tailscale') }
-        '--host-key' { @('accept-new', 'ask') }
+        '--host-key' { @('inherit', 'accept-new', 'ask') }
         '--theme' { @('catppuccin', 'tokyo-night', 'gruvbox', 'nord', 'dracula', 'catppuccin-latte', 'ansi') }
         '--tag' { @(ethyr host tags --no-tailscale 2>$null) }
         default { $null }
@@ -666,7 +668,7 @@ $__ethyrCompleter = {
         } else {
             switch ($cmd1) {
                 'ssh' { if ($wordToComplete.StartsWith('-')) { @('-l', '--user') + $globalOpts } else { @(ethyr host ls --names --no-tailscale 2>$null) } }
-                'run' { if ($wordToComplete.StartsWith('-')) { @('--tag', '-c', '--cmd', '-l', '--user', '--json') + $globalOpts } else { @(ethyr host ls --names --no-tailscale 2>$null) } }
+                'run' { if ($wordToComplete.StartsWith('-')) { @('--tag', '-c', '--cmd', '-l', '--user', '-y', '--yes', '--json') + $globalOpts } else { @(ethyr host ls --names --no-tailscale 2>$null) } }
                 'doctor' { @('--json') + $globalOpts }
                 'host' {
                     if ([string]::IsNullOrEmpty($cmd2)) { @('ls', 'tags', 'validate') }

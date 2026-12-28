@@ -1,4 +1,4 @@
-use std::io::{self, IsTerminal};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -63,6 +63,42 @@ pub fn resolve_run_command(
     )
 }
 
+/// Ask before a command reaches a protected host, as the Snippets tab does. Without a terminal
+/// there is no `answer` to read, so it is refused.
+pub fn confirm_protected_run(
+    app: &App,
+    hosts: &[SshHost],
+    command: &str,
+    answer: Option<&mut dyn BufRead>,
+) -> Result<(), String> {
+    let protected: Vec<&str> = hosts
+        .iter()
+        .filter(|h| app.is_protected_host(h))
+        .map(|h| h.alias.as_str())
+        .collect();
+    if protected.is_empty() {
+        return Ok(());
+    }
+    let names = protected.join(", ");
+    let Some(answer) = answer else {
+        return Err(format!(
+            "protected host(s): {names} — pass --yes to run there without confirmation"
+        ));
+    };
+    eprintln!("Run on {} host(s)?\n  $ {command}", hosts.len());
+    let warning = format!("\x1b[33m⚠ Protected: {names}\x1b[0m");
+    eprintln!("{}", cli_color::stderr(&warning));
+    eprint!("Continue? [y/N] ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    let _ = answer.read_line(&mut line);
+    if matches!(line.trim(), "y" | "Y" | "yes") {
+        Ok(())
+    } else {
+        Err("cancelled".to_string())
+    }
+}
+
 pub async fn execute_cli_run(app: &App, hosts: Vec<SshHost>, command: &str, json_out: bool) -> i32 {
     let hk = app.host_key_policy();
     let sem = Arc::new(Semaphore::new(MAX_PARALLEL_RUN_HOSTS));
@@ -92,9 +128,9 @@ pub async fn execute_cli_run(app: &App, hosts: Vec<SshHost>, command: &str, json
         }
     }
 
-    // In `ask` mode on an interactive terminal, genuinely prompt via OpenSSH for any
-    // unknown host keys (never for changed keys!) and retry the command on them.
-    if hk == options::HostKeyPolicy::Ask && !json_out && io::stdin().is_terminal() {
+    // On an interactive terminal, genuinely prompt via OpenSSH for any unknown host keys
+    // (never for changed keys!) and retry the command on them.
+    if hk != options::HostKeyPolicy::AcceptNew && !json_out && io::stdin().is_terminal() {
         let unknown_indices: Vec<usize> = results
             .iter()
             .enumerate()
@@ -114,6 +150,7 @@ pub async fn execute_cli_run(app: &App, hosts: Vec<SshHost>, command: &str, json
                 let _ = options::prompt_accept_host_key(
                     app.custom_config_arg.as_deref(),
                     &resolved.target,
+                    hk,
                 );
             }
 
@@ -212,4 +249,43 @@ pub async fn execute_cli_run(app: &App, hosts: Vec<SshHost>, command: &str, json
     }
 
     if any_failed { 1 } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_hosts_are_never_reached_without_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(
+            &cfg,
+            "# tags: prod\nHost api-prod\n    HostName 10.0.0.1\n\nHost staging\n    HostName 10.0.0.2\n",
+        )
+        .unwrap();
+        let app = App::new(Some(cfg)).unwrap();
+        let hosts = |aliases: &[&str]| -> Vec<SshHost> {
+            app.hosts
+                .iter()
+                .filter(|h| aliases.contains(&h.alias.as_str()))
+                .cloned()
+                .collect()
+        };
+        let both = hosts(&["api-prod", "staging"]);
+        assert_eq!(both.len(), 2);
+
+        // A script, a pipe, a cron job.
+        let err = confirm_protected_run(&app, &both, "id", None).unwrap_err();
+        assert!(err.contains("api-prod") && err.contains("--yes"), "{err}");
+        assert!(!err.contains("staging"), "{err}");
+        assert!(confirm_protected_run(&app, &hosts(&["staging"]), "id", None).is_ok());
+
+        // Enter alone, or the end of the input, is not a yes.
+        for (typed, accepted) in [("y\n", true), ("yes\n", true), ("\n", false), ("", false)] {
+            let mut input = typed.as_bytes();
+            let result = confirm_protected_run(&app, &both, "id", Some(&mut input));
+            assert_eq!(result.is_ok(), accepted, "{typed:?}");
+        }
+    }
 }

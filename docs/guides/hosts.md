@@ -24,6 +24,7 @@ Host web-1
 
 - `# tags:` enables instant tag filtering (`g` or `/tag:prod`), protected-host
   guards (`prod`, `production`, `critical`), and `ethyr run --tag prod`.
+  Protected hosts show a red `⚠` in the list.
 - `# dir:` sets the default remote startup directory for `Enter`/`ethyr ssh`,
   `f`/`ethyr file open`, and new `tmux` sessions (`A`/`ethyr session attach`)
   while preserving existing sessions and `RemoteCommand`.

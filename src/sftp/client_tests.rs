@@ -6,10 +6,10 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
 };
 use russh_sftp::server::{Handler, StatusReply};
 use tokio::sync::mpsc;
@@ -22,6 +22,8 @@ struct Faults {
     disk_full: AtomicBool,
     chmod_refused: AtomicBool,
     dates_refused: AtomicBool,
+    /// Never answer a read with more than this (0: no limit).
+    max_read: AtomicUsize,
 }
 
 enum Node {
@@ -34,7 +36,7 @@ enum Node {
 struct OpenSshLike {
     home: PathBuf,
     faults: Arc<Faults>,
-    nodes: HashMap<String, Node>,
+    nodes: HashMap<SftpHandle, Node>,
     next: u32,
 }
 
@@ -71,14 +73,15 @@ fn attrs_of(meta: &fs::Metadata) -> FileAttributes {
 }
 
 impl OpenSshLike {
-    fn add(&mut self, node: Node) -> String {
+    fn add(&mut self, node: Node) -> SftpHandle {
         self.next += 1;
-        let handle = self.next.to_string();
+        // Four bytes as with OpenSSH, and here never valid text.
+        let handle = SftpHandle::from(&(u32::MAX - self.next).to_be_bytes());
         self.nodes.insert(handle.clone(), node);
         handle
     }
 
-    fn file(&mut self, handle: &str) -> Reply<&mut fs::File> {
+    fn file(&mut self, handle: &SftpHandle) -> Reply<&mut fs::File> {
         match self.nodes.get_mut(handle) {
             Some(Node::File(f)) => Ok(f),
             _ => Err(StatusCode::Failure.into()),
@@ -126,14 +129,18 @@ impl Handler for OpenSshLike {
         Ok(Handle { id, handle })
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Reply<Status> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Reply<Status> {
         self.nodes.remove(&handle);
         Ok(ok(id))
     }
 
-    async fn read(&mut self, id: u32, handle: String, offset: u64, len: u32) -> Reply<Data> {
+    async fn read(&mut self, id: u32, handle: SftpHandle, offset: u64, len: u32) -> Reply<Data> {
+        let len = match self.faults.max_read.load(Ordering::Relaxed) {
+            0 => len as usize,
+            max => max.min(len as usize),
+        };
         let file = self.file(&handle)?;
-        let mut data = vec![0; len as usize];
+        let mut data = vec![0; len];
         file.seek(SeekFrom::Start(offset)).map_err(io_status)?;
         let n = file.read(&mut data).map_err(io_status)?;
         if n == 0 {
@@ -146,7 +153,7 @@ impl Handler for OpenSshLike {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Reply<Status> {
@@ -169,7 +176,7 @@ impl Handler for OpenSshLike {
         Ok(Attrs { id, attrs })
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Reply<Attrs> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Reply<Attrs> {
         let attrs = attrs_of(&self.file(&handle)?.metadata().map_err(io_status)?);
         Ok(Attrs { id, attrs })
     }
@@ -179,7 +186,12 @@ impl Handler for OpenSshLike {
         Ok(ok(id))
     }
 
-    async fn fsetstat(&mut self, id: u32, handle: String, attrs: FileAttributes) -> Reply<Status> {
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        attrs: FileAttributes,
+    ) -> Reply<Status> {
         let file = self.file(&handle)?.try_clone().map_err(io_status)?;
         self.apply(&file, &attrs)?;
         Ok(ok(id))
@@ -194,7 +206,7 @@ impl Handler for OpenSshLike {
         Ok(Handle { id, handle })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Reply<Name> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Reply<Name> {
         let Some(Node::Dir { path, listed }) = self.nodes.get_mut(&handle) else {
             return Err(StatusCode::Failure.into());
         };
@@ -576,6 +588,350 @@ async fn writes_go_through_symlinks() {
     }
 }
 
+/// Bytes whose order matters, `len` of them.
+fn numbered(len: usize) -> Vec<u8> {
+    (0..len as u32 / 4 + 1)
+        .flat_map(u32::to_le_bytes)
+        .take(len)
+        .collect()
+}
+
+/// Carry bytes from `from` to `to`, each arriving `delay` after it was sent, and no more than
+/// `rate` per second.
+async fn delayed(
+    mut from: impl tokio::io::AsyncRead + Unpin,
+    mut to: impl tokio::io::AsyncWrite + Unpin,
+    delay: Duration,
+    rate: f64,
+) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let read = async move {
+        let mut buf = vec![0; 256 * 1024];
+        while let Ok(n @ 1..) = from.read(&mut buf).await {
+            let _ = tx.send((tokio::time::Instant::now() + delay, buf[..n].to_vec()));
+        }
+    };
+    let write = async move {
+        while let Some((due, bytes)) = rx.recv().await {
+            tokio::time::sleep_until(due).await;
+            tokio::time::sleep(Duration::from_secs_f64(bytes.len() as f64 / rate)).await;
+            if to.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::join!(read, write);
+}
+
+const ROUND_TRIP: Duration = Duration::from_millis(100);
+
+/// Another connection to the server of `b`, [`ROUND_TRIP`] away. For tests with a paused clock.
+async fn far_client(b: &Bench, rate: f64) -> RemoteSftpClient {
+    let (ours, near) = tokio::io::duplex(4 * 1024 * 1024);
+    let (far, theirs) = tokio::io::duplex(4 * 1024 * 1024);
+    russh_sftp::server::run(
+        theirs,
+        OpenSshLike {
+            home: b.remote.clone(),
+            faults: Arc::clone(&b.faults),
+            nodes: HashMap::new(),
+            next: 0,
+        },
+    )
+    .await;
+    let (near_read, near_write) = tokio::io::split(near);
+    let (far_read, far_write) = tokio::io::split(far);
+    tokio::spawn(delayed(near_read, far_write, ROUND_TRIP / 2, rate));
+    tokio::spawn(delayed(far_read, near_write, ROUND_TRIP / 2, rate));
+    RemoteSftpClient::from_stream("far", ours).await.unwrap()
+}
+
+/// `root/many/dN/fN`, 60 files of `size` bytes. Returns the paths under `root`.
+fn many_files(root: &Path, size: usize) -> Vec<String> {
+    let mut paths = Vec::new();
+    for dir in 0..3 {
+        fs::create_dir_all(root.join(format!("many/d{dir}"))).unwrap();
+        for file in 0..20 {
+            let path = format!("many/d{dir}/f{file}");
+            fs::write(root.join(&path), numbered(size + dir * 20 + file)).unwrap();
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+#[tokio::test(start_paused = true)]
+async fn small_files_are_copied_several_at_once() {
+    let b = Bench::new().await;
+    let client = far_client(&b, f64::INFINITY).await;
+    let trips = |since: tokio::time::Instant| since.elapsed().as_millis() / ROUND_TRIP.as_millis();
+    let batch = |d| TransferBatch::new(d, Arc::default(), |_| {});
+
+    let paths = many_files(&b.remote, 3000);
+    let items = b.remote_items("many").await;
+    let start = tokio::time::Instant::now();
+    let down = batch(TransferDirection::Download);
+    client.download(&items, &b.local, &down).await.unwrap();
+    // One at a time: 60 times the 2 trips of a file.
+    assert!(trips(start) <= 40, "download: {} trips", trips(start));
+    let same = |path: &String| {
+        fs::read(b.local.join(path)).unwrap() == fs::read(b.remote.join(path)).unwrap()
+    };
+    assert!(paths.iter().all(same));
+
+    fs::remove_dir_all(b.remote.join("many")).unwrap();
+    let items = crate::sftp::local::list_dir(&b.local, true, SftpSort::Name).unwrap();
+    let start = tokio::time::Instant::now();
+    let up = batch(TransferDirection::Upload);
+    let dir = b.remote.to_str().unwrap();
+    client.upload(&items[1..], dir, &up).await.unwrap();
+    // One at a time: 60 times 6 trips.
+    assert!(trips(start) <= 90, "upload: {} trips", trips(start));
+    assert!(paths.iter().all(same));
+    for dir in 0..3 {
+        assert_eq!(names(&b.remote.join(format!("many/d{dir}"))).len(), 20);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_link_stays_usable_while_small_files_are_copied() {
+    let b = Bench::new().await;
+    // 1 Mbit/s: a block takes a quarter of a second.
+    let client = far_client(&b, 125_000.0).await;
+    many_files(&b.remote, 100_000);
+    let items = b.remote_items("many").await;
+    let batch = TransferBatch::new(TransferDirection::Download, Arc::default(), |_| {});
+    let dir = b.remote.to_str().unwrap();
+    let look = async {
+        let mut waits = Vec::new();
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let start = tokio::time::Instant::now();
+            client.list_dir(dir, true, SftpSort::Name).await.unwrap();
+            waits.push(start.elapsed().as_secs_f32());
+        }
+        waits
+    };
+    tokio::select! {
+        waits = look => {
+            // Three round trips behind two blocks at most; behind eight, it would be six seconds.
+            assert!(waits[1..].iter().all(|w| *w < 2.0), "{waits:?}");
+            assert!(batch.copied().files > 20, "{:?}", batch.copied());
+        }
+        done = client.download(&items, &b.local, &batch) => panic!("over too soon: {done:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_error_lets_the_files_already_begun_finish() {
+    for direction in [TransferDirection::Download, TransferDirection::Upload] {
+        let b = Bench::new().await;
+        let (from, to) = match direction {
+            TransferDirection::Download => (&b.remote, &b.local),
+            _ => (&b.local, &b.remote),
+        };
+        many_files(from, 3000);
+        // A directory in place of a file.
+        fs::create_dir_all(to.join("many/d1/f5")).unwrap();
+        let batch = TransferBatch::new(direction, Arc::default(), |_| {});
+        let res = match direction {
+            TransferDirection::Download => b.download_batch("many", &batch).await,
+            _ => b.upload_batch("many", &batch).await,
+        };
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(
+            err.contains("f5") && err.contains("is a directory"),
+            "{err}"
+        );
+
+        // What is there is complete, and nothing was begun long after the error.
+        let mut copied = 0;
+        for dir in ["many/d0", "many/d1", "many/d2"] {
+            if !to.join(dir).exists() {
+                continue;
+            }
+            for name in names(&to.join(dir)) {
+                let path = to.join(dir).join(&name);
+                if path.is_file() {
+                    let source = from.join(dir).join(&name);
+                    assert!(
+                        fs::read(&path).unwrap() == fs::read(source).unwrap(),
+                        "{name}"
+                    );
+                    copied += 1;
+                }
+            }
+        }
+        assert_eq!(copied, batch.copied().files);
+        assert!(copied < 60, "{copied}");
+    }
+}
+
+#[tokio::test]
+async fn cancelling_several_files_leaves_nothing_half_copied() {
+    for direction in [TransferDirection::Download, TransferDirection::Upload] {
+        let b = Bench::new().await;
+        let (from, to) = match direction {
+            TransferDirection::Download => (&b.remote, &b.local),
+            _ => (&b.local, &b.remote),
+        };
+        many_files(from, 100_000);
+        let flag = Arc::new(AtomicBool::new(false));
+        let batch = TransferBatch::new(direction, Arc::clone(&flag), move |p| {
+            if p.copied.files == 7 {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+        let res = match direction {
+            TransferDirection::Download => b.download_batch("many", &batch).await,
+            _ => b.upload_batch("many", &batch).await,
+        };
+        let err = res.unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        let mut there = 0;
+        for dir in ["many/d0", "many/d1", "many/d2"] {
+            if !to.join(dir).exists() {
+                continue;
+            }
+            for name in names(&to.join(dir)) {
+                let copy = fs::read(to.join(dir).join(&name)).unwrap();
+                assert!(
+                    copy == fs::read(from.join(dir).join(&name)).unwrap(),
+                    "{name}"
+                );
+                there += 1;
+            }
+        }
+        assert_eq!(there, batch.copied().files);
+        assert!((7..20).contains(&there), "{there}");
+    }
+}
+
+#[tokio::test]
+async fn a_move_between_servers_removes_the_originals_at_the_end() {
+    let (a, b) = (Bench::new().await, Bench::new().await);
+    let paths = many_files(&a.remote, 3000);
+    let items = a.remote_items("many").await;
+    let run = async |batch: &TransferBatch| {
+        let (src, dst) = (&a.client, &b.client);
+        let dir = b.remote.to_str().unwrap();
+        RemoteSftpClient::transfer_remote_to_remote(src, dst, &items, dir, true, batch).await
+    };
+    // `from_stream` gives both the same alias, which means the same host.
+    assert_eq!(a.client.alias, b.client.alias);
+
+    fs::create_dir_all(b.remote.join("many/d2/f19")).unwrap();
+    let failing = TransferBatch::new(TransferDirection::RemoteLeftToRight, Arc::default(), |_| {});
+    let err = format!("{:#}", run(&failing).await.unwrap_err());
+    assert!(err.contains("f19"), "{err}");
+    assert!(paths.iter().all(|path| a.remote.join(path).is_file()));
+
+    fs::remove_dir(b.remote.join("many/d2/f19")).unwrap();
+    let batch = TransferBatch::new(TransferDirection::RemoteLeftToRight, Arc::default(), |_| {});
+    run(&batch).await.unwrap();
+    assert!(!a.remote.join("many").exists());
+    assert_eq!(batch.copied().files, 60);
+    for (i, path) in paths.iter().enumerate() {
+        assert!(
+            fs::read(b.remote.join(path)).unwrap() == numbered(3000 + i),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transfers_do_not_wait_for_each_block() {
+    let b = Bench::new().await;
+    let client = far_client(&b, f64::INFINITY).await;
+
+    // 128 blocks.
+    let content = numbered(4 * 1024 * 1024);
+    fs::write(b.remote.join("dump"), &content).unwrap();
+    let batch = |d| TransferBatch::new(d, Arc::default(), |_| {});
+    let trips = |since: tokio::time::Instant| since.elapsed().as_millis() / ROUND_TRIP.as_millis();
+
+    let start = tokio::time::Instant::now();
+    client
+        .download_file(
+            &b.rpath("dump"),
+            &b.local.join("dump"),
+            &batch(TransferDirection::Download),
+        )
+        .await
+        .unwrap();
+    assert!(trips(start) <= 15, "download: {} trips", trips(start));
+    assert!(fs::read(b.local.join("dump")).unwrap() == content);
+
+    let start = tokio::time::Instant::now();
+    client
+        .upload_file(
+            &b.local.join("dump"),
+            &b.rpath("copy"),
+            &batch(TransferDirection::Upload),
+        )
+        .await
+        .unwrap();
+    assert!(trips(start) <= 20, "upload: {} trips", trips(start));
+    assert!(fs::read(b.remote.join("copy")).unwrap() == content);
+}
+
+#[tokio::test]
+async fn reads_are_put_back_together_whatever_the_server_sends() {
+    let b = Bench::new().await;
+    let content = numbered(300_001);
+    let path = b.rpath("log");
+    fs::write(&path, &content).unwrap();
+    for max_read in [0, 32 * 1024, 10_000] {
+        b.faults.max_read.store(max_read, Ordering::Relaxed);
+        let file = b.client.session.open(&path).await.unwrap();
+        // The size may be unknown, or wrong when somebody writes to the file.
+        for believed in [0, 1000, 300_001, 1_000_000] {
+            let mut blocks = file.blocks(believed);
+            let mut got = Vec::new();
+            while let Some(block) = blocks.next().await.unwrap() {
+                got.extend(block);
+            }
+            assert!(got == content, "{max_read} {believed}: {} bytes", got.len());
+        }
+        assert!(file.read_to_end().await.unwrap() == content);
+        let read_at = async |start: u64, max| file.read_at(start, max).await.unwrap();
+        assert!(read_at(5, 70_000).await == content[5..70_005]);
+        assert!(read_at(300_000, 10).await == content[300_000..]);
+        assert!(read_at(300_001, 10).await.is_empty());
+        assert!(read_at(0, 0).await.is_empty());
+
+        let preview = b.client.read_preview(&path, 1000).await.unwrap();
+        assert!(preview.0 == content[..1000] && preview.1);
+        let whole = b.client.read_preview(&path, 300_001).await.unwrap();
+        assert!(whole.0 == content && !whole.1);
+    }
+}
+
+#[tokio::test]
+async fn git_is_only_asked_about_directories_that_may_be_in_a_repository() {
+    let b = Bench::new().await;
+    for dir in ["repo/.git", "repo/a/b", "worktree/c", "plain/d"] {
+        fs::create_dir_all(b.remote.join(dir)).unwrap();
+    }
+    // In a linked worktree, and in a submodule, it is a file.
+    fs::write(b.remote.join("worktree/.git"), "gitdir: elsewhere").unwrap();
+    symlink(b.remote.join("repo/a"), b.remote.join("plain/link")).unwrap();
+    for (dir, expected) in [
+        ("repo", true),
+        ("repo/a/b", true),
+        ("repo/.git", true),
+        ("worktree/c", true),
+        ("plain/d", false),
+        // What counts is where the directory really is.
+        ("plain/link", true),
+        // Gone meanwhile: there is no clear answer.
+        ("missing", true),
+    ] {
+        let found = b.client.may_be_in_git_repo(&b.rpath(dir)).await;
+        assert_eq!(found, expected, "{dir}");
+    }
+}
+
 #[tokio::test]
 async fn cancelled_download_leaves_the_destination_and_no_staging_file() {
     let b = Bench::new().await;
@@ -673,7 +1029,7 @@ async fn progress_covers_the_whole_tree() {
             assert!(p.ratio() >= last.1, "{p:?}");
             last = (p.copied, p.ratio());
         }
-        assert_eq!(last, (FileTotal { files: 4, ..all }, 1.0));
+        assert_eq!(last, (all, 1.0));
     }
 }
 
@@ -899,6 +1255,8 @@ async fn remote_to_remote_copy_and_move_same_and_cross_host_and_rename_no_overwr
     fs::create_dir_all(a.remote.join("dir1/nested")).unwrap();
     fs::create_dir_all(a.remote.join("dir2")).unwrap();
     fs::write(a.remote.join("dir1/nested/app.conf"), "port=8080\n").unwrap();
+    let dump = numbered(1_000_003);
+    fs::write(a.remote.join("dir1/nested/dump"), &dump).unwrap();
     fs::write(a.remote.join("dir1/moveme.txt"), "move-payload").unwrap();
 
     let dir_entry = FileEntry {
@@ -986,6 +1344,7 @@ async fn remote_to_remote_copy_and_move_same_and_cross_host_and_rename_no_overwr
         fs::read_to_string(b.remote.join("incoming/nested/app.conf")).unwrap(),
         "port=8080\n"
     );
+    assert!(fs::read(b.remote.join("incoming/nested/dump")).unwrap() == dump);
     assert!(
         !a.remote.join("dir2/nested").exists(),
         "source directory on host A must be removed after cross-host move"

@@ -1,12 +1,16 @@
 mod ai_context;
 mod ops;
 mod radar;
+mod submodules;
 mod tower;
+mod trust;
 
 pub use ai_context::*;
 pub use ops::*;
 pub use radar::*;
+pub use submodules::*;
 pub use tower::*;
+pub use trust::*;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +18,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+use crate::sftp::transport::SharedConnection;
 use crate::ssh::options::HostKeyPolicy;
 use crate::ssh::snippets::sh_quote;
 use crate::ssh::{CappedCmdError, run_capped_output};
@@ -32,7 +37,8 @@ pub enum GitTarget {
         alias: String,
         ssh_target: crate::ssh::route::SshTarget,
         config_path: Option<PathBuf>,
-        control_path: Option<PathBuf>,
+        /// Connection to go through instead of opening one.
+        shared: Option<SharedConnection>,
         host_key_policy: HostKeyPolicy,
         dir: String,
     },
@@ -84,12 +90,13 @@ fn path_under(path: &str, base: &str) -> Option<String> {
     (!rel.is_empty()).then(|| rel.to_string())
 }
 
+/// Read-only: see [`GitMode::ReadOnly`].
 pub(super) async fn run_local_git_opt(dir: &Path, args: &[&str]) -> Option<String> {
     if !dir.is_dir() {
         return None;
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args);
+    let mut cmd = Command::from(git_command(dir, GitMode::ReadOnly));
+    cmd.args(args);
     match run_capped_output(
         &mut cmd,
         Duration::from_secs(GIT_TIMEOUT_SECS),
@@ -108,9 +115,7 @@ pub(super) fn run_local_git_blocking_opt(dir: &Path, args: &[&str]) -> Option<St
     if !dir.is_dir() {
         return None;
     }
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = git_command(dir, GitMode::ReadOnly)
         .args(args)
         .output()
         .ok()?;
@@ -122,36 +127,28 @@ pub(super) fn run_local_git_blocking_opt(dir: &Path, args: &[&str]) -> Option<St
 /// Run a shell script locally or over SSH in `target.dir()`, returning stdout.
 pub async fn run_shell_in_target(
     target: &GitTarget,
+    mode: GitMode,
     script: &str,
     timeout_secs: u64,
 ) -> Result<String, String> {
-    run_shell_in_target_capped(target, script, timeout_secs, DEFAULT_GIT_MAX_STDOUT).await
+    run_shell_in_target_capped(target, mode, script, timeout_secs, DEFAULT_GIT_MAX_STDOUT).await
 }
 
 pub async fn run_shell_in_target_capped(
     target: &GitTarget,
+    mode: GitMode,
     script: &str,
     timeout_secs: u64,
     max_stdout: usize,
 ) -> Result<String, String> {
+    let script = format!("{}{script}", shell_prelude(mode));
     match target {
         GitTarget::Local { dir } => {
             if dir.is_empty() || !Path::new(dir).is_dir() {
                 return Err(format!("Directory does not exist: {dir}"));
             }
-            #[cfg(unix)]
-            let mut cmd = {
-                let mut c = Command::new("sh");
-                c.arg("-c").arg(script);
-                c
-            };
-            #[cfg(windows)]
-            let mut cmd = {
-                let mut c = Command::new("cmd");
-                c.args(["/C", script]);
-                c
-            };
-            cmd.current_dir(dir);
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script).current_dir(dir);
             match run_capped_output(
                 &mut cmd,
                 Duration::from_secs(timeout_secs),
@@ -178,7 +175,7 @@ pub async fn run_shell_in_target_capped(
         GitTarget::Remote {
             ssh_target,
             config_path,
-            control_path,
+            shared,
             host_key_policy,
             dir,
             ..
@@ -190,20 +187,13 @@ pub async fn run_shell_in_target_capped(
             }
             ssh_target.apply_tokio_option(&mut cmd);
             cmd.args(crate::ssh::options::NO_FORWARDS);
-            cmd.args([
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                host_key_policy.ssh_option_arg(),
-                "-o",
-                "ConnectTimeout=6",
-            ]);
-            if let Some(sock) = control_path {
+            cmd.args(host_key_policy.ssh_args());
+            cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6"]);
+            if let Some(shared) = shared {
                 cmd.arg("-o")
                     .arg("ControlMaster=auto")
                     .arg("-o")
-                    .arg(format!("ControlPath={}", sock.display()));
+                    .arg(format!("ControlPath={}", shared.socket().display()));
             }
             cmd.arg("--").arg(&ssh_target.dest).arg(remote_script);
             match run_capped_output(
@@ -232,53 +222,32 @@ pub async fn run_shell_in_target_capped(
     }
 }
 
-/// Run a single git command with safely escaped arguments in `target`.
+/// Run a git command the user asked for, with safely escaped arguments, in `target`.
 pub async fn run_git_args(
     target: &GitTarget,
     args: &[&str],
     timeout_secs: u64,
 ) -> Result<String, String> {
-    run_git_args_capped(target, args, timeout_secs, DEFAULT_GIT_MAX_STDOUT).await
+    run_git_args_capped(
+        target,
+        GitMode::Write,
+        args,
+        timeout_secs,
+        DEFAULT_GIT_MAX_STDOUT,
+    )
+    .await
 }
 
 pub async fn run_git_args_capped(
     target: &GitTarget,
+    mode: GitMode,
     args: &[&str],
     timeout_secs: u64,
     max_stdout: usize,
 ) -> Result<String, String> {
     match target {
         GitTarget::Local { dir } => {
-            if dir.is_empty() || !Path::new(dir).is_dir() {
-                return Err(format!("Directory does not exist: {dir}"));
-            }
-            let mut cmd = Command::new("git");
-            cmd.env("GIT_TERMINAL_PROMPT", "0")
-                .arg("-C")
-                .arg(dir)
-                .args(args);
-            match run_capped_output(
-                &mut cmd,
-                Duration::from_secs(timeout_secs),
-                max_stdout,
-                DEFAULT_GIT_MAX_STDERR,
-            )
-            .await
-            {
-                Ok(out) if out.status.success() => {
-                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-                }
-                Ok(out) => {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    Err(if err.is_empty() {
-                        format!("git exited with {}", out.status.code().unwrap_or(-1))
-                    } else {
-                        err
-                    })
-                }
-                Err(CappedCmdError::Timeout) => Err("Git command timed out".to_string()),
-                Err(e) => Err(format!("Failed to run git: {e}")),
-            }
+            run_local_git(dir, mode, &[], args, timeout_secs, max_stdout).await
         }
         GitTarget::Remote { .. } => {
             let quoted_args = args
@@ -286,9 +255,44 @@ pub async fn run_git_args_capped(
                 .map(|a| sh_quote(a))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let script = format!("GIT_TERMINAL_PROMPT=0 git {quoted_args}");
-            run_shell_in_target_capped(target, &script, timeout_secs, max_stdout).await
+            let script = format!("git {quoted_args}");
+            run_shell_in_target_capped(target, mode, &script, timeout_secs, max_stdout).await
         }
+    }
+}
+
+async fn run_local_git(
+    dir: &str,
+    mode: GitMode,
+    env: &[(&str, &std::ffi::OsStr)],
+    args: &[&str],
+    timeout_secs: u64,
+    max_stdout: usize,
+) -> Result<String, String> {
+    if dir.is_empty() || !Path::new(dir).is_dir() {
+        return Err(format!("Directory does not exist: {dir}"));
+    }
+    let mut cmd = Command::from(git_command(Path::new(dir), mode));
+    cmd.envs(env.iter().copied()).args(args);
+    match run_capped_output(
+        &mut cmd,
+        Duration::from_secs(timeout_secs),
+        max_stdout,
+        DEFAULT_GIT_MAX_STDERR,
+    )
+    .await
+    {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                format!("git exited with {}", out.status.code().unwrap_or(-1))
+            } else {
+                err
+            })
+        }
+        Err(CappedCmdError::Timeout) => Err("Git command timed out".to_string()),
+        Err(e) => Err(format!("Failed to run git: {e}")),
     }
 }
 
@@ -393,9 +397,12 @@ A  src/git.rs
             let target = GitTarget::Local {
                 dir: opened.clone(),
             };
-            let local = fetch_git_radar(&target).await.unwrap();
+            let local = fetch_git_radar(&target, &TrustedRepos::default())
+                .await
+                .unwrap();
             // The script sent to servers, run here by `sh`.
-            let raw = run_shell_in_target(&target, radar::RADAR_SCRIPT, 20)
+            let script = radar::radar_script(false);
+            let raw = run_shell_in_target(&target, GitMode::ReadOnly, &script, 20)
                 .await
                 .unwrap();
             let remote = parse_git_radar(&raw).unwrap().read_from(&opened);

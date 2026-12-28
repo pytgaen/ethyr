@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::config::store;
+use crate::sftp::transport::SharedConnection;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -324,12 +325,11 @@ pub async fn run_command_on_host(
     }
     ssh_target.apply_tokio_option(&mut cmd);
     cmd.args(crate::ssh::options::NO_FORWARDS);
+    cmd.args(host_key_policy.ssh_args());
     cmd.args([
         "-T",
         "-o",
         "BatchMode=yes",
-        "-o",
-        host_key_policy.ssh_option_arg(),
         "-o",
         "ConnectTimeout=8",
         "--",
@@ -471,7 +471,7 @@ pub async fn run_local_file_action(dir: &str, command: &str) -> SnippetExecStatu
 pub async fn run_remote_file_action(
     config_path: Option<&Path>,
     ssh_target: &crate::ssh::route::SshTarget,
-    control_path: Option<&Path>,
+    shared: Option<&SharedConnection>,
     host_key_policy: HostKeyPolicy,
     dir: &str,
     command: &str,
@@ -488,20 +488,13 @@ pub async fn run_remote_file_action(
     }
     ssh_target.apply_tokio_option(&mut cmd);
     cmd.args(crate::ssh::options::NO_FORWARDS);
-    cmd.args([
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        host_key_policy.ssh_option_arg(),
-        "-o",
-        "ConnectTimeout=8",
-    ]);
-    if let Some(sock) = control_path {
+    cmd.args(host_key_policy.ssh_args());
+    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
+    if let Some(shared) = shared {
         cmd.arg("-o")
             .arg("ControlMaster=auto")
             .arg("-o")
-            .arg(format!("ControlPath={}", sock.display()));
+            .arg(format!("ControlPath={}", shared.socket().display()));
     }
     cmd.arg("--").arg(&ssh_target.dest).arg(remote_cmd);
 

@@ -817,6 +817,15 @@ impl App {
                             self.set_info(
                                 "Git diff context copy is available on local staged files",
                             );
+                        } else if self
+                            .sftp
+                            .local_git
+                            .as_ref()
+                            .is_some_and(|radar| !radar.untrusted_commands.is_empty())
+                        {
+                            self.set_error(
+                                "This repository runs its own commands — press G in Files to review them first",
+                            );
                         } else if self.sftp.local_git.is_some() {
                             let (repo_root, paths) = self.basket_paths(false);
                             if let Ok(rt) = tokio::runtime::Handle::try_current() {

@@ -131,12 +131,11 @@ pub async fn fetch_telemetry(
     }
     ssh_target.apply_tokio_option(&mut cmd);
     cmd.args(NO_FORWARDS);
+    cmd.args(host_key_policy.ssh_args());
     cmd.args([
         "-T",
         "-o",
         "BatchMode=yes",
-        "-o",
-        host_key_policy.ssh_option_arg(),
         "-o",
         "ConnectTimeout=6",
         "-o",

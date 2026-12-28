@@ -159,7 +159,7 @@ pub fn run_ssh_copy_id(
         cmd.arg("-F").arg(cfg);
     }
     target.apply_std_option(&mut cmd);
-    cmd.args(["-o", host_key_policy.ssh_option_arg()])
+    cmd.args(host_key_policy.ssh_args())
         .arg("-i")
         .arg(pub_key_path)
         .arg("--")

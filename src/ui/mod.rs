@@ -94,7 +94,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if let crate::app::Modal::MiniEditor(ed) = &mut app.modal {
         app.ui_rects.editor = editor_view::render_mini_editor(frame, ed);
     } else if let crate::app::Modal::GitTower(state) = &app.modal {
-        app.ui_rects.git_tower = git_tower::render_git_tower_modal(frame, state);
+        app.ui_rects.git_tower =
+            git_tower::render_git_tower_modal(frame, layout[0].union(layout[1]), state);
     } else {
         if matches!(app.modal, crate::app::Modal::Help(_)) {
             app.ui_rects.help_max_scroll = help::max_scroll(frame.area(), app);
@@ -149,17 +150,19 @@ struct FooterHint {
     shift: bool,
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    use crate::actions::ActionId;
-    use crate::app::Modal;
+impl FooterHint {
+    fn fixed(key: &str, label: &'static str) -> Self {
+        Self {
+            key: key.to_string(),
+            label,
+            shift: false,
+        }
+    }
+}
 
-    let status_style = match app.status.level {
-        StatusLevel::Info => Style::default().fg(theme::accent_teal()),
-        StatusLevel::Success => Style::default().fg(theme::accent_green()),
-        StatusLevel::Error => Style::default()
-            .fg(theme::accent_red())
-            .add_modifier(Modifier::BOLD),
-    };
+/// The keys of the current tab.
+fn tab_hints(app: &App) -> Vec<FooterHint> {
+    use crate::actions::ActionId;
 
     let remote_dual = app.sftp.has_remote();
     let local_dual = app.sftp.is_local_dual_pane();
@@ -169,13 +172,8 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         label,
         shift: kb.is_shift_layer(id),
     };
-    let fixed = |key: &str, label: &'static str, shift: bool| FooterHint {
-        key: key.to_string(),
-        label,
-        shift,
-    };
 
-    let all_hints: Vec<FooterHint> = match app.active_tab {
+    match app.active_tab {
         ActiveTab::Hosts => vec![
             act(ActionId::HostConnect, "SSH"),
             act(ActionId::HostSftp, "Files"),
@@ -207,10 +205,10 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::CycleTheme, "Theme"),
         ],
         ActiveTab::Sftp if remote_dual => vec![
-            fixed("Tab", "Pane", false),
+            FooterHint::fixed("Tab", "Pane"),
             act(ActionId::FilesTransfer, "Copy"),
             act(ActionId::FilesMove, "Move"),
-            fixed("Space", "Mark", false),
+            FooterHint::fixed("Space", "Mark"),
             act(ActionId::FilesRsyncSync, "Rsync"),
             act(ActionId::FilesFind, "Find"),
             act(ActionId::FilesMiniEdit, "Edit"),
@@ -242,10 +240,10 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::CycleTheme, "Theme"),
         ],
         ActiveTab::Sftp if local_dual => vec![
-            fixed("Tab", "Pane", false),
+            FooterHint::fixed("Tab", "Pane"),
             act(ActionId::FilesTransfer, "Copy"),
             act(ActionId::FilesMove, "Move"),
-            fixed("Space", "Mark", false),
+            FooterHint::fixed("Space", "Mark"),
             act(ActionId::FilesRsyncSync, "Rsync"),
             act(ActionId::FilesToggleDualPane, "1-Pane"),
             act(ActionId::FilesFind, "Find"),
@@ -276,9 +274,9 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             act(ActionId::CycleTheme, "Theme"),
         ],
         ActiveTab::Sftp => vec![
-            fixed("Enter", "Open", false),
-            fixed("Bksp", "Up", false),
-            fixed("Space", "Mark", false),
+            FooterHint::fixed("Enter", "Open"),
+            FooterHint::fixed("Bksp", "Up"),
+            FooterHint::fixed("Space", "Mark"),
             act(ActionId::FilesToggleDualPane, "Dual"),
             act(ActionId::FilesFind, "Find"),
             act(ActionId::FilesWhaleMode, "Whale"),
@@ -320,22 +318,54 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         ActiveTab::Snippets => vec![
             act(ActionId::SnippetRun, "Run"),
             act(ActionId::SnippetCycleScope, "Scope"),
-            fixed("Tab", "Output", false),
+            FooterHint::fixed("Tab", "Output"),
             act(ActionId::SnippetAdd, "Add"),
             act(ActionId::SnippetEdit, "Edit"),
             act(ActionId::SnippetDelete, "Del"),
             act(ActionId::Refresh, "Refresh"),
-            fixed("J/K", "Scroll", true),
+            FooterHint {
+                shift: true,
+                ..FooterHint::fixed("J/K", "Scroll")
+            },
             act(ActionId::EditEthyrConfig, "Config"),
             act(ActionId::History, "Hist"),
             act(ActionId::TabHosts, "Hosts"),
             act(ActionId::CycleTheme, "Theme"),
         ],
+    }
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
+    use crate::actions::ActionId;
+    use crate::app::Modal;
+
+    let status_style = match app.status.level {
+        StatusLevel::Info => Style::default().fg(theme::accent_teal()),
+        StatusLevel::Success => Style::default().fg(theme::accent_green()),
+        StatusLevel::Error => Style::default()
+            .fg(theme::accent_red())
+            .add_modifier(Modifier::BOLD),
+    };
+
+    // Only keys that work right now: a window or a text field takes all of them. Windows show their
+    // own keys.
+    let kb = &app.settings.keybindings;
+    let in_window = !matches!(app.modal, Modal::None);
+    let typing = !in_window && app.is_inline_text_input();
+    let all_hints = if in_window {
+        vec![FooterHint::fixed("Esc", "Back")]
+    } else if typing {
+        vec![
+            FooterHint::fixed("Enter", "Apply"),
+            FooterHint::fixed("Esc", "Clear"),
+            FooterHint::fixed("↑↓", "Select"),
+        ]
+    } else {
+        tab_hints(app)
     };
 
     let has_shift_hints = all_hints.iter().any(|h| h.shift && !h.key.is_empty());
-    let show_shift_layer =
-        app.shift_held && matches!(app.modal, Modal::None) && !app.is_inline_text_input();
+    let show_shift_layer = app.shift_held && !in_window && !typing;
 
     let primary: Vec<(String, &'static str)> = if show_shift_layer {
         all_hints
@@ -355,7 +385,15 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
 
     let palette_label = if area.width >= 100 { "Palette" } else { "Cmd" };
     let mut pinned: Vec<(String, &'static str)> = Vec::new();
-    if show_shift_layer {
+    if in_window {
+        // The editor copies with it.
+        if !matches!(app.modal, Modal::MiniEditor(_)) {
+            pinned.push(("Ctrl+C".to_string(), "Quit"));
+        }
+    } else if typing {
+        pinned.push((kb.label_for(ActionId::CommandPalette), palette_label));
+        pinned.push(("Ctrl+C".to_string(), "Quit"));
+    } else if show_shift_layer {
         pinned.push((kb.label_for(ActionId::Help), "Help"));
     } else {
         if app.keyboard_enhanced && has_shift_hints {
@@ -1696,6 +1734,19 @@ mod tests {
         assert!(graph_txt.contains("Commit Details"), "{graph_txt}");
         assert!(graph_txt.contains("agent ui refactor"), "{graph_txt}");
 
+        // What its actions answer stays readable below the window, however small the terminal.
+        app.set_error("Git action failed: no such remote");
+        for (width, height) in [(80, 24), (60, 20), (160, 50)] {
+            let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
+            small.draw(|f| render(f, &mut app)).unwrap();
+            let text = buffer_text(&small);
+            assert!(
+                text.contains("● Git action failed: no such remote"),
+                "{text}"
+            );
+            assert!(text.contains("┌ Git Control Tower"), "{text}");
+        }
+
         // Switch to [2] Branches -> verify branch tree, divergence gauge (+1), and Mini-Graph
         app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -2110,6 +2161,86 @@ mod tests {
         } else {
             panic!("expected Settings modal");
         }
+    }
+
+    fn footer(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal.draw(|f| render(f, app)).unwrap();
+        buffer_text(&terminal).lines().last().unwrap().to_string()
+    }
+
+    #[test]
+    fn footer_only_shows_keys_that_work_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.keyboard_enhanced = true;
+        assert!(footer(&mut app).contains("Enter:SSH"));
+
+        app.search_active = true;
+        let typing = footer(&mut app);
+        assert!(typing.contains("Enter:Apply  Esc:Clear"), "{typing}");
+        assert!(typing.contains("Ctrl+P:Palette"), "{typing}");
+        assert!(!typing.contains("q:Quit"), "it is typed: {typing}");
+        app.search_active = false;
+
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = dir.path().to_path_buf();
+        app.modal = crate::app::Modal::Help(0);
+        let window = footer(&mut app);
+        assert_eq!(window.trim(), "Esc:Back  Ctrl+C:Quit");
+
+        app.modal = crate::app::Modal::MiniEditor(Box::new(
+            crate::editor::MiniEditor::from_bytes(
+                "a.txt".into(),
+                crate::editor::EditorTarget::LocalFile(dir.path().join("a.txt")),
+                b"text",
+            )
+            .unwrap(),
+        ));
+        assert_eq!(footer(&mut app).trim(), "Esc:Back");
+    }
+
+    #[test]
+    fn protected_hosts_stand_out_and_the_group_title_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        let mut hosts = String::new();
+        for (group, tag) in [("dev", "dev"), ("shop", "prod")] {
+            for n in 10..40 {
+                hosts.push_str(&format!(
+                    "# tags: {tag}\nHost {group}--api-{n}\n    HostName 10.0.0.{n}\n\n"
+                ));
+            }
+        }
+        std::fs::write(&cfg, hosts).unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        let mut screen = |app: &mut App| {
+            terminal.draw(|f| render(f, app)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (buffer_text(&terminal), buffer)
+        };
+
+        let (top, _) = screen(&mut app);
+        assert!(top.contains("★  Alias"), "{top}");
+        assert!(top.contains("▾ dev (30)") && top.contains("├─ api-10"));
+        assert!(!top.contains('⚠'), "{top}");
+
+        app.host_selected = 59;
+        let (bottom, buffer) = screen(&mut app);
+        assert!(bottom.contains("└─ ⚠ api-39"), "{bottom}");
+        // The title has scrolled out.
+        let header = bottom.lines().find(|l| l.contains('★')).unwrap();
+        assert!(header.contains("★  ▾ shop (30)"), "{header}");
+        assert!(header.contains("Address"), "{header}");
+        let red = buffer.content.iter().find(|c| c.symbol() == "⚠").unwrap();
+        assert_eq!(red.fg, theme::accent_red());
+
+        // Without the guard nothing is protected.
+        app.settings.prod_guard.value = false;
+        assert!(!screen(&mut app).0.contains('⚠'));
     }
 
     #[test]

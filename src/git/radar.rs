@@ -71,6 +71,8 @@ pub struct GitRadar {
     pub dirty_files: Vec<GitDirtyFile>,
     /// Map from absolute file or directory path to its Git status badge.
     pub badges: HashMap<String, GitFileBadge>,
+    /// Commands the repository would run and nobody accepted yet. The changes are then unknown.
+    pub untrusted_commands: Vec<String>,
 }
 
 impl GitRadar {
@@ -90,6 +92,9 @@ impl GitRadar {
                 ab.push_str(&format!("↓{}", self.behind));
             }
             parts.push(ab);
+        }
+        if !self.untrusted_commands.is_empty() {
+            parts.push("⚠ untrusted".to_string());
         }
         if !self.dirty_files.is_empty() {
             parts.push(format!("*{}", self.dirty_files.len()));
@@ -175,7 +180,15 @@ pub fn is_sensitive_ai_path(rel_path: &str) -> bool {
         .any(|ext| name.ends_with(ext))
 }
 
-pub(super) const RADAR_SCRIPT: &str = r#"
+/// `trusted`: compare files even if that runs commands the repository defines.
+///
+/// Submodules have a configuration of their own, so only their commit is compared.
+pub(super) fn radar_script(trusted: bool) -> String {
+    let trusted = if trusted { "1" } else { "" };
+    format!("trusted={trusted}\n{}{RADAR_SCRIPT}", repo_commands_fn())
+}
+
+const RADAR_SCRIPT: &str = r#"
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 1
 printf 'ROOT\t%s\n' "$root"
 printf 'PREFIX\t%s\n' "$(git rev-parse --show-prefix 2>/dev/null)"
@@ -188,13 +201,47 @@ if [ -n "$tag" ]; then
   dist=$(git rev-list --count "${tag}..HEAD" 2>/dev/null || echo 0)
   printf 'TAG\t%s\t%s\n' "$tag" "$dist"
 fi
+commands=
+[ -n "$trusted" ] || commands=$(repo_commands "$root")
+if [ -n "$commands" ]; then
+  printf '%s\n' "$commands" | while IFS= read -r line; do printf 'EXEC\t%s\n' "$line"; done
+  printf -- '---STATUS---\n## %s\n' "$(git symbolic-ref --short -q HEAD || echo 'HEAD (no branch)')"
+  exit 0
+fi
 printf -- '---STATUS---\n'
-git -c core.quotepath=false status --porcelain=v1 -b -unormal 2>/dev/null
+git -c core.quotepath=false status --porcelain=v1 -b -unormal --ignore-submodules=dirty 2>/dev/null
 printf -- '---NUMSTAT---\n'
-git -c core.quotepath=false diff HEAD --numstat 2>/dev/null || git -c core.quotepath=false diff --numstat 2>/dev/null || true
+git -c core.quotepath=false diff --no-ext-diff --ignore-submodules=dirty HEAD --numstat 2>/dev/null || git -c core.quotepath=false diff --no-ext-diff --ignore-submodules=dirty --numstat 2>/dev/null || true
 "#;
 
-async fn fetch_local_git_radar_raw(dir: &Path) -> Option<String> {
+const STATUS_ARGS: &[&str] = &[
+    "-c",
+    "core.quotepath=false",
+    "status",
+    "--porcelain=v1",
+    "-b",
+    "-unormal",
+    "--ignore-submodules=dirty",
+];
+const NUMSTAT_ARGS: &[&str] = &[
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--no-ext-diff",
+    "--ignore-submodules=dirty",
+    "--numstat",
+];
+const NUMSTAT_HEAD_ARGS: &[&str] = &[
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--no-ext-diff",
+    "--ignore-submodules=dirty",
+    "HEAD",
+    "--numstat",
+];
+
+async fn fetch_local_git_radar_raw(dir: &Path, trusted: bool) -> Option<String> {
     let root = run_local_git_opt(dir, &["rev-parse", "--show-toplevel"])
         .await?
         .trim()
@@ -241,34 +288,30 @@ async fn fetch_local_git_radar_raw(dir: &Path) -> Option<String> {
             .unwrap_or_else(|| "0".to_string());
         out.push_str(&format!("TAG\t{tag}\t{dist}\n"));
     }
+    if !trusted {
+        let commands = repo_commands(Path::new(&root)).await;
+        if !commands.is_empty() {
+            for line in commands.lines() {
+                out.push_str(&format!("EXEC\t{line}\n"));
+            }
+            let branch = run_local_git_opt(dir, &["symbolic-ref", "--short", "-q", "HEAD"])
+                .await
+                .unwrap_or_else(|| "HEAD (no branch)".to_string());
+            out.push_str(&format!("---STATUS---\n## {}\n", branch.trim()));
+            return Some(out);
+        }
+    }
     out.push_str("---STATUS---\n");
-    if let Some(status) = run_local_git_opt(
-        dir,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "status",
-            "--porcelain=v1",
-            "-b",
-            "-unormal",
-        ],
-    )
-    .await
-    {
+    if let Some(status) = run_local_git_opt(dir, STATUS_ARGS).await {
         out.push_str(&status);
         if !status.ends_with('\n') && !status.is_empty() {
             out.push('\n');
         }
     }
     out.push_str("---NUMSTAT---\n");
-    let numstat = match run_local_git_opt(
-        dir,
-        &["-c", "core.quotepath=false", "diff", "HEAD", "--numstat"],
-    )
-    .await
-    {
+    let numstat = match run_local_git_opt(dir, NUMSTAT_HEAD_ARGS).await {
         Some(s) => Some(s),
-        None => run_local_git_opt(dir, &["-c", "core.quotepath=false", "diff", "--numstat"]).await,
+        None => run_local_git_opt(dir, NUMSTAT_ARGS).await,
     };
     if let Some(ns) = numstat {
         out.push_str(&ns);
@@ -278,14 +321,35 @@ async fn fetch_local_git_radar_raw(dir: &Path) -> Option<String> {
 
 /// Fetch Git radar (branch, ahead/behind, dirty files with +/- stats, worktree & tag counts)
 /// in a single round-trip on SSH or direct git calls locally.
-pub async fn fetch_git_radar(target: &GitTarget) -> Option<GitRadar> {
-    let raw = match target {
-        GitTarget::Local { dir } => fetch_local_git_radar_raw(Path::new(dir)).await?,
-        GitTarget::Remote { .. } => run_shell_in_target(target, RADAR_SCRIPT, GIT_TIMEOUT_SECS)
-            .await
-            .ok()?,
-    };
-    Some(parse_git_radar(&raw)?.read_from(target.dir()))
+///
+/// A repository that defines commands `trusted` does not cover is described without its changes:
+/// finding those would run the commands. See [`GitRadar::untrusted_commands`].
+pub async fn fetch_git_radar(target: &GitTarget, trusted: &TrustedRepos) -> Option<GitRadar> {
+    let read = |raw: &str| Some(parse_git_radar(raw)?.read_from(target.dir()));
+    let radar = read(&fetch_radar_raw(target, false).await?)?;
+    if radar.untrusted_commands.is_empty()
+        || !trusted.covers(
+            &target.trust_key(&radar.repo_root),
+            &radar.untrusted_commands,
+        )
+    {
+        return Some(radar);
+    }
+    read(&fetch_radar_raw(target, true).await?)
+}
+
+pub(super) async fn fetch_radar_raw(target: &GitTarget, trusted: bool) -> Option<String> {
+    match target {
+        GitTarget::Local { dir } => fetch_local_git_radar_raw(Path::new(dir), trusted).await,
+        GitTarget::Remote { .. } => run_shell_in_target(
+            target,
+            GitMode::ReadOnly,
+            &radar_script(trusted),
+            GIT_TIMEOUT_SECS,
+        )
+        .await
+        .ok(),
+    }
 }
 
 /// Synchronous local-only radar fetch (used by tests and quick local refreshes).
@@ -329,30 +393,15 @@ pub fn fetch_local_git_radar_blocking(dir: &Path) -> Option<GitRadar> {
         out.push_str(&format!("TAG\t{tag}\t{dist}\n"));
     }
     out.push_str("---STATUS---\n");
-    if let Some(status) = run_local_git_blocking_opt(
-        dir,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "status",
-            "--porcelain=v1",
-            "-b",
-            "-unormal",
-        ],
-    ) {
+    if let Some(status) = run_local_git_blocking_opt(dir, STATUS_ARGS) {
         out.push_str(&status);
         if !status.ends_with('\n') && !status.is_empty() {
             out.push('\n');
         }
     }
     out.push_str("---NUMSTAT---\n");
-    let numstat = run_local_git_blocking_opt(
-        dir,
-        &["-c", "core.quotepath=false", "diff", "HEAD", "--numstat"],
-    )
-    .or_else(|| {
-        run_local_git_blocking_opt(dir, &["-c", "core.quotepath=false", "diff", "--numstat"])
-    });
+    let numstat = run_local_git_blocking_opt(dir, NUMSTAT_HEAD_ARGS)
+        .or_else(|| run_local_git_blocking_opt(dir, NUMSTAT_ARGS));
     if let Some(ns) = numstat {
         out.push_str(&ns);
     }
@@ -367,6 +416,7 @@ pub fn parse_git_radar(raw: &str) -> Option<GitRadar> {
     let mut branch_count: usize = 0;
     let mut tag_count: usize = 0;
     let mut nearest_tag: Option<String> = None;
+    let mut untrusted_commands = Vec::new();
 
     enum Section {
         Header,
@@ -388,6 +438,10 @@ pub fn parse_git_radar(raw: &str) -> Option<GitRadar> {
         }
         match section {
             Section::Header => {
+                if let Some(command) = line.strip_prefix("EXEC\t") {
+                    untrusted_commands.extend(parse_repo_command(command));
+                    continue;
+                }
                 let mut parts = line.split('\t');
                 match parts.next() {
                     Some("ROOT") => repo_root = parts.next().unwrap_or("").trim().to_string(),
@@ -526,6 +580,7 @@ pub fn parse_git_radar(raw: &str) -> Option<GitRadar> {
         nearest_tag,
         dirty_files,
         badges,
+        untrusted_commands,
     })
 }
 

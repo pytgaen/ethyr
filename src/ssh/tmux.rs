@@ -72,8 +72,7 @@ pub fn build_ssh_shell_command(
         parts.push("-o".to_string());
         parts.push(shell_quote(&opt));
     }
-    parts.push("-o".to_string());
-    parts.push(host_key_policy.ssh_option_arg().to_string());
+    parts.extend(host_key_policy.ssh_args().map(ToString::to_string));
     if let Some(sess) = remote_tmux_session {
         parts.push("-t".to_string());
         parts.push("--".to_string());
@@ -99,12 +98,11 @@ pub async fn list_remote_sessions(
     ssh_target.apply_tokio_option(&mut cmd);
     let remote_cmd = "if ! command -v tmux >/dev/null 2>&1; then echo '__NO_TMUX__'; exit 0; fi; tmux list-sessions -F '#{session_name}|#{session_windows}|#{session_attached}|#{session_activity}' 2>/dev/null || true";
     cmd.args(NO_FORWARDS);
+    cmd.args(host_key_policy.ssh_args());
     cmd.args([
         "-T",
         "-o",
         "BatchMode=yes",
-        "-o",
-        host_key_policy.ssh_option_arg(),
         "-o",
         "ConnectTimeout=6",
         "--",
@@ -202,12 +200,11 @@ pub async fn kill_remote_session(
     ssh_target.apply_tokio_option(&mut cmd);
     let remote_cmd = format!("tmux kill-session -t {}", shell_quote(session_name));
     cmd.args(NO_FORWARDS);
+    cmd.args(host_key_policy.ssh_args());
     cmd.args([
         "-T",
         "-o",
         "BatchMode=yes",
-        "-o",
-        host_key_policy.ssh_option_arg(),
         "-o",
         "ConnectTimeout=6",
         "--",
@@ -257,12 +254,11 @@ pub async fn rename_remote_session(
         shell_quote(new_name)
     );
     cmd.args(NO_FORWARDS);
+    cmd.args(host_key_policy.ssh_args());
     cmd.args([
         "-T",
         "-o",
         "BatchMode=yes",
-        "-o",
-        host_key_policy.ssh_option_arg(),
         "-o",
         "ConnectTimeout=6",
         "--",
@@ -320,7 +316,7 @@ pub fn remote_attach_command(
     } else {
         None
     };
-    cmd.args(["-o", host_key_policy.ssh_option_arg()])
+    cmd.args(host_key_policy.ssh_args())
         .arg("-t")
         .arg("--")
         .arg(&ssh_target.dest)

@@ -5,6 +5,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use super::store;
+use crate::git::TrustedRepos;
 use crate::ssh::options::HostKeyPolicy;
 use crate::ssh::route::RoutePolicy;
 use crate::ui::theme::ThemeName;
@@ -19,12 +20,20 @@ pub struct LocalState {
     pub route_policy: RoutePolicy,
     /// Per-host explicit route policy overrides (keyed by host alias).
     pub host_route_policies: HashMap<String, RoutePolicy>,
-    /// OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`).
-    pub host_key_checking: HostKeyPolicy,
+    /// Host key policy chosen in the TUI, absent until then.
+    ///
+    /// Earlier versions wrote their `accept-new` default as `host_key_checking` on the first
+    /// connection, whether or not anyone had chosen it. That key is ignored on purpose: kept, it
+    /// would go on overriding `~/.ssh/config`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_key_policy: Option<HostKeyPolicy>,
     /// Active TUI color theme (`catppuccin`, `tokyo-night`, `gruvbox`, `nord`, `dracula`, `catppuccin-latte`, `ansi`).
     pub theme: ThemeName,
     /// Hide Git forge hosts (`User git`, e.g. github.com/gitlab.com) in the Hosts table.
     pub hide_git_hosts: bool,
+    /// Git repositories whose own filter commands the user accepted.
+    #[serde(skip_serializing_if = "TrustedRepos::is_empty")]
+    pub trusted_repos: TrustedRepos,
 }
 
 /// Tracks which preference keys were explicitly present in `state.json`
@@ -32,7 +41,6 @@ pub struct LocalState {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct StatePresence {
     pub route_policy: bool,
-    pub host_key_checking: bool,
     pub theme: bool,
     pub hide_git_hosts: bool,
 }
@@ -47,7 +55,6 @@ impl LocalState {
         let presence = store::load::<serde_json::Map<String, serde_json::Value>>(&path)
             .map(|obj| StatePresence {
                 route_policy: obj.contains_key("route_policy"),
-                host_key_checking: obj.contains_key("host_key_checking"),
                 theme: obj.contains_key("theme"),
                 hide_git_hosts: obj.contains_key("hide_git_hosts"),
             })
@@ -89,9 +96,22 @@ impl LocalState {
         self.save();
     }
 
-    pub fn set_host_key_checking(&mut self, policy: HostKeyPolicy) {
-        self.host_key_checking = policy;
+    pub fn set_host_key_policy(&mut self, policy: HostKeyPolicy) {
+        self.host_key_policy = Some(policy);
         self.save();
+    }
+
+    pub fn trust_repo(&mut self, key: String, commands: Vec<String>) {
+        self.trusted_repos.trust(key, commands);
+        self.save();
+    }
+
+    pub fn revoke_repo_trust(&mut self, key: &str) -> bool {
+        let revoked = self.trusted_repos.revoke(key);
+        if revoked {
+            self.save();
+        }
+        revoked
     }
 
     pub fn set_theme(&mut self, theme: ThemeName) {
@@ -134,7 +154,7 @@ mod tests {
     fn serializes_and_restores_route_policies() {
         let mut st = LocalState {
             route_policy: RoutePolicy::AutoTsFirst,
-            host_key_checking: HostKeyPolicy::Ask,
+            host_key_policy: Some(HostKeyPolicy::Ask),
             ..Default::default()
         };
         st.host_route_policies
@@ -143,7 +163,7 @@ mod tests {
         let json = serde_json::to_string(&st).unwrap();
         let loaded: LocalState = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.route_policy, RoutePolicy::AutoTsFirst);
-        assert_eq!(loaded.host_key_checking, HostKeyPolicy::Ask);
+        assert_eq!(loaded.host_key_policy, Some(HostKeyPolicy::Ask));
         assert_eq!(
             loaded.effective_route_policy("lab1-server01"),
             RoutePolicy::ForceConfig
@@ -152,5 +172,17 @@ mod tests {
             loaded.effective_route_policy("other"),
             RoutePolicy::AutoTsFirst
         );
+    }
+
+    #[test]
+    fn host_key_policy_is_only_stored_once_chosen() {
+        let json = serde_json::to_string(&LocalState::default()).unwrap();
+        assert!(!json.contains("host_key"), "{json}");
+
+        // Written by an earlier version without anyone choosing it.
+        let old: LocalState =
+            serde_json::from_str(r#"{"host_key_checking":"accept-new","theme":"nord"}"#).unwrap();
+        assert_eq!(old.host_key_policy, None);
+        assert_eq!(old.theme, ThemeName::Nord);
     }
 }

@@ -130,7 +130,7 @@ ethyr                              # Open full TUI (Hosts, Files, Tunnels, Snipp
 ethyr ssh prod                     # Direct SSH exec(2) handoff (applies `# dir:`)
 ethyr file open prod:/etc/nginx    # Dual-pane local <-> remote SFTP
 ethyr file edit prod:/etc/nginx/nginx.conf
-ethyr run --tag prod -- df -h      # Parallel remote execution (`--json`)
+ethyr run --tag web -- df -h       # Parallel remote execution (`--json`)
 ethyr host validate --only-issues  # Audit connectivity, known_hosts, and auth
 ethyr session cluster prod-1 prod-2
 ```
@@ -163,17 +163,30 @@ ethyr setup shell powershell | Out-String | Invoke-Expression
 
 ## Why ethyr?
 
-ethyr combines workflows that normally require juggling four separate tools,
-without asking you to abandon `~/.ssh/config` or install agents on servers:
+ethyr brings files, an editor, and Git to machines you reach over SSH, without
+asking you to abandon `~/.ssh/config` or install agents on servers. Good tools
+already cover each part:
 
-| Capability | `ssh` / `scp` | `sshs` / SSH pickers | `yazi` / `mc` | `lazygit` | **ethyr** |
-| --- | --- | --- | --- | --- | --- |
-| Zero remote agent required | Yes | Yes | Local only | Local only | **Yes** |
-| Non-destructive `~/.ssh/config` editor + Tailscale | Manual | Read-only | No | No | **Yes** |
-| `exec(2)` zero-RAM handoff on SSH/tmux | Yes | Partial | No | No | **Yes** |
-| Dual-pane local & remote SFTP + rsync watch | No | No | Local / mount | No | **Yes** |
-| Built-in syntax/lint editor for remote files | No | No | External | No | **Yes** |
-| Git Control Tower over SSH (no remote install) | No | No | No | Local only | **Yes** |
+| | [purple] | [lazyssh] | [termscp] | [yazi] / [mc] | [lazygit] | **ethyr** |
+| --- | --- | --- | --- | --- | --- | --- |
+| Edits `~/.ssh/config` in place | Yes | Yes | No | No | No | **Yes** |
+| Browse & copy remote files | Yes | Planned | Yes | Yes | No | **Yes** |
+| Syntax-highlighting editor built in | No | No | No | mc | No | **Yes** |
+| Git status, diff & branches on a server, over SSH | No | No | No | No | No | **Yes** |
+| Cloud provider sync, containers | **Yes** | No | Kube, S3, GCS | No | No | No |
+| Protocols other than SSH (FTP, S3, SMB…) | No | No | **Yes** | mc: FTP | No | No |
+| Depth in its own field | SSH fleets | SSH hosts | Transfers | Local files | Git | Remote work |
+
+Checked in December 2026; corrections are welcome. If you only need one row,
+the specialist is probably the better choice: lazygit knows far more Git, and
+yazi is a richer local file manager.
+
+[purple]: https://github.com/erickochen/purple
+[lazyssh]: https://github.com/Adembc/lazyssh
+[termscp]: https://github.com/veeso/termscp
+[yazi]: https://github.com/sxyazi/yazi
+[mc]: https://midnight-commander.org/
+[lazygit]: https://github.com/jesseduffield/lazygit
 
 ## Documentation
 
@@ -197,10 +210,15 @@ around conservative client-side safeguards:
   validation, single-pass shell-quoted file-snippet expansion, SFTP download
   path-traversal validation, `0700` anti-symlink private directories, and
   out-of-band confirmation before targeted `known_hosts` key removal.
+- **Your SSH policy stays yours:** ethyr follows `StrictHostKeyChecking` from
+  `~/.ssh/config` unless you choose otherwise, and never disables it.
+- **Repositories run nothing by themselves:** Git information is read with
+  hooks, `fsmonitor`, and external programs disabled; a repository that defines
+  its own filters asks for your trust first, showing the exact commands.
 - **Protected-host & sync guards:** `Enter` never confirms a deletion;
   destructive actions on `prod`/`production`/`critical` hosts require typing the
-  alias; rsync watch refuses to auto-delete more than 50 entries without
-  confirmation.
+  alias; snippets and `ethyr run` ask before running there; rsync watch refuses
+  to auto-delete more than 50 entries without confirmation.
 
 See the [security model](docs/reference/security.md) and
 [SECURITY.md](SECURITY.md) for responsible disclosure.

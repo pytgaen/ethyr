@@ -25,8 +25,9 @@ show_inspector = true
 auto_ping = false
 
 [ssh]
-# OpenSSH StrictHostKeyChecking policy: accept-new | ask
-host_key_policy = "accept-new"
+# Unknown host keys: inherit | accept-new | ask
+# inherit passes nothing to ssh, so StrictHostKeyChecking in ~/.ssh/config decides
+host_key_policy = "inherit"
 # Dual-route preference when a host exists in ~/.ssh/config and Tailscale:
 # lan-first | ts-first | config | tailscale
 route = "lan-first"

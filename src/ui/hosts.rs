@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::actions::ActionId;
 use crate::app::App;
@@ -152,6 +152,8 @@ fn render_search_bar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 const HIGHLIGHT: &str = "▸ ";
+/// In front of the hosts that ethyr asks a confirmation for.
+const PROTECTED: &str = "⚠ ";
 const PIN_WIDTH: u16 = 2;
 const PING_WIDTH: u16 = 8;
 
@@ -172,6 +174,8 @@ impl HostColumns {
         const USEFUL_ADDRESS: u16 = 15;
 
         let max_alias = app.hosts.iter().map(|h| width(&h.alias)).max().unwrap_or(0) as u16;
+        let any_protected = app.hosts.iter().any(|h| app.is_protected_host(h));
+        let protected_mark = if any_protected { width(PROTECTED) } else { 0 } as u16;
         let max_tags = app
             .hosts
             .iter()
@@ -187,7 +191,7 @@ impl HostColumns {
         let fixed = BORDERS + width(HIGHLIGHT) as u16 + PIN_WIDTH + PING_WIDTH + SPACING;
         let room = table_width.saturating_sub(fixed).max(12);
         // Room for the tree branch or the Tailscale mark in front of the name.
-        let alias = (max_alias + 3).clamp(8, room * 3 / 5 + 1);
+        let alias = (max_alias + 3 + protected_mark).clamp(8, room * 3 / 5 + 1);
         let others = room - alias;
         let tags = max_tags.clamp(4, (others * 2 / 5).max(4));
         let address = others.saturating_sub(tags);
@@ -377,6 +381,9 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
     let mut row_map: Vec<Option<usize>> = Vec::new();
     let mut visual_selected: Option<usize> = None;
     let mut current_group: Option<(String, usize, usize)> = None;
+    let mut group_titles: Vec<Line<'static>> = Vec::new();
+    // The title each row is under, `None` for the titles themselves and for hosts on their own.
+    let mut titles_of_rows: Vec<Option<usize>> = Vec::new();
 
     for (pos, &idx) in filtered.iter().enumerate() {
         let Some(host) = app.hosts.get(idx) else {
@@ -432,10 +439,13 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
                     .map(|t| truncate_end(&t.join(", "), columns.tags as usize).into_owned())
                     .unwrap_or_default();
 
+                let title = Line::from(header_spans);
+                titles_of_rows.push(None);
+                group_titles.push(title.clone());
                 rows.push(
                     row_of(
                         Cell::from(" "),
-                        Cell::from(Line::from(header_spans)),
+                        Cell::from(title),
                         Cell::from(""),
                         Cell::from(header_tags).style(Style::default().fg(theme::accent_mauve())),
                         Cell::from(""),
@@ -493,8 +503,14 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
         } else {
             host.alias.as_str()
         };
-        let room =
-            alias_width.saturating_sub(width(tree_prefix) + width(ts_prefix) + width(&tunnels));
+        let (protected, name_color) = if app.is_protected_host(host) {
+            (PROTECTED, theme::accent_red())
+        } else {
+            ("", theme::text_primary())
+        };
+        let room = alias_width.saturating_sub(
+            width(tree_prefix) + width(ts_prefix) + width(protected) + width(&tunnels),
+        );
         let mut alias_spans = Vec::new();
         if !tree_prefix.is_empty() {
             alias_spans.push(Span::styled(tree_prefix, theme::muted_style()));
@@ -505,9 +521,16 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
                 Style::default().fg(theme::accent_teal()),
             ));
         }
+        let name_style = Style::default().fg(name_color);
+        if !protected.is_empty() {
+            alias_spans.push(Span::styled(
+                protected,
+                name_style.add_modifier(Modifier::BOLD),
+            ));
+        }
         alias_spans.push(Span::styled(
             truncate_middle(display_name, room).into_owned(),
-            Style::default().fg(theme::text_primary()),
+            name_style,
         ));
         if !tunnels.is_empty() {
             alias_spans.push(Span::styled(
@@ -595,6 +618,8 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
             Cell::from(ping_text).style(ping_style),
         ));
         row_map.push(Some(pos));
+        let under_title = current_group.is_some() && group_total >= 2;
+        titles_of_rows.push(under_title.then(|| group_titles.len() - 1));
     }
 
     let ts_count = app.visible_tailscale_count();
@@ -640,6 +665,22 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
         state.select(Some(sel));
     }
     frame.render_stateful_widget(table, area, &mut state);
+
+    // Once a group title is scrolled out, it replaces the one of the column: `api-1` alone does
+    // not say of what.
+    let title = titles_of_rows.get(state.offset()).copied().flatten();
+    if let Some(title) = title.and_then(|idx| group_titles.get(idx)) {
+        let selection = state.selected().map_or(0, |_| width(HIGHLIGHT) as u16);
+        let place = Rect {
+            x: area.x + 1 + selection + PIN_WIDTH + 1,
+            y: area.y + 1,
+            width: columns.alias,
+            height: 1,
+        }
+        .intersection(area);
+        frame.render_widget(Clear, place);
+        frame.render_widget(title, place);
+    }
     app.ui_rects.hosts_row_map = row_map;
     app.ui_rects.hosts_scroll_offset = state.offset();
 }

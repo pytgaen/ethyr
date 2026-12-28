@@ -48,6 +48,7 @@ impl App {
                 | ActionId::FilesOpenStaging
                 | ActionId::FilesRunAction
                 | ActionId::FilesGitTower
+                | ActionId::FilesGitRevokeTrust
                 | ActionId::FilesRsyncSync
                 | ActionId::FilesDisconnect
                 | ActionId::FilesSsh
@@ -199,7 +200,7 @@ impl App {
                                 host.alias,
                                 self.config_path.display()
                             ),
-                            guard: ConfirmGuard::YOnly,
+                            guard: self.guard_for_host(&host.alias),
                             action: DeleteAction::Host { alias: host.alias },
                         };
                     }
@@ -419,7 +420,7 @@ impl App {
                 }
             }
             ActionId::HostKeyPolicy => {
-                let next = self.host_key_policy().toggle();
+                let next = self.host_key_policy().next();
                 self.cli_host_key_override = None;
                 if self.settings.host_key_policy.is_pinned_by_toml() {
                     self.session_host_key_override = Some(next);
@@ -429,7 +430,7 @@ impl App {
                     ));
                 } else {
                     self.session_host_key_override = None;
-                    self.local_state.set_host_key_checking(next);
+                    self.local_state.set_host_key_policy(next);
                     self.settings.host_key_policy.value = next;
                     self.set_info(format!("Host key checking: {} (saved)", next.long_label()));
                 }
@@ -832,6 +833,7 @@ impl App {
             ActionId::FilesWhaleMode => self.toggle_whale_mode(),
             ActionId::FilesRunAction => self.open_file_action_picker_from_pane(),
             ActionId::FilesGitTower => self.open_git_tower(),
+            ActionId::FilesGitRevokeTrust => self.revoke_git_trust(),
             ActionId::FilesStageToggle => self.toggle_stage_active(),
             ActionId::FilesOpenStaging => self.open_staging_modal(),
             ActionId::FilesQuitCd => self.trigger_quit_cd(),

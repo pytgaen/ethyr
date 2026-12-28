@@ -91,6 +91,17 @@ impl App {
             DeleteAction::RunFileAction { name, command, ctx } => {
                 self.execute_file_action(name, command, ctx)
             }
+            DeleteAction::GitTrustRepo { key, commands } => {
+                self.local_state.trust_repo(key, commands);
+                let radar = match self.sftp.active_pane {
+                    SftpPane::Local => self.sftp.local_git.as_mut(),
+                    SftpPane::Remote => self.sftp.remote_git.as_mut(),
+                };
+                if let Some(radar) = radar {
+                    radar.untrusted_commands.clear();
+                }
+                self.open_git_tower();
+            }
             DeleteAction::GitRevertFile {
                 pane,
                 target,

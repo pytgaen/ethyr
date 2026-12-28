@@ -815,6 +815,11 @@ pub enum DeleteAction {
         command: String,
         ctx: FileActionContext,
     },
+    /// Accept the commands a repository defines, then open the Git Control Tower.
+    GitTrustRepo {
+        key: String,
+        commands: Vec<String>,
+    },
     GitRevertFile {
         pane: SftpPane,
         target: GitTarget,
@@ -1072,6 +1077,8 @@ pub struct InteractiveAuthModalState {
     pub target: crate::ssh::route::SshTarget,
     pub initial_path: Option<String>,
     pub error_summary: String,
+    /// The host is not in `known_hosts` yet: its fingerprint has to be accepted first.
+    pub unknown_key: bool,
 }
 
 #[derive(Debug, Clone)]

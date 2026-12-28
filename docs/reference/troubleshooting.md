@@ -26,6 +26,20 @@ offer an interactive OpenSSH login in a private `0700` socket directory on
 Linux and macOS. On Windows, OpenSSH does not support ControlMaster sockets —
 load your key in the Windows `ssh-agent` (`ssh-add`) instead.
 
+## Unknown host key on the first connection
+
+ethyr follows `StrictHostKeyChecking` from your `~/.ssh/config`, which is `ask`
+unless you changed it. When you open Files on a new host, it offers to show the
+fingerprint in OpenSSH. Elsewhere, connect once with `Enter`, or check several
+hosts at once:
+
+```sh
+ethyr host validate -i
+```
+
+To accept new keys without a question, set `host_key_policy = "accept-new"`
+under `[ssh]`. Changed keys are still refused.
+
 ## Host key verification failed
 
 ethyr interrupts the connection and shows the exact `known_hosts` file, line

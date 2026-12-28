@@ -58,7 +58,7 @@ Tailscale peers without duplicates. See `examples/ssh-config` and
 ethyr ssh prod
 
 # Run a command across tagged hosts in parallel
-ethyr run --tag prod -- df -h
+ethyr run --tag web -- df -h
 
 # Edit a remote file directly over SFTP
 ethyr file edit prod:/etc/nginx/nginx.conf

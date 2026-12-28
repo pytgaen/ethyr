@@ -497,6 +497,10 @@ impl App {
                             self.sftp.left_remote = None;
                             let _ = self.sftp.refresh_local();
                         }
+                        // Nobody is asked in batch mode: OpenSSH can only show the fingerprint of a
+                        // new host in a terminal.
+                        let unknown_key =
+                            options::detect_host_key_issue(&err) == Some(HostKeyIssue::Unknown);
                         if let Some(diag) = known_hosts::parse_changed_host_key(
                             &err,
                             &alias,
@@ -532,7 +536,8 @@ impl App {
                         } else if allow_interactive_retry
                             && self.settings.sftp_interactive_auth.value
                             && std::io::stdin().is_terminal()
-                            && control_master::is_interactive_auth_error(&err)
+                            && (control_master::is_interactive_auth_error(&err) || unknown_key)
+                            && (control_master::is_supported() || !unknown_key)
                         {
                             if !control_master::is_supported() {
                                 self.set_error(format!(
@@ -548,9 +553,12 @@ impl App {
                                     target,
                                     initial_path,
                                     error_summary: summary,
+                                    unknown_key,
                                 },
                             ));
-                            self.set_info(if opened {
+                            self.set_info(if opened && unknown_key {
+                                format!("First connection to '{alias}' — its host key is unknown")
+                            } else if opened {
                                 format!(
                                     "SFTP auth refused for '{alias}' — interactive OpenSSH retry available"
                                 )
@@ -599,24 +607,21 @@ impl App {
                             if same {
                                 self.sftp.update_left_remote_entries(entries);
                             } else {
-                                if let Some(left) = self.sftp.left_remote.as_mut() {
-                                    left.dir = path;
-                                }
+                                let from = match self.sftp.left_remote.as_mut() {
+                                    Some(left) => std::mem::replace(&mut left.dir, path),
+                                    None => String::new(),
+                                };
                                 self.sftp.local_entries = entries;
-                                self.sftp.local_filter.clear();
-                                self.sftp.local_marked.clear();
-                                self.sftp.local_selected = 0;
+                                self.sftp.arrive_from(pane, &from);
                             }
                         }
                         SftpPane::Remote => {
                             if self.sftp.remote_dir == path {
                                 self.sftp.update_remote_entries(entries);
                             } else {
-                                self.sftp.remote_dir = path;
+                                let from = std::mem::replace(&mut self.sftp.remote_dir, path);
                                 self.sftp.remote_entries = entries;
-                                self.sftp.remote_filter.clear();
-                                self.sftp.remote_marked.clear();
-                                self.sftp.remote_selected = 0;
+                                self.sftp.arrive_from(pane, &from);
                             }
                         }
                     },
@@ -945,19 +950,22 @@ impl App {
                 Err(err) => self.set_error(err),
             },
             AppEvent::GitRadarLoaded { pane, dir, radar } => {
-                let current_dir = match pane {
-                    SftpPane::Local => self.sftp.local_dir.to_string_lossy().into_owned(),
-                    SftpPane::Remote if self.sftp.is_local_dual_pane() => {
-                        self.sftp.right_local_dir.to_string_lossy().into_owned()
-                    }
-                    SftpPane::Remote => self.sftp.remote_dir.clone(),
-                };
-                if current_dir != dir {
+                let current = self.git_target_for_pane(pane);
+                if current.is_none_or(|target| target.dir() != dir) {
                     return;
                 }
                 match pane {
                     SftpPane::Local => self.sftp.local_git = radar.clone(),
                     SftpPane::Remote => self.sftp.remote_git = radar.clone(),
+                }
+                let tower_target = match &self.modal {
+                    Modal::GitTower(tower) if tower.pane == pane => Some(tower.target.clone()),
+                    _ => None,
+                };
+                if let (Some(target), Some(r)) = (&tower_target, &radar)
+                    && !r.untrusted_commands.is_empty()
+                {
+                    self.ask_to_trust_repo(target, r);
                 }
                 if let Modal::GitTower(ref mut tower) = self.modal
                     && tower.pane == pane

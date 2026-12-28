@@ -133,18 +133,21 @@ pub struct GitTowerBundle {
     pub worktrees: Vec<GitWorktreeInfo>,
 }
 
-fn build_tower_script(all_branches: bool) -> String {
+pub(super) fn build_tower_script(all_branches: bool) -> String {
     let graph_scope = if all_branches { "--all" } else { "HEAD" };
+    let repo_commands_fn = repo_commands_fn();
     format!(
-        r#"
+        r#"{repo_commands_fn}
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 1
 printf 'ROOT\t%s\n' "$root"
+root_commands=$(repo_commands "$root")
 printf -- '---WORKTREES---\n'
 git worktree list --porcelain 2>/dev/null || true
 printf -- '---WT_DIRTY---\n'
 git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r wt; do
-  if [ -d "$wt" ]; then
-    cnt=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+  # The path comes from the repository and may be another one, with commands nobody accepted.
+  if [ -d "$wt" ] && [ "$(repo_commands "$wt")" = "$root_commands" ]; then
+    cnt=$(git -C "$wt" status --porcelain --ignore-submodules=dirty 2>/dev/null | wc -l | tr -d ' ')
     printf '%s\t%s\n' "$wt" "$cnt"
   fi
 done
@@ -188,15 +191,21 @@ async fn fetch_local_tower_bundle_raw(dir: &Path, all_branches: bool) -> Result<
         out.push('\n');
     }
 
+    let root_commands = repo_commands(Path::new(&root)).await;
     out.push_str("---WT_DIRTY---\n");
     for line in wt_porcelain.lines() {
         if let Some(wt) = line.strip_prefix("worktree ") {
             let wt_path = Path::new(wt.trim());
-            if wt_path.is_dir() {
-                let cnt = run_local_git_opt(wt_path, &["status", "--porcelain"])
-                    .await
-                    .map(|s| s.lines().filter(|l| !l.is_empty()).count())
-                    .unwrap_or(0);
+            // The path comes from the repository and may be another one, with commands nobody
+            // accepted.
+            if wt_path.is_dir() && repo_commands(wt_path).await == root_commands {
+                let cnt = run_local_git_opt(
+                    wt_path,
+                    &["status", "--porcelain", "--ignore-submodules=dirty"],
+                )
+                .await
+                .map(|s| s.lines().filter(|l| !l.is_empty()).count())
+                .unwrap_or(0);
                 out.push_str(&format!("{}\t{cnt}\n", wt.trim()));
             }
         }
@@ -350,7 +359,7 @@ pub async fn fetch_tower_bundle(
         }
         GitTarget::Remote { .. } => {
             let script = build_tower_script(all_branches);
-            run_shell_in_target(target, &script, GIT_TIMEOUT_SECS).await?
+            run_shell_in_target(target, GitMode::ReadOnly, &script, GIT_TIMEOUT_SECS).await?
         }
     };
     Ok(parse_tower_bundle(&raw))
@@ -1025,7 +1034,8 @@ if [ -z "$left" ] || ! git rev-parse --verify --quiet "$left^{{commit}}" >/dev/n
 fi
 printf 'LEFT\t%s\n' "$left"
 printf -- '---STAT---\n'
-git -c core.quotepath=false diff --name-status "$left" "$right" -- 2>/dev/null
+git -c core.quotepath=false diff --find-renames --name-status "$left" "$right" -- 2>/dev/null ||
+  git -c core.quotepath=false diff --no-renames --name-status "$left" "$right" -- 2>/dev/null
 printf -- '---NUMSTAT---\n'
 git -c core.quotepath=false diff --numstat "$left" "$right" -- 2>/dev/null
 {extra}
@@ -1068,20 +1078,24 @@ async fn fetch_local_ref_changes_raw(
     };
 
     let mut out = format!("LEFT\t{resolved_left}\n---STAT---\n");
-    if let Some(stat) = run_local_git_opt(
-        dir,
-        &[
+    let name_status = |renames| {
+        [
             "-c",
             "core.quotepath=false",
             "diff",
+            renames,
             "--name-status",
             &resolved_left,
             right_ref,
             "--",
-        ],
-    )
-    .await
-    {
+        ]
+    };
+    // A partial clone may lack the contents rename detection compares.
+    let stat = match run_local_git_opt(dir, &name_status("--find-renames")).await {
+        Some(stat) => Some(stat),
+        None => run_local_git_opt(dir, &name_status("--no-renames")).await,
+    };
+    if let Some(stat) = stat {
         out.push_str(&stat);
         if !stat.ends_with('\n') && !stat.is_empty() {
             out.push('\n');
@@ -1172,7 +1186,7 @@ pub async fn fetch_ref_changes(
         }
         GitTarget::Remote { .. } => {
             let script = build_ref_changes_script(left_ref, right_ref, is_single_commit);
-            run_shell_in_target(target, &script, GIT_TIMEOUT_SECS).await?
+            run_shell_in_target(target, GitMode::ReadOnly, &script, GIT_TIMEOUT_SECS).await?
         }
     };
     Ok(parse_ref_changes_payload(&raw))

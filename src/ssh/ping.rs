@@ -102,11 +102,10 @@ async fn probe_via_ssh(
         cmd.arg("-F").arg(cfg);
     }
     cmd.args(NO_FORWARDS);
+    cmd.args(host_key_policy.ssh_args());
     cmd.args([
         "-o",
         "BatchMode=yes",
-        "-o",
-        host_key_policy.ssh_option_arg(),
         "-o",
         "ConnectTimeout=3",
         "-o",
@@ -123,8 +122,12 @@ async fn probe_via_ssh(
                 return PingStatus::Online(ms);
             }
             let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
-            // If SSH reached the server and only failed authentication, the host is online.
-            if stderr.contains("permission denied") || stderr.contains("publickey") {
+            // If SSH reached the server and only failed authentication or did not know its key, the
+            // host is online.
+            if stderr.contains("permission denied")
+                || stderr.contains("publickey")
+                || crate::ssh::options::detect_host_key_issue(&stderr).is_some()
+            {
                 PingStatus::Online(ms)
             } else {
                 let first_line = String::from_utf8_lossy(&out.stderr)

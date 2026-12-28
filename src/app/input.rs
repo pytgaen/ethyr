@@ -538,14 +538,7 @@ impl App {
                 SftpPane::Local => {
                     if let Some(entry) = self.sftp.selected_local().cloned() {
                         if entry.is_dir {
-                            self.sftp.local_panelized = None;
-                            self.sftp.local_dir = PathBuf::from(&entry.path);
-                            self.sftp.local_filter.clear();
-                            self.sftp.local_marked.clear();
-                            self.sftp.local_selected = 0;
-                            if let Err(err) = self.sftp.refresh_local() {
-                                self.set_error(err.to_string());
-                            }
+                            self.open_local_dir(SftpPane::Local, PathBuf::from(&entry.path));
                         } else if self.sftp.local_panelized.is_some() {
                             let target_path = PathBuf::from(&entry.path);
                             if let Some(parent) = target_path.parent() {
@@ -571,14 +564,7 @@ impl App {
                 SftpPane::Remote if right_local => {
                     if let Some(entry) = self.sftp.selected_remote().cloned() {
                         if entry.is_dir {
-                            self.sftp.remote_panelized = None;
-                            self.sftp.right_local_dir = PathBuf::from(&entry.path);
-                            self.sftp.remote_filter.clear();
-                            self.sftp.remote_marked.clear();
-                            self.sftp.remote_selected = 0;
-                            if let Err(err) = self.sftp.refresh_right_local() {
-                                self.set_error(err.to_string());
-                            }
+                            self.open_local_dir(SftpPane::Remote, PathBuf::from(&entry.path));
                         } else if self.sftp.remote_panelized.is_some() {
                             let target_path = PathBuf::from(&entry.path);
                             if let Some(parent) = target_path.parent() {
@@ -632,11 +618,7 @@ impl App {
                         self.sftp.local_selected = 0;
                         self.set_info("Exited Find view");
                     } else if let Some(parent) = self.sftp.local_dir.parent() {
-                        self.sftp.local_dir = parent.to_path_buf();
-                        self.sftp.local_filter.clear();
-                        self.sftp.local_marked.clear();
-                        self.sftp.local_selected = 0;
-                        let _ = self.sftp.refresh_local();
+                        self.open_local_dir(SftpPane::Local, parent.to_path_buf());
                     }
                 }
                 SftpPane::Remote if right_local => {
@@ -644,11 +626,7 @@ impl App {
                         self.sftp.remote_selected = 0;
                         self.set_info("Exited Find view");
                     } else if let Some(parent) = self.sftp.right_local_dir.parent() {
-                        self.sftp.right_local_dir = parent.to_path_buf();
-                        self.sftp.remote_filter.clear();
-                        self.sftp.remote_marked.clear();
-                        self.sftp.remote_selected = 0;
-                        let _ = self.sftp.refresh_right_local();
+                        self.open_local_dir(SftpPane::Remote, parent.to_path_buf());
                     }
                 }
                 SftpPane::Remote => {

@@ -4,7 +4,7 @@ pub mod host;
 pub mod run;
 pub mod targets;
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 
 use crate::app::{App, Modal};
@@ -14,7 +14,7 @@ use crate::cli::args::{
 };
 use crate::cli::config_cmd::handle_config_command;
 use crate::cli::host::{execute_cli_host_validate, execute_cli_ls};
-use crate::cli::run::{execute_cli_run, resolve_run_command};
+use crate::cli::run::{confirm_protected_run, execute_cli_run, resolve_run_command};
 use crate::cli::targets::{
     TargetMatch, apply_cli_user_override, discover_tailscale, match_hosts_for_cli,
     resolve_cluster_targets, resolve_run_targets,
@@ -113,6 +113,7 @@ pub async fn dispatch(
             tag,
             cmd,
             user,
+            yes,
             json,
             command,
         }) => {
@@ -138,6 +139,13 @@ pub async fn dispatch(
                     std::process::exit(1);
                 }
             };
+            let can_answer = io::stdin().is_terminal() && io::stderr().is_terminal();
+            let mut stdin = io::stdin().lock();
+            let answer = can_answer.then_some(&mut stdin as &mut dyn io::BufRead);
+            if !yes && let Err(msg) = confirm_protected_run(app, &hosts, &cmd_str, answer) {
+                eprintln!("ethyr run: {msg}");
+                std::process::exit(1);
+            }
             let code = execute_cli_run(app, hosts, &cmd_str, json).await;
             if code != 0 {
                 std::process::exit(code);

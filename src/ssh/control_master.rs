@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 
@@ -90,6 +91,64 @@ pub fn socket_path_for(dir: &Path, config_path: Option<&Path>, target: &str) -> 
     dir.join(format!("e-{hash:016x}.sock"))
 }
 
+/// Where the Files connection number `id` can offer to share its login with the other commands
+/// for the same host.
+///
+/// `None` when that is not possible, or when `~/.ssh/config` already says how connections to this
+/// host are shared: that must keep working as the user set it up.
+pub async fn socket_to_offer(
+    config_path: Option<&Path>,
+    target: &SshTarget,
+    id: u64,
+) -> Option<PathBuf> {
+    if !is_supported() || user_shares_connections(config_path, target).await {
+        return None;
+    }
+    let key = format!("files:{id}:{}", target.cache_key());
+    let socket = socket_path_for(&socket_dir().ok()?, config_path, &key);
+    can_hold_socket(&socket).then_some(socket)
+}
+
+/// Whether the SSH configuration has a `ControlPath` for this host. Yes when it cannot be read.
+async fn user_shares_connections(config_path: Option<&Path>, target: &SshTarget) -> bool {
+    let mut cmd = tokio::process::Command::new("ssh");
+    if let Some(cfg) = config_path {
+        cmd.arg("-F").arg(cfg);
+    }
+    target.apply_tokio_option(&mut cmd);
+    cmd.args(["-G", "--", &target.dest]);
+    let limit = Duration::from_secs(5);
+    match crate::ssh::run_capped_output(&mut cmd, limit, 256 * 1024, 16 * 1024).await {
+        Ok(out) if out.status.success() => has_control_path(&String::from_utf8_lossy(&out.stdout)),
+        _ => true,
+    }
+}
+
+fn has_control_path(resolved_config: &str) -> bool {
+    resolved_config.lines().any(|line| {
+        line.split_once(' ')
+            .is_some_and(|(key, value)| key == "controlpath" && value != "none")
+    })
+}
+
+/// `ssh` gives up on the whole connection when it cannot create its socket (path too long, file
+/// system without sockets), so try first, under a name as long as the temporary one it uses.
+fn can_hold_socket(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let mut trial = path.as_os_str().to_owned();
+        trial.push(".0123456789abcdef");
+        let created = std::os::unix::net::UnixListener::bind(&trial).is_ok();
+        let _ = fs::remove_file(&trial);
+        created
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Tracks ONLY ControlMaster sockets created by this Ethyr process so we never disturb
 /// external user-managed ControlMaster connections (Spec §6).
 #[derive(Debug, Default)]
@@ -167,6 +226,7 @@ pub fn run_interactive_master_auth(
     }
     target.apply_std_option(&mut cmd);
     cmd.args(NO_FORWARDS);
+    cmd.args(host_key_policy.ssh_args());
     cmd.args([
         "-M",
         "-N",
@@ -177,8 +237,6 @@ pub fn run_interactive_master_auth(
         &format!("ControlPath={}", sock.display()),
         "-o",
         &format!("ControlPersist={persist_seconds}s"),
-        "-o",
-        host_key_policy.ssh_option_arg(),
         "--",
         &target.dest,
     ])
@@ -219,6 +277,31 @@ mod tests {
         assert!(!is_interactive_auth_error(
             "ssh: Could not resolve hostname nope.local: Name or service not known"
         ));
+    }
+
+    #[test]
+    fn the_users_own_control_path_is_left_alone() {
+        assert!(has_control_path(
+            "user deploy\ncontrolmaster auto\ncontrolpath /home/me/.ssh/cm-1a2b\n"
+        ));
+        assert!(!has_control_path(
+            "controlmaster false\ncontrolpersist no\n"
+        ));
+        assert!(!has_control_path("controlpath none\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_is_only_shared_where_a_socket_can_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = socket_path_for(dir.path(), None, "web");
+        assert!(can_hold_socket(&socket));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let deep = dir.path().join("d".repeat(90));
+        fs::create_dir(&deep).unwrap();
+        assert!(!can_hold_socket(&socket_path_for(&deep, None, "web")));
+        assert!(!can_hold_socket(&dir.path().join("missing/e.sock")));
     }
 
     #[test]

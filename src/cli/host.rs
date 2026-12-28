@@ -90,6 +90,7 @@ pub async fn execute_cli_host_validate(
                     let _ = options::prompt_accept_host_key(
                         app.custom_config_arg.as_deref(),
                         &resolved.target,
+                        app.host_key_policy(),
                     );
                 }
 

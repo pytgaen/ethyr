@@ -23,15 +23,12 @@ impl App {
             .pane_remote_target(pane)
             .cloned()
             .unwrap_or_else(|| self.resolve_ssh_target(&alias));
-        let control_path = self
-            .control_masters
-            .socket_for(&ssh_target)
-            .map(Path::to_path_buf);
+        let shared = self.shared_connection(&ssh_target);
         Some(GitTarget::Remote {
             alias,
             ssh_target,
             config_path: self.custom_config_arg.clone(),
-            control_path,
+            shared,
             host_key_policy: self.host_key_policy(),
             dir: dir.to_string(),
         })
@@ -70,6 +67,8 @@ impl App {
         }
     }
 
+    const NAVIGATION_PAUSE: Duration = Duration::from_millis(150);
+
     pub fn refresh_git_radar(&mut self, pane: SftpPane) {
         let Some(target) = self.git_target_for_pane(pane) else {
             if pane == SftpPane::Remote {
@@ -84,11 +83,32 @@ impl App {
             SftpPane::Remote => self.sftp.remote_git_dir = Some(dir.clone()),
         }
         let tx = self.event_tx.clone();
+        let trusted = self.local_state.trusted_repos.clone();
+        let client = match &target {
+            GitTarget::Remote { .. } => self.sftp.pane_remote_client(pane).cloned(),
+            GitTarget::Local { .. } => None,
+        };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let radar = git::fetch_git_radar(&target).await;
+            let task = rt.spawn(async move {
+                if let Some(client) = client {
+                    // Going through several directories only looks at the last one.
+                    tokio::time::sleep(Self::NAVIGATION_PAUSE).await;
+                    if !client.may_be_in_git_repo(&dir).await {
+                        let radar = None;
+                        let _ = tx.send(AppEvent::GitRadarLoaded { pane, dir, radar });
+                        return;
+                    }
+                }
+                let radar = git::fetch_git_radar(&target, &trusted).await;
                 let _ = tx.send(AppEvent::GitRadarLoaded { pane, dir, radar });
             });
+            let running = match pane {
+                SftpPane::Local => &mut self.sftp.local_git_task,
+                SftpPane::Remote => &mut self.sftp.remote_git_task,
+            };
+            if let Some(outdated) = running.replace(task.abort_handle()) {
+                outdated.abort();
+            }
         }
     }
 
@@ -110,6 +130,10 @@ impl App {
             self.set_info("Not inside a Git repository (refreshing status…)");
             return;
         };
+        if !radar.untrusted_commands.is_empty() {
+            self.ask_to_trust_repo(&target, &radar);
+            return;
+        }
         self.modal = Modal::GitTower(Box::new(GitTowerState {
             pane,
             target,
@@ -129,6 +153,64 @@ impl App {
         }));
         self.refresh_git_radar(pane);
         self.refresh_git_tower_bundle();
+    }
+
+    /// Show what the repository would run. Only a deliberate `y` accepts it.
+    pub(super) fn ask_to_trust_repo(&mut self, target: &GitTarget, radar: &GitRadar) {
+        const MAX_COMMANDS: usize = 6;
+        const MAX_CHARS: usize = 300;
+        let place = match target {
+            GitTarget::Local { .. } => "this computer".to_string(),
+            GitTarget::Remote { alias, .. } => format!("'{alias}'"),
+        };
+        let mut message = format!(
+            "{}\ndefines commands that Git runs on {place} whenever it compares files:\n",
+            radar.repo_root
+        );
+        for command in radar.untrusted_commands.iter().take(MAX_COMMANDS) {
+            let mut shown: String = command
+                .chars()
+                .take(MAX_CHARS)
+                .map(|c| if c.is_control() { '·' } else { c })
+                .collect();
+            if command.chars().count() > MAX_CHARS {
+                shown.push_str("… (cut, see .git/config)");
+            }
+            message.push_str(&format!("\n  {shown}"));
+        }
+        let hidden = radar.untrusted_commands.len().saturating_sub(MAX_COMMANDS);
+        if hidden > 0 {
+            message.push_str(&format!("\n  … and {hidden} more, see .git/config"));
+        }
+        message.push_str(
+            "\n\nAccept only if you know where this repository comes from.\nYou are asked again if these commands change.",
+        );
+        self.modal = Modal::Confirm {
+            title: "Trust This Repository?".to_string(),
+            message,
+            guard: ConfirmGuard::YOnly,
+            action: DeleteAction::GitTrustRepo {
+                key: target.trust_key(&radar.repo_root),
+                commands: radar.untrusted_commands.clone(),
+            },
+        };
+    }
+
+    pub(super) fn revoke_git_trust(&mut self) {
+        let pane = self.sftp.active_pane;
+        let (Some(target), Some(radar)) = (self.git_target_for_pane(pane), self.active_git_radar())
+        else {
+            self.set_info("Not inside a Git repository");
+            return;
+        };
+        let name = radar.repo_name.clone();
+        let key = target.trust_key(&radar.repo_root);
+        if self.local_state.revoke_repo_trust(&key) {
+            self.refresh_git_radar(pane);
+            self.set_success(format!("'{name}' is no longer trusted"));
+        } else {
+            self.set_info(format!("'{name}' was never trusted explicitly"));
+        }
     }
 
     pub(super) fn refresh_git_tower_bundle(&mut self) {
@@ -311,14 +393,15 @@ impl App {
         target: GitTarget,
         label: String,
     ) {
+        let trusted = self.local_state.trusted_repos.clone();
         let tx = self.event_tx.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                match git::create_checkpoint(&target, &label).await {
-                    Ok(cp_name) => {
+                match git::create_checkpoint(&target, &label, &trusted).await {
+                    Ok(checkpoint) => {
                         let _ = tx.send(AppEvent::GitActionFinished {
                             pane,
-                            message: format!("Saved checkpoint '{cp_name}' (see [4] Tags/CP)"),
+                            message: checkpoint.summary(),
                             result: Ok(()),
                         });
                     }

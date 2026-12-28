@@ -722,7 +722,7 @@ const THEME_CHOICES: &[&str] = &[
 ];
 const SORT_CHOICES: &[&str] = &["alias", "recent", "latency"];
 const GROUP_BY_CHOICES: &[&str] = &["logical", "hostname", "auto", "none"];
-const HOST_KEY_CHOICES: &[&str] = &["accept-new", "ask"];
+const HOST_KEY_CHOICES: &[&str] = &["inherit", "accept-new", "ask"];
 const ROUTE_CHOICES: &[&str] = &["lan-first", "ts-first", "config", "tailscale"];
 
 /// Full self-describing catalog of all interactive settings & keybindings.
@@ -813,9 +813,9 @@ pub fn all_setting_descriptors() -> Vec<SettingDescriptor> {
             category: "SSH",
             key: "ssh.host_key_policy".into(),
             label: "Host Key Policy".into(),
-            description: "OpenSSH StrictHostKeyChecking policy (changed keys are ALWAYS blocked).",
-            default_display: "accept-new".into(),
-            possible_values: "accept-new (TOFU) | ask",
+            description: "Unknown host keys: follow ~/.ssh/config (inherit), trust on first use, or ask.",
+            default_display: "inherit".into(),
+            possible_values: "inherit | accept-new (TOFU) | ask",
             kind: SettingKind::Choice(HOST_KEY_CHOICES),
         },
         SettingDescriptor {
@@ -1464,8 +1464,8 @@ pub fn resolve_effective(
         Sourced::new(p, SettingSource::Cli)
     } else if let Some(p) = cfg.host_key_policy {
         Sourced::new(p, SettingSource::ConfigToml)
-    } else if state_presence.host_key_checking {
-        Sourced::new(state.host_key_checking, SettingSource::StateJson)
+    } else if let Some(p) = state.host_key_policy {
+        Sourced::new(p, SettingSource::StateJson)
     } else {
         Sourced::new(HostKeyPolicy::default(), SettingSource::Default)
     };
@@ -1673,10 +1673,11 @@ fn theme_config_name(theme: ThemeName) -> &'static str {
 
 fn parse_host_key_policy(raw: &str) -> Result<HostKeyPolicy, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "inherit" => Ok(HostKeyPolicy::Inherit),
         "accept-new" => Ok(HostKeyPolicy::AcceptNew),
         "ask" => Ok(HostKeyPolicy::Ask),
         _ => Err(format!(
-            "invalid host_key_policy '{raw}' (expected: accept-new, ask)"
+            "invalid host_key_policy '{raw}' (expected: inherit, accept-new, ask)"
         )),
     }
 }

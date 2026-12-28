@@ -16,7 +16,7 @@ use crate::config::parser::{
 };
 use crate::config::{ForwardRule, default_ssh_config_path};
 use crate::ssh::background_ssh;
-use crate::ssh::options::HostKeyPolicy;
+use crate::ssh::options::{HostKeyPolicy, enrich_host_key_error};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TunnelKey {
@@ -123,13 +123,12 @@ impl TunnelManager {
             cmd.arg("-F").arg(cfg);
         }
         ssh_target.apply_tokio_option(&mut cmd);
+        cmd.args(host_key_policy.ssh_args());
         cmd.args([
             "-N",
             "-T",
             "-o",
             "BatchMode=yes",
-            "-o",
-            host_key_policy.ssh_option_arg(),
             "-o",
             "ExitOnForwardFailure=yes",
             "-o",
@@ -241,6 +240,8 @@ impl TunnelManager {
                         .map(|g| g.trim().to_string())
                         .unwrap_or_default();
                     let msg = if !stderr.is_empty() {
+                        let stderr =
+                            enrich_host_key_error(&stderr, &key.host_alias, HostKeyPolicy::Ask);
                         stderr.lines().next().unwrap_or(&stderr).trim().to_string()
                     } else {
                         format!("exited with {status}")

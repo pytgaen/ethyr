@@ -40,9 +40,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -96,9 +97,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -155,17 +157,15 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
   -l, --user <USER>
           Override SSH username for target host(s)
-
-      --json
-          Emit structured JSON output
 
       --theme <THEME>
           TUI color theme (`catppuccin`, `tokyo-night`, `gruvbox`, `nord`, `dracula`, `catppuccin-latte`, `ansi`)
@@ -178,6 +178,12 @@ Options:
           - dracula:          Dracula
           - catppuccin-latte: Catppuccin Latte (light theme)
           - ansi:             Native 16-color terminal ANSI palette
+
+  -y, --yes
+          Do not ask before running on protected hosts (required in scripts)
+
+      --json
+          Emit structured JSON output
 
       --print-dir <PRINT_DIR>
           Write the active local directory to this file when exiting via Alt+Enter (shell cd helper)
@@ -213,9 +219,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -269,9 +276,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -327,9 +335,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -386,9 +395,10 @@ Options:
           Automatically accept and save unknown host fingerprints (TOFU)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -454,9 +464,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -507,9 +518,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -560,9 +572,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -612,9 +625,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -668,9 +682,10 @@ Options:
           Remote tmux session name (defaults to configured default_session, usually `main`)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -727,9 +742,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -783,9 +799,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -841,9 +858,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -894,9 +912,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -940,9 +959,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -986,9 +1006,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -1032,9 +1053,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -1078,9 +1100,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -1130,9 +1153,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -1182,9 +1206,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 
@@ -1231,9 +1256,10 @@ Options:
           - tailscale: Always use the Tailscale route (when available on this host)
 
       --host-key <HOST_KEY>
-          OpenSSH StrictHostKeyChecking policy (`accept-new` by default, or `ask`)
+          Host key policy (`inherit` by default: follow ~/.ssh/config)
 
           Possible values:
+          - inherit:    Follow `StrictHostKeyChecking` from ~/.ssh/config, or OpenSSH's own default (`ask`)
           - accept-new: Auto-accept and save unknown host keys (TOFU); still rejects changed keys
           - ask:        OpenSSH `ask`: prompt interactively, reject unknown hosts in batch commands
 

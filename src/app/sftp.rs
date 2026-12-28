@@ -564,6 +564,17 @@ impl App {
         });
     }
 
+    /// A connection to `target` that is already open, for a command to go through.
+    pub(super) fn shared_connection(&self, target: &route::SshTarget) -> Option<SharedConnection> {
+        if let Some(socket) = self.control_masters.socket_for(target) {
+            return Some(socket.into());
+        }
+        [SftpPane::Local, SftpPane::Remote]
+            .into_iter()
+            .filter(|pane| self.sftp.pane_remote_target(*pane) == Some(target))
+            .find_map(|pane| self.sftp.pane_remote_client(pane)?.share())
+    }
+
     pub fn retry_sftp_with_control_path(
         &mut self,
         pane: SftpPane,
@@ -798,6 +809,12 @@ impl App {
                 result,
             });
         });
+    }
+
+    pub(super) fn open_local_dir(&mut self, pane: SftpPane, dir: PathBuf) {
+        if let Err(err) = self.sftp.open_local_dir(pane, dir) {
+            self.set_error(err.to_string());
+        }
     }
 
     pub(super) fn load_remote_dir(&mut self, path: String) {
@@ -1990,16 +2007,13 @@ impl App {
             };
             let cfg = self.custom_config_arg.clone();
             let hk = self.host_key_policy();
-            let ctrl = self
-                .control_masters
-                .socket_for(&target)
-                .map(Path::to_path_buf);
+            let shared = self.shared_connection(&target);
             let dir = ctx.dir.clone();
             tokio::spawn(async move {
                 let status = snippets::run_remote_file_action(
                     cfg.as_deref(),
                     &target,
-                    ctrl.as_deref(),
+                    shared.as_ref(),
                     hk,
                     &dir,
                     &command,
@@ -2333,19 +2347,10 @@ impl App {
             .unwrap_or_else(|| self.resolve_ssh_target(&alias));
         let cfg = self.custom_config_arg.clone();
         let hk = self.host_key_policy();
-        let control_path = self
-            .control_masters
-            .socket_for(&ssh_target)
-            .map(Path::to_path_buf);
+        let shared = self.shared_connection(&ssh_target);
         tokio::spawn(async move {
-            let result = remote_dir_sizes(
-                cfg.as_deref(),
-                &ssh_target,
-                hk,
-                control_path.as_deref(),
-                &targets,
-            )
-            .await;
+            let result =
+                remote_dir_sizes(cfg.as_deref(), &ssh_target, hk, shared.as_ref(), &targets).await;
             let _ = tx.send(client.tag(AppEvent::DirSizeBatchFinished {
                 pane,
                 paths: targets,
@@ -2674,10 +2679,7 @@ impl App {
         let root_dir = self.sftp.pane_remote_dir(pane).to_string();
         let cfg = self.custom_config_arg.clone();
         let hk = self.host_key_policy();
-        let control_path = self
-            .control_masters
-            .socket_for(&ssh_target)
-            .map(Path::to_path_buf);
+        let shared = self.shared_connection(&ssh_target);
         self.sftp.busy_label = Some(format!("Searching remote '{label}'…"));
         self.set_info(format!("Searching '{label}' on {alias}:{root_dir}…"));
         tokio::spawn(async move {
@@ -2685,7 +2687,7 @@ impl App {
                 cfg.as_deref(),
                 &ssh_target,
                 hk,
-                control_path.as_deref(),
+                shared.as_ref(),
                 &root_dir,
                 &query,
             )

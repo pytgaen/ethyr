@@ -67,7 +67,7 @@ pub fn interactive_ssh_command(
         cmd.arg("-F").arg(cfg);
     }
     target.apply_std_option(&mut cmd);
-    cmd.args(["-o", host_key_policy.ssh_option_arg()]);
+    cmd.args(host_key_policy.ssh_args());
 
     if let Some(dir) = landing_dir {
         if has_remote_command {

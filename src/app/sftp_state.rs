@@ -1,6 +1,8 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use tokio::task::AbortHandle;
+
 use super::*;
 
 pub const MAX_DIR_SIZE_CACHE: usize = 2_048;
@@ -47,7 +49,10 @@ pub struct SftpState {
     pub local_git: Option<GitRadar>,
     pub remote_git: Option<GitRadar>,
     pub local_git_dir: Option<String>,
+    /// The latest lookup of [`Self::local_git`].
+    pub local_git_task: Option<AbortHandle>,
     pub remote_git_dir: Option<String>,
+    pub remote_git_task: Option<AbortHandle>,
     pub local_dir: PathBuf,
     pub right_local_dir: PathBuf,
     pub local_loaded: bool,
@@ -120,7 +125,9 @@ impl SftpState {
             local_git: None,
             remote_git: None,
             local_git_dir: None,
+            local_git_task: None,
             remote_git_dir: None,
+            remote_git_task: None,
             right_local_dir: local_dir.clone(),
             local_dir,
             local_loaded: load_local,
@@ -372,6 +379,49 @@ impl SftpState {
             position_of(selected, &self.visible_local_entries()).unwrap_or(self.local_selected);
         self.clamp_selections();
         Ok(())
+    }
+
+    /// Show the local directory `dir` in `pane`. When it cannot be read, nothing moves.
+    pub(super) fn open_local_dir(&mut self, pane: SftpPane, dir: PathBuf) -> anyhow::Result<()> {
+        let shown = match pane {
+            SftpPane::Local => &mut self.local_dir,
+            SftpPane::Remote => &mut self.right_local_dir,
+        };
+        let left = std::mem::replace(shown, dir);
+        let read = match pane {
+            SftpPane::Local => self.refresh_local(),
+            SftpPane::Remote => self.refresh_right_local(),
+        };
+        if let Err(err) = read {
+            match pane {
+                SftpPane::Local => self.local_dir = left,
+                SftpPane::Remote => self.right_local_dir = left,
+            }
+            return Err(err);
+        }
+        self.arrive_from(pane, &left.to_string_lossy());
+        Ok(())
+    }
+
+    /// Start afresh in a directory just opened. After going up, the cursor is on the directory
+    /// `left`, to go on from there or back into it.
+    pub(super) fn arrive_from(&mut self, pane: SftpPane, left: &str) {
+        let left = Some(left.to_string());
+        match pane {
+            SftpPane::Local => {
+                self.local_panelized = None;
+                self.local_filter.clear();
+                self.local_marked.clear();
+                self.local_selected = position_of(left, &self.visible_local_entries()).unwrap_or(0);
+            }
+            SftpPane::Remote => {
+                self.remote_panelized = None;
+                self.remote_filter.clear();
+                self.remote_marked.clear();
+                self.remote_selected =
+                    position_of(left, &self.visible_remote_entries()).unwrap_or(0);
+            }
+        }
     }
 
     /// Update left-pane remote directory listing while keeping marks and cursor on their entries.

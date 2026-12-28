@@ -703,13 +703,8 @@ impl App {
                                 if self.sftp.has_left_remote() {
                                     self.load_remote_dir_on(SftpPane::Local, entry.path);
                                 } else {
-                                    self.sftp.local_dir = PathBuf::from(&entry.path);
-                                    self.sftp.local_filter.clear();
-                                    self.sftp.local_marked.clear();
-                                    self.sftp.local_selected = 0;
-                                    if let Err(err) = self.sftp.refresh_local() {
-                                        self.set_error(err.to_string());
-                                    }
+                                    let dir = PathBuf::from(&entry.path);
+                                    self.open_local_dir(SftpPane::Local, dir);
                                 }
                             }
                         }
@@ -728,13 +723,8 @@ impl App {
                                 && entry.is_dir
                             {
                                 if self.sftp.is_local_dual_pane() {
-                                    self.sftp.right_local_dir = PathBuf::from(&entry.path);
-                                    self.sftp.remote_filter.clear();
-                                    self.sftp.remote_marked.clear();
-                                    self.sftp.remote_selected = 0;
-                                    if let Err(err) = self.sftp.refresh_right_local() {
-                                        self.set_error(err.to_string());
-                                    }
+                                    let dir = PathBuf::from(&entry.path);
+                                    self.open_local_dir(SftpPane::Remote, dir);
                                 } else {
                                     self.load_remote_dir(entry.path);
                                 }

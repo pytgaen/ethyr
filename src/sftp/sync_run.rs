@@ -321,7 +321,9 @@ impl SshLink {
             option(opt);
         }
         option("BatchMode=yes".into());
-        option(policy.ssh_option_arg().to_string());
+        if let Some(value) = policy.ssh_option() {
+            option(value.to_string());
+        }
         option("ConnectTimeout=10".into());
         option("ServerAliveInterval=15".into());
         // The tunnels of the host are none of rsync's business.

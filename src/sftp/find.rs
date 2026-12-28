@@ -9,6 +9,7 @@ use chrono::DateTime;
 
 use crate::ssh::options::{HostKeyPolicy, NO_FORWARDS};
 
+use super::transport::SharedConnection;
 use super::{FileEntry, format_unix_mode, glob_match_with_case};
 
 pub const DEFAULT_MAX_FIND_RESULTS: usize = 2000;
@@ -222,7 +223,7 @@ pub async fn remote_find(
     config_path: Option<&Path>,
     ssh_target: &crate::ssh::route::SshTarget,
     host_key_policy: HostKeyPolicy,
-    control_path: Option<&Path>,
+    shared: Option<&SharedConnection>,
     root_dir: &str,
     query: &FindQuery,
 ) -> Result<(Vec<FileEntry>, bool), String> {
@@ -302,20 +303,13 @@ pub async fn remote_find(
     }
     ssh_target.apply_tokio_option(&mut cmd);
     cmd.args(NO_FORWARDS);
-    cmd.args([
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        host_key_policy.ssh_option_arg(),
-        "-o",
-        "ConnectTimeout=8",
-    ]);
-    if let Some(sock) = control_path {
+    cmd.args(host_key_policy.ssh_args());
+    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
+    if let Some(shared) = shared {
         cmd.arg("-o")
             .arg("ControlMaster=auto")
             .arg("-o")
-            .arg(format!("ControlPath={}", sock.display()));
+            .arg(format!("ControlPath={}", shared.socket().display()));
     }
     cmd.arg("--").arg(&ssh_target.dest).arg(script);
 

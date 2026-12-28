@@ -1,5 +1,6 @@
+use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -140,8 +141,69 @@ impl SshMessages {
     }
 }
 
+/// A connection that is already open, for other `ssh` commands to go through: no new login, so no
+/// second touch of a security key either. It stays open as long as somebody holds this.
+#[derive(Clone)]
+pub struct SharedConnection {
+    socket: PathBuf,
+    _transport: Option<Arc<SshTransportHandle>>,
+}
+
+impl SharedConnection {
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    pub(super) fn of(transport: &Arc<SshTransportHandle>) -> Option<Self> {
+        Some(Self {
+            socket: transport.socket.clone()?,
+            _transport: Some(Arc::clone(transport)),
+        })
+    }
+}
+
+/// A connection kept open by somebody else.
+impl From<&Path> for SharedConnection {
+    fn from(socket: &Path) -> Self {
+        Self {
+            socket: socket.to_path_buf(),
+            _transport: None,
+        }
+    }
+}
+
+impl fmt::Debug for SharedConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SharedConnection")
+            .field(&self.socket)
+            .finish()
+    }
+}
+
+/// How an SFTP connection and the other commands for the same host share one login.
+pub enum Sharing<'a> {
+    No,
+    /// Go through the connection at this socket.
+    Through(&'a Path),
+    /// Let others go through this connection, at this socket.
+    Offer(PathBuf),
+}
+
+impl Sharing<'_> {
+    fn socket(&self) -> Option<&Path> {
+        match self {
+            Self::No => None,
+            Self::Through(socket) => Some(socket),
+            Self::Offer(socket) => Some(socket),
+        }
+    }
+}
+
 pub struct SshTransportHandle {
     pub child: Child,
+    socket: Option<PathBuf>,
+    /// The socket goes away with this connection.
+    owns_socket: bool,
     stderr: Arc<Mutex<Vec<u8>>>,
     stderr_task: Option<JoinHandle<()>>,
 }
@@ -174,6 +236,12 @@ impl SshTransportHandle {
 impl Drop for SshTransportHandle {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
+        if self.owns_socket
+            && let Some(socket) = &self.socket
+        {
+            // `ssh` has no time to do it when it is killed.
+            let _ = std::fs::remove_file(socket);
+        }
     }
 }
 
@@ -200,12 +268,11 @@ fn sftp_command(
         ]);
     }
     cmd.args(NO_FORWARDS);
+    cmd.args(host_key_policy.ssh_args());
     cmd.args([
         "-T",
         "-o",
         "BatchMode=yes",
-        "-o",
-        host_key_policy.ssh_option_arg(),
         "-o",
         "ConnectTimeout=10",
         "-o",
@@ -227,9 +294,9 @@ pub fn spawn_sftp_subsystem(
     config_path: Option<&Path>,
     target: &crate::ssh::route::SshTarget,
     host_key_policy: HostKeyPolicy,
-    control_path: Option<&Path>,
+    sharing: &Sharing<'_>,
 ) -> anyhow::Result<(SshSftpStream, SshTransportHandle)> {
-    let mut child = sftp_command(config_path, target, host_key_policy, control_path)
+    let mut child = sftp_command(config_path, target, host_key_policy, sharing.socket())
         .spawn()
         .with_context(|| format!("Failed to launch `ssh -s sftp` for '{target}'"))?;
 
@@ -261,6 +328,8 @@ pub fn spawn_sftp_subsystem(
 
     let stream = SshSftpStream { stdin, stdout };
     let handle = SshTransportHandle {
+        socket: sharing.socket().map(Path::to_path_buf),
+        owns_socket: matches!(sharing, Sharing::Offer(_)),
         child,
         stderr: stderr_buf,
         stderr_task,
