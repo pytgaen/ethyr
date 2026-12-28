@@ -32,7 +32,7 @@ fail() {
     exit 1
 }
 
-source_build="build from source instead: https://github.com/pytgaen/ethyr#build-from-source"
+source_build="build from source instead: https://github.com/pytgaen/ethyr/blob/main/docs/guides/installation.md#build-from-source"
 
 detect_target() {
     os=$(uname -s)
@@ -111,6 +111,49 @@ sha256() {
     fi
 }
 
+# Tells how to put the installation directory on PATH for good, in the user's shell.
+# Name and profile of the user's shell, for the lines to add.
+detect_shell() {
+    user_shell=${SHELL:-}
+    user_shell=${user_shell##*/}
+    case "$user_shell" in
+        fish) profile=".config/fish/config.fish in your home directory" ;;
+        zsh) profile=".zshrc in your home directory" ;;
+        bash)
+            profile=".bashrc in your home directory"
+            [ "$(uname -s)" != Darwin ] || profile=".bash_profile in your home directory"
+            ;;
+        *) profile="your shell profile" ;;
+    esac
+}
+
+explain_path() {
+    dir=$1
+    # shellcheck disable=SC2016 # expanded by the user's shell
+    [ "$dir" != "$HOME/.local/bin" ] || dir='$HOME/.local/bin'
+    echo
+    if [ "$user_shell" = fish ]; then
+        echo "$1 is not on PATH. Run this to add it:"
+        echo "  fish_add_path \"$dir\""
+        return
+    fi
+    echo "$1 is not on PATH. Add this line to $profile,"
+    echo "then open a new terminal:"
+    echo "  export PATH=\"$dir:\$PATH\""
+}
+
+explain_shell_setup() {
+    case "$user_shell" in
+        bash | zsh) line="eval \"\$(ethyr setup shell $user_shell)\"" ;;
+        fish) line="ethyr setup shell fish | source" ;;
+        *) return 0 ;;
+    esac
+    echo
+    echo "To type \`ety\` instead of \`ethyr\`, and complete hosts with Tab, add this line"
+    echo "at the end of $profile:"
+    echo "  $line"
+}
+
 main() {
     version=""
     bin_dir="${ETHYR_INSTALL_DIR:-${HOME:?HOME is not set}/.local/bin}"
@@ -123,6 +166,7 @@ main() {
         esac
     done
 
+    command -v tar >/dev/null 2>&1 || fail "tar is required"
     proto=$(base_url_protocols)
     target=$(detect_target)
     latest=""
@@ -182,6 +226,7 @@ main() {
     echo "  installed  $destination"
     "$destination" -V || fail "the installed executable does not run on this machine"
 
+    detect_shell
     case ":${PATH:-}:" in
         *":$bin_dir:"*)
             found=$(command -v ethyr || true)
@@ -189,16 +234,15 @@ main() {
                 echo "note: $found comes first on PATH; remove it or reorder PATH"
             fi
             ;;
-        *)
-            echo "note: $bin_dir is not on PATH; add this line to your shell profile:"
-            # shellcheck disable=SC2016 # printed for the user's profile
-            if [ "$bin_dir" = "$HOME/.local/bin" ]; then
-                echo '  export PATH="$HOME/.local/bin:$PATH"'
-            else
-                echo "  export PATH=\"$bin_dir:\$PATH\""
-            fi
-            ;;
+        *) explain_path "$bin_dir" ;;
     esac
+    cat <<'EOF'
+
+To start:
+  ethyr          your hosts, their files and their Git
+  ethyr doctor   checks ssh, git, rsync and the other tools it can use
+EOF
+    explain_shell_setup
 }
 
 main "$@"

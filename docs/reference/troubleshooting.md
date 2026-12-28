@@ -5,7 +5,7 @@ OpenSSH binaries, and optional tools offline.
 
 ## Colors look wrong on a light or 16-color terminal
 
-- Press `T` inside ethyr (or launch with `ethyr --theme catppuccin-latte`) for
+- Press `F8` inside ethyr (or launch with `ethyr --theme catppuccin-latte`) for
   a light theme.
 - Use `ethyr --theme ansi` to inherit your terminal's own 16-color palette and
   background transparency.

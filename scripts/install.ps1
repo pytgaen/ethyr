@@ -33,7 +33,7 @@ function Install-Ethyr {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
     $releases = if ($env:ETHYR_INSTALL_BASE_URL) { $env:ETHYR_INSTALL_BASE_URL } else { 'https://github.com/pytgaen/ethyr/releases' }
-    $sourceBuild = 'build from source instead: https://github.com/pytgaen/ethyr#build-from-source'
+    $sourceBuild = 'build from source instead: https://github.com/pytgaen/ethyr/blob/main/docs/guides/installation.md#build-from-source'
     # HTTPS only, except plain HTTP to a loopback test server.
     $base = $null
     if (-not [Uri]::TryCreate($releases, [UriKind]::Absolute, [ref]$base) -or -not (
@@ -153,6 +153,14 @@ function Install-Ethyr {
         }
         & $destination -V
         if ($LASTEXITCODE -ne 0) { throw 'the installed executable does not run on this machine' }
+        Write-Host ''
+        Write-Host 'To start:'
+        Write-Host '  ethyr          your hosts, their files and their Git'
+        Write-Host '  ethyr doctor   checks ssh, git and the other tools it can use'
+        Write-Host ''
+        Write-Host 'To type `ety` instead of `ethyr`, and complete hosts with Tab, add this line'
+        Write-Host 'at the end of your PowerShell profile (notepad $PROFILE):'
+        Write-Host '  ethyr setup shell powershell | Out-String | Invoke-Expression'
     } finally {
         Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
     }

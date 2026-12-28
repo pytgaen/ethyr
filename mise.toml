@@ -106,9 +106,9 @@ depends = ["build"]
 run = "python3 scripts/generate-cli-reference.py --check"
 
 [tasks."demo:record"]
-description = "Record the animated README demo with VHS"
-depends = ["release"]
-run = "vhs scripts/demo/hero.tape"
+description = "Record the animated README demo with VHS in containers, over real SSH"
+depends = ["release-local"]
+run = "scripts/demo/record.sh"
 
 [tasks.install]
 description = "Install ethyr binary atomically into ~/.cargo/bin (safe while running)"

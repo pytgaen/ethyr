@@ -81,31 +81,6 @@ key. In Hosts: hide or show Git forges, run snippets, host key policy, Tailscale
 re-authentication. In Files: select or clear all, size of the selected directory,
 stop trusting a Git repository.
 
-## Keys changed since v0.2
-
-| Tab | Action | v0.2 | Now |
-| --- | --- | --- | --- |
-| All | Cycle color theme | `T` | `F8` |
-| Hosts | Mark a host | `m` | `Space` |
-| Hosts | Pin a host | `*` or `Space` | `*` |
-| Hosts | Edit raw `~/.ssh/config` | `C` | `E` |
-| Hosts | Group hosts | `G` | `O` |
-| Hosts | Reload | `r` | `F5` |
-| Hosts | Hide or show Git forges | `H` | Command Palette |
-| Hosts | Run snippets | `x` | Command Palette |
-| Hosts | Host key policy | `K` | Command Palette |
-| Files | Copy to the other pane | `u`, `c` or `Space` | `c` or `u` |
-| Files | Mark an entry | `m` | `Space` |
-| Files | Mark all | `a` | `*` |
-| Files | New file | `n` | `a` or `n` |
-| Files | Rename | `R` | `r` or `F2` |
-| Files | Rsync | `S` | `y` |
-| Files | Refresh | `r` | `F5` |
-
-If one of your own bindings already uses `E` or `O` in Hosts, or `a` in Files, it
-wins: the action that has this key by default is left without one, and stays in
-the Command Palette.
-
 ## Built-in Mini-Editor
 
 | Default key | Action |

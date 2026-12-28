@@ -9,6 +9,8 @@ and Tailscale.**
 One native Rust executable for developers and system administrators. No daemon,
 no database, and no remote agent to install on your servers.
 
+![ethyr lists the hosts of ~/.ssh/config, opens the files of a server next to the local ones, edits a YAML file there, shows its Git diff, then the commit graph and the branches of the server, and finally runs one command on two servers](assets/ethyr-demo.gif)
+
 ## What ethyr does
 
 <div class="grid cards" markdown>

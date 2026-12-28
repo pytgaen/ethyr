@@ -8,3 +8,7 @@ __pycache__/
 *.swp
 *.swo
 .env
+
+# Working notes stay private, but for changelog drafts.
+/notes/*
+!/notes/changelog-*.md

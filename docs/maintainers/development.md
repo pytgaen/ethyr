@@ -47,6 +47,20 @@ Cross-build Linux musl binaries (`x86_64` and `aarch64`) locally with Zig:
 mise run release-local
 ```
 
+## Animated demo
+
+`docs/assets/ethyr-demo.gif`, at the top of the README, shows the real program: a
+laptop and five servers in containers, over real SSH.
+
+```sh
+mise run demo:record   # needs Docker or Podman
+```
+
+`scripts/demo/drive.sh` is the scenario: it presses the keys and waits for each
+screen. To change it, `SCREENS=DIR scripts/demo/record.sh` writes the screen of
+each step in `DIR` and records nothing. Record again when a screen of the demo
+changes.
+
 ## What CI checks
 
 CI runs on GitHub on demand (manual runs) and for release tags, never on a push

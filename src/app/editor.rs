@@ -1,5 +1,9 @@
 use super::*;
 
+pub(super) fn loading_message(file_name: &str) -> String {
+    format!("Loading '{file_name}'...")
+}
+
 impl App {
     pub(super) fn open_raw_ssh_config_in_mini_editor(&mut self) {
         let path = self.config_path.clone();
@@ -113,7 +117,7 @@ impl App {
         let is_prod = self.is_protected_alias(&host_alias);
         let tx = self.event_tx.clone();
         self.sftp.busy_label = Some(format!("Opening {file_name} in editor..."));
-        self.set_info(format!("Loading '{file_name}'..."));
+        self.set_info(loading_message(&file_name));
 
         tokio::spawn(async move {
             let result = async {

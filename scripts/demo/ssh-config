@@ -1,0 +1,27 @@
+# tags: web, staging
+# dir: /srv/shop
+# pinned: true
+Host web-1
+    HostName web-1
+    User deploy
+
+# tags: web, staging
+# dir: /srv/shop
+Host web-2
+    HostName web-2
+    User deploy
+
+# tags: db, staging
+Host db-1
+    HostName db-1
+    User deploy
+
+# tags: infra
+Host backup
+    HostName backup
+    User deploy
+
+# tags: infra
+Host ci-runner
+    HostName ci-runner
+    User deploy

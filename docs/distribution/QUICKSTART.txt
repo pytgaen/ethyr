@@ -25,7 +25,7 @@ Inside the TUI:
   Ctrl+P            Open Command Palette
   ,                 Open interactive Settings & Keybindings
   ?                 Open contextual Help
-  T                 Cycle color themes (dark, light, 16-color ANSI)
+  F8                Cycle color themes (dark, light, 16-color ANSI)
   q                 Quit
 
 3. Essential CLI commands

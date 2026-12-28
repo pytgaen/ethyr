@@ -302,6 +302,7 @@ class InstallScriptTests(unittest.TestCase):
         tag="v0.2.0",
         path=None,
         base_url=None,
+        shell=None,
     ):
         tools = self.root / "tools"
         tools.mkdir(exist_ok=True)
@@ -319,6 +320,8 @@ class InstallScriptTests(unittest.TestCase):
                 "PATH": f"{tools}:{path or os.environ['PATH']}",
                 "ETHYR_INSTALL_BASE_URL": base_url or url,
             }
+            if shell:
+                env["SHELL"] = shell
             return subprocess.run(
                 ["sh", str(ROOT / "scripts/install.sh"), *args],
                 env=env,
@@ -336,6 +339,35 @@ class InstallScriptTests(unittest.TestCase):
         installed = self.home / ".local/bin/ethyr"
         self.assertTrue(os.access(installed, os.X_OK))
         self.assertIn(f"  installed  {installed}\nethyr v0.2.0\n", result.stdout)
+
+    def test_tells_how_to_start_and_to_set_path_in_the_shell_of_the_user(self):
+        cases = [
+            ("/bin/bash", "Linux", "to .bashrc in", ".bashrc in", 'eval "$(ethyr setup shell bash)"'),
+            ("/bin/bash", "Darwin", "to .bash_profile in", ".bash_profile in", 'eval "$(ethyr setup shell bash)"'),
+            ("/usr/bin/zsh", "Darwin", "to .zshrc in", ".zshrc in", 'eval "$(ethyr setup shell zsh)"'),
+            ("/bin/ksh", "Linux", "to your shell profile,", None, None),
+            (
+                "/usr/bin/fish",
+                "Linux",
+                'fish_add_path "$HOME/.local/bin"',
+                ".config/fish/config.fish in",
+                "ethyr setup shell fish | source",
+            ),
+        ]
+        for shell, system, expected, profile, line in cases:
+            with self.subTest(shell=shell, system=system):
+                result = self.install(platform=(system, "arm64"), shell=shell)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, result.stdout)
+                self.assertIn("\n  ethyr doctor ", result.stdout)
+                if line:
+                    self.assertIn(f"at the end of {profile} your home directory:\n  {line}\n", result.stdout)
+                else:
+                    self.assertNotIn("setup shell", result.stdout)
+        found = f"{self.home}/.local/bin:{os.environ['PATH']}"
+        result = self.install(path=found, shell="/bin/bash")
+        self.assertNotIn("not on PATH", result.stdout)
+        self.assertIn("\n  ethyr doctor ", result.stdout)
 
     def test_installs_linux_arm64_archive(self):
         result = self.install(platform=("Linux", "aarch64"))
@@ -402,6 +434,14 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertIn("ETHYR_INSTALL_BASE_URL must use https", result.stderr)
                 self.assertNotIn("ethyr installer", result.stdout)
         self.assertFalse((self.home / ".local/bin/ethyr").exists())
+
+    def test_says_when_tar_is_missing(self):
+        tools = self.root / "no-tar"
+        tools.mkdir()
+        (tools / "sh").symlink_to(shutil.which("sh"))
+        result = self.install(path=str(tools))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "error: tar is required\n")
 
     @unittest.skipUnless(shutil.which("wget"), "wget is not installed")
     def test_wget_replaces_a_missing_curl(self):

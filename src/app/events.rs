@@ -224,6 +224,15 @@ impl App {
                     _ => {}
                 }
                 self.pings.insert(alias, status);
+                let is_checking = |p: &PingStatus| matches!(p, PingStatus::Checking);
+                if self.status.text.starts_with("Pinging ") && !self.pings.values().any(is_checking)
+                {
+                    let answers = self.pings.values().filter(|p| {
+                        matches!(p, PingStatus::Online(_) | PingStatus::OnlineTailscale(_))
+                    });
+                    let (up, all) = (answers.count(), self.pings.len());
+                    self.set_info(format!("{up} of {all} host(s) answered"));
+                }
             }
             AppEvent::TelemetryResult { alias, result } => match result {
                 Ok(data) => {
@@ -811,6 +820,9 @@ impl App {
                 match result {
                     Ok(ed) => {
                         let title = ed.title.clone();
+                        if self.status.text == super::editor::loading_message(&title) {
+                            self.status.text.clear();
+                        }
                         if !self.open_from_background(Modal::MiniEditor(ed)) {
                             self.set_info(format!(
                                 "'{title}' was loaded but not opened over this dialog"

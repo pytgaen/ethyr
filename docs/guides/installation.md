@@ -25,6 +25,10 @@ The installer:
 3. Verifies the archive's SHA-256 checksum before extracting anything.
 4. Installs `ethyr` in `~/.local/bin/ethyr`, or on Windows in
    `%LOCALAPPDATA%\Programs\ethyr\ethyr.exe` (and adds it to your user `PATH`).
+   On Linux and macOS, nothing else is changed: if the directory is not on your
+   `PATH`, the installer prints the line to add for your shell.
+
+Run it again to update. It needs `curl` or `wget`, and `tar`.
 
 ### Installer options
 

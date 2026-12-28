@@ -1,0 +1,73 @@
+## [0.2.0] — YYYY-MM-DD
+
+First public release of **ethyr**: your SSH hosts, their files and their Git in
+one terminal app, with nothing to install on the servers.
+
+### Features
+
+- **hosts:** reads `~/.ssh/config` and edits it in place, keeping comments,
+  unknown directives, `Host *`, `Include`, and the original encoding. Lists
+  Tailscale machines too, with LAN or Tailscale routing, and shows the page to
+  open when Tailscale asks to sign in again. Groups, tags, `# dir:` startup
+  directories, ping, telemetry, and an explanation when a host key changed.
+- **ssh:** connects with your own OpenSSH and follows its `StrictHostKeyChecking`.
+  ethyr comes back when the session ends; `ethyr ssh` replaces itself with it.
+- **files:** local and remote panes side by side over SFTP, or two local ones.
+  Copy, move, compare, `rsync` with a watch mode, recursive search, preview with
+  hex and `tail -f`, disk usage, and a basket of files from any directory, to
+  copy or to give to an AI.
+- **editor:** edits local and remote files, with colours for more than 16
+  formats, live JSON, TOML, YAML and SSH checks, search and replace, and undo.
+  Saves are atomic and keep permissions and symlinks.
+- **git:** badges on files, and a window for the graph, branches, worktrees, tags
+  and changes, on your machine or on the server. Shows where each branch comes
+  from and what it adds, goes to any commit however old it is, reads a file as it
+  was, and compares any two versions. Checkpoints save the work in progress,
+  new files included, without touching the index.
+- **tunnels and snippets:** port forwards, tmux on several hosts at once, and
+  commands to run on hosts or files.
+- **keys and help:** each screen shows the keys that work now, `?` lists and
+  searches all of them, and `Ctrl+P` finds any action or host. Keys, themes and
+  options are changed in the program (`,`). Seven themes, one of them light, one
+  with the 16 colours of the terminal; `NO_COLOR` and the mouse are supported.
+- **cli:** `ethyr ssh`, `run`, `host ls|tags|validate`, `file open|edit`,
+  `session attach|ls|cluster`, `setup config|shell|completion`, and
+  `ethyr doctor`, with `--json` for scripts.
+- **shell:** one line in your profile adds completion of commands, hosts and tags,
+  and `ety`, a shorter `ethyr`. Started with it, `Alt+Enter` in Files leaves the
+  shell in the directory shown. For bash, zsh, fish and PowerShell.
+- **distribution:** archives for Linux (`x86_64`, `arm64`), macOS (Apple
+  silicon) and Windows (`x86_64`), with SHA-256 sums and build provenance.
+  `install.sh` and `install.ps1` check them before installing.
+
+### Security
+
+- **git:** entering a directory never runs a program of its repository: hooks,
+  `fsmonitor`, external diffs and signature programs are off while ethyr reads.
+  A repository that defines its own filters asks for your trust first, and shows
+  the commands.
+- **protected hosts:** on a host tagged `prod`, `production` or `critical`,
+  deleting or overwriting asks for its name, and snippets and `ethyr run` ask
+  before they run. `Enter` never confirms a deletion.
+- **ssh:** names that could pass for an option are refused, and a changed host
+  key is only removed after confirmation, with a backup.
+- **sftp:** names that would leave the destination directory are refused, and
+  deleting never follows a symlink.
+- **snippets:** file names are quoted, and never expanded twice.
+
+### Performance
+
+- **sftp:** several requests are in flight at once. With 50 ms of latency, an
+  8 MB download takes 0.6 s and 60 small files take 1.1 s.
+- **ssh:** Files, Git and snippets share one connection per host.
+- **tui:** the screen is only drawn when something changes.
+
+### Known limitations
+
+- On Windows, OpenSSH cannot share connections: load your key in the Windows
+  `ssh-agent` (`ssh-add`) for SFTP. `rsync` and local `tmux` clusters need Unix
+  tools.
+- macOS binaries are not notarized. `install.sh` and `curl` downloads run as they
+  are; one from a browser needs `xattr -d com.apple.quarantine`.
+- Intel Macs have no archive: build from source with
+  `cargo install --path . --locked`.

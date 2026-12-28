@@ -65,6 +65,7 @@ jobs:
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
           shellcheck -s sh scripts/install.sh
+          shellcheck scripts/demo/*.sh
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   test:

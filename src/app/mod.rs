@@ -2560,6 +2560,32 @@ mod tests {
     }
 
     #[test]
+    fn a_message_about_something_in_progress_ends_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        let aliases: Vec<String> = app.hosts.iter().map(|h| h.alias.clone()).collect();
+        for alias in &aliases {
+            app.pings.insert(alias.clone(), PingStatus::Checking);
+        }
+        app.set_info("Pinging 2 host(s)...");
+        let answers = [PingStatus::Online(3), PingStatus::Offline("refused".into())];
+        for (alias, status) in aliases.into_iter().zip(answers) {
+            assert_eq!(app.status.text, "Pinging 2 host(s)...");
+            app.handle_async_event(AppEvent::PingResult { alias, status });
+        }
+        assert_eq!(app.status.text, "1 of 2 host(s) answered");
+
+        let target = EditorTarget::LocalFile(dir.path().join("app.yml"));
+        let editor = MiniEditor::from_bytes("app.yml".into(), target, b"a: 1").unwrap();
+        app.set_info(super::editor::loading_message("app.yml"));
+        app.handle_async_event(AppEvent::RemoteMiniEditorReady {
+            result: Ok(Box::new(editor)),
+        });
+        assert!(matches!(app.modal, Modal::MiniEditor(_)));
+        assert_eq!(app.status.text, "");
+    }
+
+    #[test]
     fn a_message_goes_once_it_was_read_and_the_user_goes_on() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config");
