@@ -2,10 +2,12 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Cell, Clear, Padding, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::app::{GitTowerFocus, GitTowerState, GitTowerTab};
-use crate::git::{GitBranchInfo, GitFileBadge, compact_rel_age};
+use crate::git::{
+    CompareKind, GitBranchInfo, GitFileBadge, LaneColor, LaneRow, RemoteState, compact_rel_age,
+};
 use crate::ui::text::{truncate_end, truncate_middle, width};
 use crate::ui::{theme, window_keys};
 
@@ -20,87 +22,115 @@ pub struct GitTowerLayoutRect {
     pub top_pane: Rect,
     /// Current vertical scroll offset of the top pane.
     pub top_offset: usize,
+    /// The list that was scrolled to `top_offset`.
+    pub top_tab: Option<GitTowerTab>,
     /// Whether the top pane is a `Table` with a 1-row header (false for Graph).
     pub top_has_header: bool,
+    /// The row of the top pane that is a title between two groups.
+    pub top_divider: Option<usize>,
     /// Bottom-right Changed Files table outer rect (empty on Dirty tab).
     pub files_table: Rect,
     /// Current vertical scroll offset of the Changed Files table.
     pub files_offset: usize,
 }
 
-fn lane_color(col: usize) -> Color {
-    match (col / 2) % 6 {
-        0 => theme::accent_green(),
-        1 => theme::accent_blue(),
-        2 => theme::accent_yellow(),
-        3 => theme::accent_mauve(),
-        4 => theme::accent_teal(),
-        _ => theme::accent_red(),
+/// The first row to show. A list only scrolls when the selection leaves the screen, so that a click
+/// does not move it. A selection that comes from far away is shown in the middle.
+fn first_row(previous: Option<usize>, selected: usize, rows: usize, height: usize) -> usize {
+    let height = height.max(1);
+    let last = rows.saturating_sub(height);
+    let before = previous.unwrap_or(0).min(last);
+    let below = (selected + 1).saturating_sub(height);
+    let nearest = before.clamp(below, selected);
+    let is_far = match previous {
+        Some(_) => before.abs_diff(nearest) > height,
+        None => before != nearest,
+    };
+    let first = if is_far {
+        selected.saturating_sub(height / 2)
+    } else {
+        nearest
+    };
+    first.min(last)
+}
+
+fn render_scrolled_table(
+    frame: &mut Frame,
+    area: Rect,
+    table: Table,
+    selected: usize,
+    rows: usize,
+    previous: Option<usize>,
+    has_header: bool,
+) -> usize {
+    let around = 2 + u16::from(has_header);
+    let height = area.height.saturating_sub(around) as usize;
+    let first = first_row(previous, selected, rows, height);
+    let mut scroll = TableState::default().with_offset(first);
+    scroll.select(Some(selected));
+    frame.render_stateful_widget(table, area, &mut scroll);
+    scroll.offset()
+}
+
+/// Red is for errors, and yellow for `develop`: neither `main` nor any other branch has them.
+fn lane_color(color: LaneColor) -> Color {
+    match color {
+        LaneColor::Main => theme::accent_blue(),
+        LaneColor::Develop => theme::accent_yellow(),
+        LaneColor::Other(n) => match n % 3 {
+            0 => theme::accent_mauve(),
+            1 => theme::accent_teal(),
+            _ => theme::accent_green(),
+        },
     }
 }
 
-/// Convert raw ASCII `git log --graph` prefix (`* | \ /`) into crisp Unicode colored lane spans.
-fn graph_lane_spans(
-    prefix: &str,
+/// The lanes of one row and a space, in at most `max_width` columns. The commit stays visible even
+/// when its lane does not fit.
+fn lane_spans(
+    row: &LaneRow,
+    color: impl Fn(LaneColor) -> Color,
     bg: Color,
     is_head: bool,
-    is_boundary: bool,
-    side_override: Option<Color>,
-) -> Vec<Span<'static>> {
-    prefix
-        .chars()
+    max_width: usize,
+) -> (Vec<Span<'static>>, usize) {
+    let mut cells = row.cells.clone();
+    if is_head {
+        cells[row.dot].0 = '◉';
+    }
+    let max_width = max_width.max(2);
+    if cells.len() > max_width {
+        let last = if row.dot + 1 >= max_width {
+            cells[row.dot]
+        } else {
+            ('…', cells[max_width - 1].1)
+        };
+        cells.truncate(max_width - 1);
+        cells.push(last);
+    }
+    let dot = row.dot.min(max_width - 1);
+    let used = cells.len() + 1;
+    let mut spans: Vec<Span> = cells
+        .into_iter()
         .enumerate()
-        .map(|(col, ch)| {
-            let base_col = side_override.unwrap_or_else(|| lane_color(col));
-            match ch {
-                '*' => {
-                    if is_boundary {
-                        Span::styled(
-                            "○",
-                            Style::default()
-                                .fg(theme::accent_yellow())
-                                .bg(bg)
-                                .add_modifier(Modifier::BOLD),
-                        )
-                    } else if is_head {
-                        Span::styled(
-                            "◉",
-                            Style::default()
-                                .fg(theme::accent_green())
-                                .bg(bg)
-                                .add_modifier(Modifier::BOLD),
-                        )
-                    } else {
-                        Span::styled(
-                            "●",
-                            Style::default()
-                                .fg(base_col)
-                                .bg(bg)
-                                .add_modifier(Modifier::BOLD),
-                        )
-                    }
-                }
-                'o' | '-' if is_boundary => Span::styled(
-                    "○",
-                    Style::default()
-                        .fg(theme::accent_yellow())
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                '|' => Span::styled("│", Style::default().fg(base_col).bg(bg)),
-                '/' => Span::styled("╱", Style::default().fg(base_col).bg(bg)),
-                '\\' => Span::styled("╲", Style::default().fg(base_col).bg(bg)),
-                '_' | '-' => Span::styled("─", Style::default().fg(base_col).bg(bg)),
-                other => Span::styled(other.to_string(), Style::default().fg(base_col).bg(bg)),
+        .map(|(col, (drawn, lane))| {
+            let mut style = Style::default().fg(color(lane)).bg(bg);
+            if col == dot {
+                style = style.add_modifier(Modifier::BOLD);
             }
+            Span::styled(drawn.to_string(), style)
         })
-        .collect()
+        .collect();
+    spans.push(Span::styled(" ", Style::default().bg(bg)));
+    (spans, used)
 }
 
 /// Render decoration string (`HEAD -> develop, tag: v0.2, origin/main`) as distinct colored pills.
+/// `[main ≡]` is on the same commit here and on the remote.
 /// Returns `(spans, total_display_width)`.
 fn decoration_pills(
     decorations: &str,
+    lane: Color,
     worktree_hint: Option<&str>,
     is_base: bool,
     branches: &[GitBranchInfo],
@@ -133,57 +163,56 @@ fn decoration_pills(
         );
     }
 
-    for raw_tok in decorations.split(',') {
-        let tok = raw_tok.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        if let Some(br) = tok.strip_prefix("HEAD -> ") {
-            push_pill(
-                format!("[{}]", truncate_middle(br.trim(), 20)),
-                theme::bg_surface(),
-                theme::accent_green(),
-                true,
-            );
-        } else if tok == "HEAD" {
+    let is_remote = |name: &str| match branches.iter().find(|b| b.name == name) {
+        Some(branch) => branch.is_remote,
+        None => name.starts_with("origin/") || name.starts_with("upstream/"),
+    };
+    let tokens: Vec<&str> = decorations
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty() && !token.ends_with("/HEAD"))
+        .collect();
+    let local_name = |token: &str| -> Option<String> {
+        let name = token.strip_prefix("HEAD -> ").unwrap_or(token);
+        (token != "HEAD" && !token.starts_with("tag: ") && !is_remote(name))
+            .then(|| name.to_string())
+    };
+    let copy_of = |token: &str| -> Option<String> {
+        let (_, name) = token.split_once('/').filter(|_| is_remote(token))?;
+        Some(name.to_string())
+    };
+    let locals: Vec<String> = tokens.iter().filter_map(|t| local_name(t)).collect();
+    for token in &tokens {
+        if let Some(name) = local_name(token) {
+            let pushed = tokens.iter().any(|t| copy_of(t).as_ref() == Some(&name));
+            let mark = if pushed { " ≡" } else { "" };
+            let text = format!("[{}{mark}]", truncate_middle(&name, 20));
+            if token.starts_with("HEAD -> ") {
+                push_pill(text, theme::bg_surface(), lane, true);
+            } else {
+                push_pill(text, lane, bg, true);
+            }
+        } else if *token == "HEAD" {
             push_pill(
                 "[HEAD]".to_string(),
                 theme::bg_surface(),
                 theme::accent_green(),
                 true,
             );
-        } else if let Some(tag) = tok.strip_prefix("tag: ") {
+        } else if let Some(tag) = token.strip_prefix("tag: ") {
             push_pill(
                 format!("[# {}]", truncate_middle(tag.trim(), 16)),
                 theme::accent_yellow(),
                 bg,
                 true,
             );
-        } else {
-            let is_known_remote = branches.iter().any(|b| b.is_remote && b.name == tok);
-            let is_known_local = branches.iter().any(|b| !b.is_remote && b.name == tok);
-            let treat_as_remote = if is_known_remote {
-                true
-            } else if is_known_local {
-                false
-            } else {
-                tok.starts_with("origin/") || tok.starts_with("upstream/")
-            };
-            if treat_as_remote {
-                push_pill(
-                    format!("[{}]", truncate_middle(tok, 18)),
-                    theme::text_muted(),
-                    bg,
-                    false,
-                );
-            } else {
-                push_pill(
-                    format!("[{}]", truncate_middle(tok, 20)),
-                    theme::accent_blue(),
-                    bg,
-                    true,
-                );
-            }
+        } else if !copy_of(token).is_some_and(|name| locals.contains(&name)) {
+            push_pill(
+                format!("[{}]", truncate_middle(token, 20)),
+                theme::text_muted(),
+                bg,
+                false,
+            );
         }
     }
 
@@ -199,65 +228,83 @@ fn decoration_pills(
     (spans, used)
 }
 
-/// Standard bi-colored Git ahead/behind indicator relative to `HEAD`.
-fn divergence_cell(b: &GitBranchInfo) -> Cell<'static> {
-    if b.is_current {
-        return Cell::from("● HEAD").style(
-            Style::default()
-                .fg(theme::accent_green())
-                .add_modifier(Modifier::BOLD),
-        );
-    }
-    if b.ahead_head == 0 && b.behind_head == 0 {
-        return Cell::from("= same").style(Style::default().fg(theme::accent_teal()));
-    }
-    if b.merged_into_head && b.ahead_head == 0 {
-        let mut spans = vec![Span::styled(
-            "✓ merged",
-            Style::default().fg(theme::accent_teal()),
-        )];
-        if b.behind_head > 0 {
-            spans.push(Span::styled(
-                format!(" ↓{}", b.behind_head),
-                Style::default().fg(theme::text_muted()),
-            ));
-        }
-        return Cell::from(Line::from(spans));
-    }
-
-    let mut spans = Vec::new();
-    if b.ahead_head > 0 {
-        spans.push(Span::styled(
-            format!("↑{}", b.ahead_head),
-            Style::default()
-                .fg(theme::accent_green())
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if b.behind_head > 0 {
-        if !spans.is_empty() {
-            spans.push(Span::raw(" "));
-        }
-        let col = if b.ahead_head > 0 {
-            theme::accent_yellow()
-        } else {
-            theme::text_muted()
-        };
-        spans.push(Span::styled(
-            format!("↓{}", b.behind_head),
-            Style::default().fg(col),
-        ));
-    }
-    Cell::from(Line::from(spans))
+fn up(count: usize) -> Span<'static> {
+    Span::styled(
+        format!("↑{count}"),
+        Style::default()
+            .fg(theme::accent_green())
+            .add_modifier(Modifier::BOLD),
+    )
 }
 
-/// `available` leaves out the status line: it says how the actions of this window went.
+/// What is left to push and to pull.
+fn remote_cell(branch: &GitBranchInfo) -> Line<'static> {
+    let muted = |text: &'static str| Span::styled(text, theme::muted_style());
+    let pull = |count: usize, text: &str| {
+        Span::styled(
+            format!("↓{count}{text}"),
+            Style::default()
+                .fg(theme::accent_yellow())
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    Line::from(match branch.remote {
+        RemoteState::Same => vec![Span::styled("≡", Style::default().fg(theme::accent_teal()))],
+        RemoteState::NotPushed if branch.is_done() => vec![muted("not pushed")],
+        RemoteState::NotPushed => vec![Span::styled(
+            "not pushed",
+            Style::default().fg(theme::accent_yellow()),
+        )],
+        RemoteState::Deleted => vec![Span::styled(
+            "deleted",
+            Style::default().fg(theme::accent_yellow()),
+        )],
+        RemoteState::DiffersSomehow => vec![muted("differs")],
+        RemoteState::OnlyThere => vec![muted("only there")],
+        RemoteState::Other => vec![muted("—")],
+        RemoteState::Differs { ahead, behind: 0 } => vec![up(ahead), muted(" to push")],
+        RemoteState::Differs { ahead: 0, behind } => vec![pull(behind, " to pull")],
+        RemoteState::Differs { ahead, behind } => vec![up(ahead), Span::raw(" "), pull(behind, "")],
+    })
+}
+
+/// What a branch adds to the one it was started from. The tree tells which one that is, unless
+/// `name_parent`.
+fn own_work_cell(branch: &GitBranchInfo, name_parent: bool) -> Line<'static> {
+    let muted = |text: String| Span::styled(text, theme::muted_style());
+    let Some(parent) = &branch.parent else {
+        return Line::from(muted("—".to_string()));
+    };
+    let teal = |text: String| {
+        Line::from(Span::styled(
+            text,
+            Style::default().fg(theme::accent_teal()),
+        ))
+    };
+    let mut spans = match branch.apart {
+        Some((0, 0)) => return teal(format!("= {}", parent.name)),
+        Some((0, _)) => return teal(format!("✓ in {}", parent.name)),
+        Some((ahead, 0)) => vec![up(ahead)],
+        Some((ahead, behind)) => vec![up(ahead), muted(format!(" ↓{behind}"))],
+        None => vec![muted("?".to_string())],
+    };
+    if name_parent {
+        spans.push(muted(format!(" vs {}", parent.name)));
+    }
+    Line::from(spans)
+}
+
 pub fn render_git_tower_modal(
     frame: &mut Frame,
     area: Rect,
     state: &GitTowerState,
+    previous: &GitTowerLayoutRect,
 ) -> GitTowerLayoutRect {
-    let mut layout = GitTowerLayoutRect::default();
+    let mut layout = GitTowerLayoutRect {
+        top_tab: Some(state.tab),
+        ..GitTowerLayoutRect::default()
+    };
+    let scrolled = (previous.top_tab == layout.top_tab).then_some(previous.top_offset);
     frame.render_widget(Clear, area);
 
     let r = &state.radar;
@@ -302,7 +349,7 @@ pub fn render_git_tower_modal(
     if state.tab == GitTowerTab::Dirty {
         layout.top_pane = chunks[2];
         layout.top_has_header = true;
-        layout.top_offset = render_dirty_table(frame, chunks[2], state);
+        layout.top_offset = render_dirty_table(frame, chunks[2], state, scrolled);
     } else {
         // Full-width Top / Bottom split (tig / keifu style):
         // Top = 58% full width for Graph / Branches / Worktrees / Tags
@@ -315,7 +362,8 @@ pub fn render_git_tower_modal(
 
         layout.top_pane = vertical[0];
         layout.top_has_header = state.tab != GitTowerTab::Graph;
-        layout.top_offset = render_top_pane(frame, vertical[0], state);
+        (layout.top_offset, layout.top_divider) =
+            render_top_pane(frame, vertical[0], state, scrolled);
 
         let bottom = Layout::default()
             .direction(Direction::Horizontal)
@@ -325,7 +373,8 @@ pub fn render_git_tower_modal(
 
         render_bottom_context_pane(frame, bottom[0], state);
         layout.files_table = bottom[1];
-        layout.files_offset = render_changed_files_table(frame, bottom[1], state);
+        layout.files_offset =
+            render_changed_files_table(frame, bottom[1], state, previous.files_offset);
         let focused = match state.focus {
             GitTowerFocus::Left => vertical[0],
             GitTowerFocus::Files => bottom[1],
@@ -446,23 +495,32 @@ fn render_tab_and_filter_bar(
     // Filter pill on the right
     spans.push(Span::raw("   "));
     x = x.saturating_add(3);
+    let room = area.right().saturating_sub(x) as usize;
+    let fits = |text: &String| width(text) <= room;
     let (filter_txt, filter_style) = if state.filter_active {
+        let shown = truncate_middle(&state.filter, room.saturating_sub(5));
         (
-            format!(" / {}▌ ", state.filter),
+            format!(" / {shown}▌ "),
             Style::default()
                 .fg(theme::bg_surface())
                 .bg(theme::accent_yellow())
                 .add_modifier(Modifier::BOLD),
         )
     } else if !state.filter.is_empty() {
+        let shown = truncate_middle(&state.filter, room.saturating_sub(2));
+        let whole = format!(" Filter: {} (Esc clear) ", state.filter);
         (
-            format!(" Filter: {} (Esc clear) ", state.filter),
+            Some(whole)
+                .filter(fits)
+                .unwrap_or_else(|| format!(" {shown} ")),
             Style::default()
                 .fg(theme::accent_yellow())
                 .bg(theme::bg_highlight()),
         )
     } else {
-        ("[/] filter".to_string(), theme::muted_style())
+        let whole = "[/] filter".to_string();
+        let text = Some(whole).filter(fits).unwrap_or("[/]".to_string());
+        (text, theme::muted_style())
     };
     let filter_w = width(&filter_txt) as u16;
     let filter_rect = Rect {
@@ -478,17 +536,36 @@ fn render_tab_and_filter_bar(
     (tab_rects, filter_rect)
 }
 
-fn render_top_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) -> usize {
-    match state.tab {
-        GitTowerTab::Graph => render_graph_pane(frame, area, state),
-        GitTowerTab::Branches => render_branches_table(frame, area, state),
-        GitTowerTab::Worktrees => render_worktrees_table(frame, area, state),
-        GitTowerTab::Tags => render_tags_table(frame, area, state),
-        GitTowerTab::Dirty => render_dirty_table(frame, area, state),
-    }
+/// Returns the first visible row, and the row that is a title.
+fn render_top_pane(
+    frame: &mut Frame,
+    area: Rect,
+    state: &GitTowerState,
+    scrolled: Option<usize>,
+) -> (usize, Option<usize>) {
+    let offset = match state.tab {
+        GitTowerTab::Graph => render_graph_pane(frame, area, state, scrolled),
+        GitTowerTab::Branches => return render_branches_table(frame, area, state, scrolled),
+        GitTowerTab::Worktrees => render_worktrees_table(frame, area, state, scrolled),
+        GitTowerTab::Tags => render_tags_table(frame, area, state, scrolled),
+        GitTowerTab::Dirty => render_dirty_table(frame, area, state, scrolled),
+    };
+    (offset, None)
 }
 
-fn render_graph_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) -> usize {
+fn is_on_head(decorations: &str) -> bool {
+    decorations
+        .split(',')
+        .map(str::trim)
+        .any(|token| token == "HEAD" || token.starts_with("HEAD -> "))
+}
+
+fn render_graph_pane(
+    frame: &mut Frame,
+    area: Rect,
+    state: &GitTowerState,
+    scrolled: Option<usize>,
+) -> usize {
     let focused = state.focus == GitTowerFocus::Left;
     let scope = if state.graph_all_branches {
         "all branches — 'a': current only"
@@ -505,31 +582,39 @@ fn render_graph_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) -> us
             "  Loading commit graph…"
         } else if !state.filter.is_empty() {
             "  No commits match the active filter."
-        } else {
+        } else if state.bundle.branches.is_empty() {
             "  No commits yet."
+        } else {
+            "  Git cannot read the commits. `git log --all` tells why."
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, theme::muted_style()))),
-            inner,
-        );
+        let mut lines = vec![Line::from(Span::styled(msg, theme::muted_style()))];
+        lines.extend(older_commits_line(state));
+        frame.render_widget(Paragraph::new(lines), inner);
         return 0;
     }
 
     let visible_rows = inner.height as usize;
     let w = inner.width as usize;
     let sel = state.selected.min(vis.len().saturating_sub(1));
-    let start = if sel >= visible_rows {
-        sel + 1 - visible_rows
-    } else {
-        0
-    };
+    let older = older_commits_line(state);
+    // On the last commit, tell what comes next.
+    let is_last = older.is_some() && sel + 1 == vis.len();
+    let start = first_row(
+        scrolled,
+        sel + usize::from(is_last),
+        vis.len() + usize::from(older.is_some()),
+        visible_rows,
+    );
     let end = (start + visible_rows).min(vis.len());
 
-    // Fixed right columns: Age (4) + Author (11) + SHA (7) + spacing = 26 cols
+    // Right columns: Age (4) + Author (11) + SHA (7 or more, by the size of the repository) +
+    // spacing
     let show_author = w >= 78;
-    let right_cols_w = if show_author { 26 } else { 14 };
+    let sha_w = state.bundle.graph.iter().map(|g| g.sha.len()).max();
+    let sha_w = sha_w.unwrap_or(0).clamp(7, 12);
+    let right_cols_w = if show_author { 19 } else { 7 } + sha_w;
 
-    let rows: Vec<Line> = vis[start..end]
+    let mut rows: Vec<Line> = vis[start..end]
         .iter()
         .enumerate()
         .filter_map(|(off, &idx)| {
@@ -540,11 +625,8 @@ fn render_graph_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) -> us
             } else {
                 theme::bg_surface()
             };
-            let is_head = g.decorations.contains("HEAD");
-            let is_base = g
-                .sha
-                .as_deref()
-                .is_some_and(|s| state.base_ref.as_deref() == Some(s));
+            let is_head = is_on_head(&g.decorations);
+            let is_base = state.base_ref.as_deref() == Some(g.sha.as_str());
 
             let mut spans = vec![Span::styled(
                 if is_sel { "▸ " } else { "  " },
@@ -555,38 +637,24 @@ fn render_graph_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) -> us
             )];
             let mut used = 2usize;
 
-            // Colored Unicode lanes (skip graph lanes if filtered to flat commits)
-            if state.filter.is_empty() {
-                spans.extend(graph_lane_spans(&g.graph_prefix, bg, is_head, false, None));
-                used += width(&g.graph_prefix);
+            // A filter leaves commits out: lines between them would lie.
+            let lanes_room = if state.filter.is_empty() { w / 3 } else { 0 };
+            let (lanes, lanes_w) = if lanes_room > 0 {
+                lane_spans(&g.lanes, lane_color, bg, is_head, lanes_room)
             } else {
-                spans.push(Span::styled(
-                    if is_head { "◉ " } else { "● " },
-                    Style::default()
-                        .fg(if is_head {
-                            theme::accent_green()
-                        } else {
-                            theme::accent_blue()
-                        })
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                used += 2;
-            }
-
-            if g.sha.is_none() {
-                // Graph connector line — pad full width cleanly.
-                let pad = w.saturating_sub(used);
-                if pad > 0 {
-                    spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
-                }
-                return Some(Line::from(spans));
-            }
+                let mut alone = g.lanes.clone();
+                alone.cells = vec![alone.cells[alone.dot]];
+                alone.dot = 0;
+                lane_spans(&alone, lane_color, bg, is_head, 2)
+            };
+            spans.extend(lanes);
+            used += lanes_w;
 
             // Decoration pills (branch / tag / wt / BASE)
             let max_dec = w.saturating_sub(used + right_cols_w + 18);
             let (dec_spans, dec_w) = decoration_pills(
                 &g.decorations,
+                lane_color(g.lanes.color),
                 g.worktree_hint.as_deref(),
                 is_base,
                 &state.bundle.branches,
@@ -605,6 +673,9 @@ fn render_graph_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) -> us
                 Style::default()
                     .fg(if is_sel {
                         theme::accent_yellow()
+                    } else if g.is_merge {
+                        // What matters is in the commits it brings.
+                        theme::text_muted()
                     } else {
                         theme::text_primary()
                     })
@@ -635,9 +706,8 @@ fn render_graph_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) -> us
                     Style::default().fg(theme::text_muted()).bg(bg),
                 ));
             }
-            let sha = g.sha.as_deref().unwrap_or("");
             spans.push(Span::styled(
-                format!("{:>7} ", truncate_end(sha, 7)),
+                format!("{:>sha_w$} ", truncate_end(&g.sha, sha_w)),
                 Style::default()
                     .fg(if is_base {
                         theme::accent_mauve()
@@ -650,15 +720,37 @@ fn render_graph_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) -> us
             Some(Line::from(spans))
         })
         .collect();
+    if end == vis.len() {
+        rows.extend(older);
+    }
 
     frame.render_widget(Paragraph::new(rows), inner);
     start
 }
 
-fn render_branches_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> usize {
+/// What comes after the last commit that was read.
+fn older_commits_line(state: &GitTowerState) -> Option<Line<'static>> {
+    let text = if state.reading_older {
+        "  Reading older commits…".to_string()
+    } else if state.loading || !state.bundle.has_older {
+        return None;
+    } else if state.filter.is_empty() {
+        "  ↓ older commits".to_string()
+    } else {
+        let count = state.bundle.graph.len();
+        format!("  Searched in the last {count} commits — ↓ to search older ones")
+    };
+    Some(Line::from(Span::styled(text, theme::muted_style())))
+}
+
+fn render_branches_table(
+    frame: &mut Frame,
+    area: Rect,
+    state: &GitTowerState,
+    scrolled: Option<usize>,
+) -> (usize, Option<usize>) {
     let focused = state.focus == GitTowerFocus::Left;
-    let block = theme::panel(focused)
-        .title(" Branches (Tree & Divergence vs HEAD — n: new • c: checkout • d: del) ");
+    let block = theme::panel(focused).title(" Branches ");
 
     let vis = state.visible_branch_indices();
     if vis.is_empty() {
@@ -673,128 +765,146 @@ fn render_branches_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -
             Paragraph::new(Line::from(Span::styled(msg, theme::muted_style()))).block(block),
             area,
         );
-        return 0;
+        return (0, None);
     }
 
-    let header = Row::new([
-        Cell::from("Tree / Branch"),
-        Cell::from("↑Ahead ↓Behind"),
-        Cell::from("Age"),
-        Cell::from("SHA"),
-        Cell::from("Last Commit"),
-    ])
-    .style(
-        Style::default()
-            .fg(theme::accent_blue())
-            .add_modifier(Modifier::BOLD),
-    );
-
-    let rows: Vec<Row> = vis
-        .iter()
-        .filter_map(|&idx| {
-            let b = state.bundle.branches.get(idx)?;
-            let is_base = state.base_ref.as_deref() == Some(b.name.as_str());
-
-            let mut name_spans = Vec::new();
-            if state.filter.is_empty() && !b.tree_prefix.is_empty() {
-                name_spans.push(Span::styled(
-                    b.tree_prefix.clone(),
-                    Style::default().fg(theme::accent_teal()),
-                ));
-            }
-            if b.is_current {
-                name_spans.push(Span::styled(
-                    "◉ ",
-                    Style::default()
-                        .fg(theme::accent_green())
-                        .add_modifier(Modifier::BOLD),
-                ));
-            } else if b.worktree_path.is_some() {
-                name_spans.push(Span::styled(
-                    "wt ",
-                    Style::default()
-                        .fg(theme::accent_yellow())
-                        .add_modifier(Modifier::BOLD),
-                ));
-            } else if b.is_remote {
-                name_spans.push(Span::styled("○ ", Style::default().fg(theme::text_muted())));
-            } else if b.merged_into_head {
-                name_spans.push(Span::styled(
-                    "✓ ",
-                    Style::default().fg(theme::accent_teal()),
-                ));
-            } else {
-                name_spans.push(Span::styled(
-                    "● ",
-                    Style::default().fg(theme::accent_blue()),
-                ));
-            }
-
-            let name_col = if b.is_current {
-                theme::accent_green()
-            } else if is_base {
-                theme::accent_mauve()
-            } else if b.is_remote {
-                theme::text_muted()
-            } else {
-                theme::accent_blue()
-            };
-            name_spans.push(Span::styled(
-                b.name.clone(),
-                Style::default()
-                    .fg(name_col)
-                    .add_modifier(if b.is_current || is_base {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-            ));
-            if is_base {
-                name_spans.push(Span::styled(
-                    " [BASE]",
-                    Style::default()
-                        .fg(theme::accent_mauve())
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-
-            let age = compact_rel_age(&b.rel_date);
-            Some(Row::new([
-                Cell::from(Line::from(name_spans)),
-                divergence_cell(b),
-                Cell::from(age).style(Style::default().fg(theme::accent_teal())),
-                Cell::from(b.sha.clone()).style(Style::default().fg(theme::accent_yellow())),
-                Cell::from(b.subject.clone()).style(Style::default().fg(theme::text_primary())),
-            ]))
+    let title = |text: String| {
+        Cell::from(text).style(
+            Style::default()
+                .fg(theme::accent_blue())
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    // Without a remote there is nothing to say about it.
+    let remote = state.bundle.remote_name.as_ref();
+    let mut header = vec![title("Branch".to_string())];
+    header.extend(remote.map(|name| {
+        title(match name {
+            Some(name) => format!("On {}", truncate_end(name, 9)),
+            None => "On remote".to_string(),
         })
-        .collect();
+    }));
+    header.extend(["Own work", "Age", "Last commit"].map(|text| title(text.to_string())));
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Fill(3),
-            Constraint::Length(14),
-            Constraint::Length(5),
-            Constraint::Length(8),
-            Constraint::Fill(4),
-        ],
-    )
-    .header(header)
-    .block(block)
-    .row_highlight_style(
-        Style::default()
-            .bg(theme::bg_highlight())
-            .add_modifier(Modifier::BOLD),
-    )
-    .highlight_symbol(if focused { "▸ " } else { "  " });
+    let as_tree = state.filter.is_empty();
+    let shown = || vis.iter().filter_map(|&idx| state.bundle.branches.get(idx));
+    // Names take what they need, up to nearly half of the room.
+    let room = area.width.saturating_sub(4) as usize;
+    let remote_w = if remote.is_some() { 12 } else { 0 };
+    let own_work_w = if area.width < 100 { 14 } else { 20 };
+    let prefix_w = |branch: &GitBranchInfo| {
+        if as_tree {
+            width(&branch.tree_prefix)
+        } else {
+            0
+        }
+    };
+    let name_w = shown()
+        .map(|branch| prefix_w(branch) + width(&branch.name) + 4)
+        .max()
+        .unwrap_or(0)
+        .clamp(20, (room * 2 / 5).max(20));
+    let subject_w = room.saturating_sub(name_w + remote_w + own_work_w + 4 + 4);
+    let mut rows: Vec<Row> = Vec::with_capacity(vis.len() + 1);
+    let mut divider = None;
+    for branch in shown() {
+        if branch.is_remote && divider.is_none() {
+            divider = Some(rows.len());
+            let count = shown().filter(|branch| branch.is_remote).count();
+            rows.push(Row::new([title(match remote {
+                Some(Some(name)) => format!("Only on {name} ({count})"),
+                _ => format!("Other remote branches ({count})"),
+            })]));
+        }
+        let is_base = state.base_ref.as_deref() == Some(branch.name.as_str());
+        let done = branch.is_done();
+        let color = lane_color(branch.color);
+        let (mark, mark_color) = if branch.is_current {
+            ("◉ ", color)
+        } else if branch.worktree_path.is_some() {
+            ("wt ", theme::accent_yellow())
+        } else if done {
+            ("✓ ", theme::accent_teal())
+        } else if branch.is_remote {
+            ("○ ", color)
+        } else {
+            ("● ", color)
+        };
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let mut name = Vec::new();
+        if as_tree {
+            name.push(Span::styled(
+                branch.tree_prefix.clone(),
+                theme::muted_style(),
+            ));
+        }
+        name.push(Span::styled(mark, bold.fg(mark_color)));
+        let base_mark = if is_base { " [BASE]" } else { "" };
+        let taken = prefix_w(branch) + width(mark) + width(base_mark);
+        name.push(Span::styled(
+            truncate_middle(&branch.name, name_w.saturating_sub(taken)).into_owned(),
+            if is_base {
+                bold.fg(theme::accent_mauve())
+            } else if branch.is_current {
+                bold.fg(color)
+            } else if done || branch.is_remote {
+                theme::muted_style()
+            } else {
+                Style::default().fg(color)
+            },
+        ));
+        name.push(Span::styled(base_mark, bold.fg(theme::accent_mauve())));
 
-    let mut ts = TableState::default();
-    ts.select(Some(state.selected.min(vis.len().saturating_sub(1))));
-    frame.render_stateful_widget(table, area, &mut ts);
-    ts.offset()
+        let mut cells = vec![Cell::from(Line::from(name))];
+        if remote.is_some() {
+            cells.push(Cell::from(remote_cell(branch)));
+        }
+        cells.extend([
+            Cell::from(own_work_cell(branch, !(as_tree && branch.under_parent))),
+            Cell::from(compact_rel_age(&branch.rel_date))
+                .style(Style::default().fg(theme::accent_teal())),
+            Cell::from(truncate_end(&branch.subject, subject_w).into_owned()).style(if done {
+                theme::muted_style()
+            } else {
+                Style::default().fg(theme::text_primary())
+            }),
+        ]);
+        rows.push(Row::new(cells));
+    }
+
+    let mut widths = vec![Constraint::Length(name_w as u16)];
+    if remote.is_some() {
+        widths.push(Constraint::Length(remote_w as u16));
+    }
+    widths.extend([
+        Constraint::Length(own_work_w as u16),
+        Constraint::Length(4),
+        Constraint::Fill(1),
+    ]);
+    let table = Table::new(rows, widths)
+        .header(Row::new(header))
+        .block(block)
+        .row_highlight_style(
+            Style::default()
+                .bg(theme::bg_highlight())
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol(if focused { "▸ " } else { "  " });
+
+    let selected = state.selected.min(vis.len().saturating_sub(1));
+    let title_above = divider.is_some_and(|title| selected >= title);
+    let row = selected + usize::from(title_above);
+    let rows = vis.len() + usize::from(divider.is_some());
+    let first = render_scrolled_table(frame, area, table, row, rows, scrolled, true);
+    (first, divider)
 }
 
-fn render_worktrees_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> usize {
+fn render_worktrees_table(
+    frame: &mut Frame,
+    area: Rect,
+    state: &GitTowerState,
+    scrolled: Option<usize>,
+) -> usize {
     let focused = state.focus == GitTowerFocus::Left;
     let block =
         theme::panel(focused).title(" Worktrees (Enter: jump • =: dual-pane diff • d: remove) ");
@@ -877,13 +987,16 @@ fn render_worktrees_table(frame: &mut Frame, area: Rect, state: &GitTowerState) 
     )
     .highlight_symbol(if focused { "▸ " } else { "  " });
 
-    let mut ts = TableState::default();
-    ts.select(Some(state.selected.min(vis.len().saturating_sub(1))));
-    frame.render_stateful_widget(table, area, &mut ts);
-    ts.offset()
+    let selected = state.selected.min(vis.len().saturating_sub(1));
+    render_scrolled_table(frame, area, table, selected, vis.len(), scrolled, true)
 }
 
-fn render_tags_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> usize {
+fn render_tags_table(
+    frame: &mut Frame,
+    area: Rect,
+    state: &GitTowerState,
+    scrolled: Option<usize>,
+) -> usize {
     let focused = state.focus == GitTowerFocus::Left;
     let block = theme::panel(focused)
         .title(" Tags & Checkpoints [CP] (K: new checkpoint • R: restore file • d: del CP) ");
@@ -976,23 +1089,23 @@ fn render_tags_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> us
     )
     .highlight_symbol(if focused { "▸ " } else { "  " });
 
-    let mut ts = TableState::default();
-    ts.select(Some(state.selected.min(vis.len().saturating_sub(1))));
-    frame.render_stateful_widget(table, area, &mut ts);
-    ts.offset()
+    let selected = state.selected.min(vis.len().saturating_sub(1));
+    render_scrolled_table(frame, area, table, selected, vis.len(), scrolled, true)
 }
 
 fn render_bottom_context_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) {
     let d = &state.ref_diff;
 
     if let Some(meta) = &d.commit_meta {
-        let block = theme::panel(false).title(format!(" Commit Details ({}) ", meta.sha));
+        let block = theme::panel(false)
+            .title(format!(" Commit Details ({}) ", meta.sha))
+            .padding(Padding::horizontal(1));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
         let mut lines = vec![Line::from(vec![
             Span::styled(
-                format!(" {} ", meta.sha),
+                format!("{} ", meta.sha),
                 Style::default()
                     .fg(theme::accent_yellow())
                     .add_modifier(Modifier::BOLD),
@@ -1009,7 +1122,7 @@ fn render_bottom_context_pane(frame: &mut Frame, area: Rect, state: &GitTowerSta
         ])];
         if !meta.decorations.is_empty() {
             lines.push(Line::from(vec![
-                Span::styled(" Refs: ", theme::muted_style()),
+                Span::styled("Refs: ", theme::muted_style()),
                 Span::styled(
                     meta.decorations.clone(),
                     Style::default()
@@ -1018,16 +1131,38 @@ fn render_bottom_context_pane(frame: &mut Frame, area: Rect, state: &GitTowerSta
                 ),
             ]));
         }
+        let row = state.bundle.graph.iter().find(|g| g.sha == meta.sha);
+        if let Some(row) = row
+            && let Some(branch) = &row.lanes.branch
+        {
+            let mut line = vec![
+                Span::styled("Branch: ", theme::muted_style()),
+                Span::styled(
+                    branch.clone(),
+                    Style::default()
+                        .fg(lane_color(row.lanes.color))
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if let Some((into, merge)) = &row.lanes.merged_into {
+                line.push(Span::styled(format!(" → {into} "), theme::muted_style()));
+                line.push(Span::styled(
+                    format!("({merge})"),
+                    Style::default().fg(theme::accent_yellow()),
+                ));
+            }
+            lines.push(Line::from(line));
+        }
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
-            format!(" {}", meta.subject),
+            meta.subject.clone(),
             Style::default()
                 .fg(theme::text_primary())
                 .add_modifier(Modifier::BOLD),
         )));
         for body_line in meta.body.iter().take(6) {
             lines.push(Line::from(Span::styled(
-                format!(" {body_line}"),
+                body_line.clone(),
                 theme::muted_style(),
             )));
         }
@@ -1035,12 +1170,14 @@ fn render_bottom_context_pane(frame: &mut Frame, area: Rect, state: &GitTowerSta
         return;
     }
 
+    if d.label.is_empty() {
+        // Nothing is selected.
+        frame.render_widget(theme::panel(false).title(" Details "), area);
+        return;
+    }
+
     // Mini-Graph of divergence (`left...right` with merge-base boundary `○`)
-    let title = if d.label.is_empty() {
-        " Divergence Mini-Graph ".to_string()
-    } else {
-        format!(" Mini-Graph: {} ", d.label)
-    };
+    let title = format!(" {} ", d.label);
     let block = theme::panel(false)
         .title(truncate_middle(&title, area.width.saturating_sub(2) as usize).into_owned());
     let inner = block.inner(area);
@@ -1059,7 +1196,12 @@ fn render_bottom_context_pane(frame: &mut Frame, area: Rect, state: &GitTowerSta
     if d.mini_graph.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "  Branches point to the same commit (no divergence).",
+                match d.kind {
+                    CompareKind::Commit => "  Git cannot read this commit.",
+                    CompareKind::Versions | CompareKind::SinceFork => {
+                        "  Branches point to the same commit (no divergence)."
+                    }
+                },
                 Style::default().fg(theme::accent_teal()),
             ))),
             inner,
@@ -1068,79 +1210,68 @@ fn render_bottom_context_pane(frame: &mut Frame, area: Rect, state: &GitTowerSta
     }
 
     let w = inner.width as usize;
-    let max_lines = inner.height as usize;
     let bg = theme::bg_surface();
+    // The branch keeps the colour it has everywhere else.
+    let branch = state.bundle.branches.iter().find(|b| match &*d.right_ref {
+        "HEAD" => b.is_current,
+        name => b.name == name,
+    });
+    let elsewhere = branch.map(|b| b.color);
+    let here = d.mini_graph.iter().find_map(|m| {
+        let name = m.lanes.branch.as_ref()?;
+        (*name == branch?.name).then_some(m.lanes.color)
+    });
+    let color = |lane: LaneColor| {
+        lane_color(match (here, elsewhere) {
+            (Some(here), Some(elsewhere)) if lane == here => elsewhere,
+            (Some(here), Some(elsewhere)) if lane == elsewhere => here,
+            _ => lane,
+        })
+    };
     let lines: Vec<Line> = d
         .mini_graph
         .iter()
-        .take(max_lines)
+        .take(inner.height as usize)
         .map(|m| {
-            let is_boundary = m.side == '-';
-            let side_col = match m.side {
-                '<' => Some(theme::accent_green()),
-                '>' => Some(theme::accent_blue()),
-                '-' => Some(theme::accent_yellow()),
-                _ => None,
-            };
+            let lane = color(m.lanes.color);
             let mut spans = vec![Span::raw(" ")];
-            spans.extend(graph_lane_spans(
-                &m.graph_prefix,
+            let (lanes, lanes_w) =
+                lane_spans(&m.lanes, color, bg, is_on_head(&m.decorations), w / 3);
+            spans.extend(lanes);
+            let mut used = 1 + lanes_w;
+            if m.is_merge_base {
+                let mark = "(merge-base) ";
+                spans.push(Span::styled(mark, Style::default().fg(lane)));
+                used += width(mark);
+            }
+            let (dec_spans, dec_w) = decoration_pills(
+                &m.decorations,
+                lane,
+                None,
+                false,
+                &state.bundle.branches,
                 bg,
-                m.decorations.contains("HEAD"),
-                is_boundary,
-                side_col,
+                w.saturating_sub(used + 12),
+            );
+            spans.extend(dec_spans);
+            used += dec_w;
+            let age = compact_rel_age(&m.rel_date);
+            let room = w.saturating_sub(used + width(&age) + 2);
+            let subject = truncate_end(&m.subject, room).into_owned();
+            let gap = room.saturating_sub(width(&subject)) + 1;
+            spans.push(Span::styled(
+                subject,
+                Style::default().fg(if m.is_merge_base {
+                    theme::text_muted()
+                } else {
+                    theme::text_primary()
+                }),
             ));
-            let mut used = 1 + width(&m.graph_prefix);
-            if let Some(sha) = &m.sha {
+            if room > 4 {
                 spans.push(Span::styled(
-                    format!("{sha} "),
-                    Style::default()
-                        .fg(if is_boundary {
-                            theme::accent_yellow()
-                        } else {
-                            side_col.unwrap_or(theme::accent_yellow())
-                        })
-                        .add_modifier(Modifier::BOLD),
+                    format!("{}{age}", " ".repeat(gap)),
+                    Style::default().fg(theme::accent_teal()),
                 ));
-                used += width(sha) + 1;
-                if is_boundary {
-                    let mb = "(merge-base) ";
-                    spans.push(Span::styled(
-                        mb,
-                        Style::default()
-                            .fg(theme::accent_yellow())
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                    used += width(mb);
-                } else if !m.decorations.is_empty() {
-                    let (dec_spans, dec_w) = decoration_pills(
-                        &m.decorations,
-                        None,
-                        false,
-                        &state.bundle.branches,
-                        bg,
-                        w.saturating_sub(used + 12),
-                    );
-                    spans.extend(dec_spans);
-                    used += dec_w;
-                }
-                let age = compact_rel_age(&m.rel_date);
-                let age_w = if age.is_empty() { 0 } else { width(&age) + 2 };
-                let room = w.saturating_sub(used + age_w);
-                spans.push(Span::styled(
-                    truncate_end(&m.subject, room).into_owned(),
-                    Style::default().fg(if is_boundary {
-                        theme::text_muted()
-                    } else {
-                        theme::text_primary()
-                    }),
-                ));
-                if !age.is_empty() && room > 4 {
-                    spans.push(Span::styled(
-                        format!("  {age}"),
-                        Style::default().fg(theme::accent_teal()),
-                    ));
-                }
             }
             Line::from(spans)
         })
@@ -1149,7 +1280,12 @@ fn render_bottom_context_pane(frame: &mut Frame, area: Rect, state: &GitTowerSta
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_changed_files_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> usize {
+fn render_changed_files_table(
+    frame: &mut Frame,
+    area: Rect,
+    state: &GitTowerState,
+    scrolled: usize,
+) -> usize {
     let focused = state.focus == GitTowerFocus::Files;
     let d = &state.ref_diff;
     let title = if d.loading {
@@ -1157,9 +1293,12 @@ fn render_changed_files_table(frame: &mut Frame, area: Rect, state: &GitTowerSta
     } else if d.label.is_empty() {
         " Changed Files (Tab to focus • F diff) ".to_string()
     } else {
+        let what = match d.kind {
+            CompareKind::SinceFork => "What it adds".to_string(),
+            CompareKind::Commit | CompareKind::Versions => format!("Compare: {}", d.label),
+        };
         format!(
-            " Compare: {} ({} file{} — Tab/F diff) ",
-            d.label,
+            " {what} ({} file{} — Tab/F diff) ",
             d.files.len(),
             if d.files.len() == 1 { "" } else { "s" }
         )
@@ -1252,15 +1391,17 @@ fn render_changed_files_table(frame: &mut Frame, area: Rect, state: &GitTowerSta
     )
     .highlight_symbol(if focused { "▸ " } else { "· " });
 
-    let mut ts = TableState::default();
-    ts.select(Some(
-        state.file_selected.min(d.files.len().saturating_sub(1)),
-    ));
-    frame.render_stateful_widget(table, area, &mut ts);
-    ts.offset()
+    let (selected, rows) = (state.file_selected, d.files.len());
+    let selected = selected.min(rows.saturating_sub(1));
+    render_scrolled_table(frame, area, table, selected, rows, Some(scrolled), false)
 }
 
-fn render_dirty_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> usize {
+fn render_dirty_table(
+    frame: &mut Frame,
+    area: Rect,
+    state: &GitTowerState,
+    scrolled: Option<usize>,
+) -> usize {
     let block = theme::panel(true)
         .title(" Working Tree — AI Review (Enter/F: diff HEAD • e: edit • s: stage • u: revert • p: show in Files) ");
 
@@ -1352,13 +1493,68 @@ fn render_dirty_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> u
     )
     .highlight_symbol("▸ ");
 
-    let mut ts = TableState::default();
-    ts.select(Some(state.selected.min(vis.len().saturating_sub(1))));
-    frame.render_stateful_widget(table, area, &mut ts);
-    ts.offset()
+    let selected = state.selected.min(vis.len().saturating_sub(1));
+    render_scrolled_table(frame, area, table, selected, vis.len(), scrolled, true)
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &GitTowerState) {
     let keys = window_keys::git(state).line(None, area.width);
     frame.render_widget(Paragraph::new(keys), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_scrolls_only_as_much_as_needed() {
+        for (previous, selected, expected, why) in [
+            (Some(20), 25, 20, "already on the screen"),
+            (Some(20), 20, 20, "the first one"),
+            (Some(20), 29, 20, "the last one"),
+            (Some(20), 30, 21, "one below"),
+            (Some(20), 19, 19, "one above"),
+            (Some(20), 60, 55, "far below"),
+            (Some(60), 20, 15, "far above"),
+            (Some(20), 99, 90, "the end"),
+            (Some(60), 0, 0, "the start"),
+            (Some(95), 95, 90, "the list became shorter"),
+            (None, 5, 0, "another list, already on the screen"),
+            (None, 12, 7, "another list"),
+        ] {
+            assert_eq!(first_row(previous, selected, 100, 10), expected, "{why}");
+        }
+        assert_eq!(first_row(Some(3), 2, 4, 10), 0, "everything fits");
+        for selected in 0..4 {
+            assert_eq!(
+                first_row(Some(9), selected, 4, 0),
+                selected,
+                "no room at all"
+            );
+        }
+        assert_eq!(first_row(None, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn a_commit_stays_visible_when_its_lane_does_not_fit() {
+        let color = LaneColor::Main;
+        let row = |cells: &str| LaneRow {
+            cells: cells.chars().map(|c| (c, color)).collect(),
+            dot: cells.chars().position(|c| c == '●').unwrap(),
+            color,
+            branch: None,
+            merged_into: None,
+        };
+        let drawn = |cells: &str, is_head, max_width| {
+            let (spans, used) =
+                lane_spans(&row(cells), lane_color, Color::Reset, is_head, max_width);
+            let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+            assert_eq!(width(&text), used, "{text}");
+            text
+        };
+        assert_eq!(drawn("│ ●─╯", false, 6), "│ ●─╯ ");
+        assert_eq!(drawn("│ ●─╯", true, 6), "│ ◉─╯ ");
+        assert_eq!(drawn("● │ │ │ │", false, 6), "● │ │… ");
+        assert_eq!(drawn("│ │ │ │ ●", false, 6), "│ │ │● ");
+    }
 }

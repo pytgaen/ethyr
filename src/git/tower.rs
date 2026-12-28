@@ -2,30 +2,14 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitGraphEntry {
-    pub graph_prefix: String,
-    pub sha: Option<String>,
+    pub sha: String,
+    pub lanes: LaneRow,
+    pub is_merge: bool,
     pub decorations: String,
     pub subject: String,
     pub rel_date: String,
     pub author: String,
     pub worktree_hint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitBranchInfo {
-    pub name: String,
-    pub is_current: bool,
-    pub is_remote: bool,
-    pub sha: String,
-    pub upstream: String,
-    pub track: String,
-    pub ahead_head: usize,
-    pub behind_head: usize,
-    pub tree_prefix: String,
-    pub rel_date: String,
-    pub subject: String,
-    pub merged_into_head: bool,
-    pub worktree_path: Option<String>,
 }
 
 /// Convert verbose Git relative dates (`"28 minutes ago"`, `"4 days ago"`) into compact
@@ -69,6 +53,8 @@ pub struct GitTagInfo {
     pub full_ref: String,
     pub is_checkpoint: bool,
     pub sha: String,
+    /// The commit it names, or the one a checkpoint was made on.
+    pub commit: String,
     pub date: String,
     pub subject: String,
 }
@@ -103,19 +89,42 @@ pub struct GitCommitMeta {
     pub body: Vec<String>,
 }
 
+/// A commit of a comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitMiniGraphLine {
-    pub graph_prefix: String,
-    pub sha: Option<String>,
-    pub side: char, // '<' left/HEAD, '>' right/target, '-' boundary merge-base, ' ' connector
+    pub lanes: LaneRow,
+    pub sha: String,
+    /// Where both sides separated.
+    pub is_merge_base: bool,
     pub decorations: String,
     pub subject: String,
     pub rel_date: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompareKind {
+    /// A single commit with the one before.
+    #[default]
+    Commit,
+    /// Two versions with each other.
+    Versions,
+    /// What the right side did since it left the left one.
+    SinceFork,
+}
+
+/// What the bottom of the Git window compares.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RefComparison {
+    pub left: String,
+    pub right: String,
+    pub label: String,
+    pub kind: CompareKind,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GitRefDiffSummary {
     pub label: String,
+    pub kind: CompareKind,
     pub left_ref: String,
     pub right_ref: String,
     pub files: Vec<GitRefFileChange>,
@@ -128,13 +137,209 @@ pub struct GitRefDiffSummary {
 #[derive(Debug, Clone, Default)]
 pub struct GitTowerBundle {
     pub graph: Vec<GitGraphEntry>,
+    /// Whether the graph goes on after the commits that were read.
+    pub has_older: bool,
     pub branches: Vec<GitBranchInfo>,
+    /// `None` without any remote branch, `Some(None)` with several remotes.
+    pub remote_name: Option<Option<String>>,
     pub tags: Vec<GitTagInfo>,
     pub worktrees: Vec<GitWorktreeInfo>,
+    log: CommitLog,
 }
 
-pub(super) fn build_tower_script(all_branches: bool) -> String {
-    let graph_scope = if all_branches { "--all" } else { "HEAD" };
+/// What the lanes of the graph are computed from.
+#[derive(Debug, Clone, Default)]
+struct CommitLog {
+    commits: Vec<LogCommit>,
+    tips: Vec<BranchTip>,
+    default_branch: Option<String>,
+}
+
+impl CommitLog {
+    /// Adds what the graph tells: subjects, and commits older than the history that was read.
+    /// `false` when there are newer ones: the repository has changed.
+    fn learn(&mut self, lines: &[GraphLine]) -> bool {
+        let mut known: HashMap<&str, &mut String> = HashMap::new();
+        let mut unknown = Vec::new();
+        for commit in &mut self.commits {
+            known.insert(&commit.sha, &mut commit.subject);
+        }
+        for line in lines {
+            match known.get_mut(line.sha) {
+                Some(subject) => **subject = line.subject.to_string(),
+                None => unknown.push(line.commit()),
+            }
+        }
+        let is_known = |sha: &String| known.contains_key(sha.as_str());
+        let only_older = !unknown.iter().any(|new| new.parents.iter().any(is_known));
+        self.commits.extend(unknown);
+        only_older
+    }
+
+    fn history(&self) -> History {
+        History::new(&self.commits, &self.tips, self.default_branch.as_deref())
+    }
+}
+
+/// Both may be abbreviated, and not to the same length.
+pub fn same_commit(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a))
+}
+
+impl GitTowerBundle {
+    /// Shows what [`fetch_more_commits`] read. `false` when the repository has changed: branches
+    /// have to be read again too.
+    pub fn show_more(&mut self, raw: &str, asked: &MoreCommits) -> bool {
+        let lines: Vec<GraphLine> = raw.lines().filter_map(GraphLine::parse).collect();
+        if lines.is_empty() || !self.log.learn(&lines) {
+            return false;
+        }
+        self.draw_graph(&lines);
+        // Reading stops at the wanted commit, which is seldom the last one.
+        self.has_older = lines.len() == asked.count
+            || (asked.until.as_ref())
+                .is_some_and(|until| lines.last().is_some_and(|l| same_commit(l.sha, until)));
+        true
+    }
+
+    fn draw_graph(&mut self, lines: &[GraphLine]) {
+        let lanes = self.log.history().draw(lines.iter().map(|line| line.sha));
+        self.graph = lines
+            .iter()
+            .zip(lanes)
+            .map(|(line, lanes)| line.entry(lanes, &self.worktrees))
+            .collect();
+        self.color_branches();
+    }
+
+    /// Branches have the same colour in their tab and in the graph.
+    fn color_branches(&mut self) {
+        let rows: HashMap<&str, &LaneRow> = self
+            .graph
+            .iter()
+            .map(|entry| (entry.sha.as_str(), &entry.lanes))
+            .collect();
+        for branch in &mut self.branches {
+            if let Some(lane) = rows.get(branch.sha.as_str())
+                && lane.branch.as_ref() == Some(&branch.name)
+            {
+                branch.color = lane.color;
+            }
+        }
+    }
+}
+
+/// A longer graph. It is read again from the start: its order depends on what was committed
+/// meanwhile, so that nothing tells where to go on from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoreCommits {
+    pub all_branches: bool,
+    pub count: usize,
+    /// Stop at this commit.
+    pub until: Option<String>,
+}
+
+/// The commits the graph starts with, and those that tell where branches come from.
+pub const GRAPH_COMMITS: usize = 100;
+pub const MAX_GRAPH_COMMITS: usize = 100_000;
+/// Enough for most branches. Older ones take a second, longer read.
+const TOPOLOGY_COMMITS: usize = 3000;
+const LONG_TOPOLOGY_COMMITS: usize = 50_000;
+const TOPOLOGY_SECTION: &str = "---TOPOLOGY---\n";
+const AFTER_TOPOLOGY: &str = "---CHECKPOINTS---\n";
+const GRAPH_FORMAT: &str = "--format=%h%x1f%p%x1f%D%x1f%s%x1f%cd%x1f%an";
+/// Stashes and checkpoints are left out: each one is made of several commits.
+const EVERY_BRANCH: [&str; 4] = [
+    "--exclude=refs/stash",
+    "--exclude=refs/ethyr/*",
+    "--exclude=refs/notes/*",
+    "--all",
+];
+const CHECKPOINT_FORMAT: &str = "--format=%(refname)%09%(refname:lstrip=3)%09%(objectname:short)%09%(committerdate:relative)%09%(parent)%09%(contents:subject)";
+const TAG_FORMAT: &str = "--format=%(refname:short)%09%(objectname:short)%09%(creatordate:short)%09%(*objectname:short)%09%(contents:subject)";
+
+fn graph_args(all_branches: bool, count: usize) -> Vec<String> {
+    let mut args = vec!["log", "--topo-order"];
+    if all_branches {
+        args.extend(EVERY_BRANCH);
+    } else {
+        args.push("HEAD");
+    }
+    args.extend(["--decorate=short", "--date=relative", GRAPH_FORMAT]);
+    let mut args: Vec<String> = args.into_iter().map(ToString::to_string).collect();
+    args.extend([format!("--max-count={count}"), "--".to_string()]);
+    args
+}
+
+fn topology_args(count: usize) -> Vec<String> {
+    let mut args = vec!["log", "--topo-order"];
+    args.extend(EVERY_BRANCH);
+    args.push("--format=%h %p");
+    let mut args: Vec<String> = args.into_iter().map(ToString::to_string).collect();
+    args.extend([format!("--max-count={count}"), "--".to_string()]);
+    args
+}
+
+fn git_command_line(args: &[String]) -> String {
+    let args: Vec<String> = args.iter().map(|arg| sh_quote(arg)).collect();
+    format!("git {}", args.join(" "))
+}
+
+pub(super) fn build_more_commits_script(asked: &MoreCommits) -> String {
+    let log = git_command_line(&graph_args(asked.all_branches, asked.count));
+    match &asked.until {
+        None => log,
+        Some(until) => format!(
+            "until=$(git rev-parse --short --verify {}) || exit 1\n{log} | sed \"/^$until/q\"",
+            sh_quote(&format!("{until}^{{commit}}"))
+        ),
+    }
+}
+
+/// For [`GitTowerBundle::show_more`].
+pub async fn fetch_more_commits(target: &GitTarget, asked: &MoreCommits) -> Result<String, String> {
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    if let Some(until) = &asked.until {
+        validate_git_ref(until)?;
+    }
+    if target.is_remote() {
+        let script = build_more_commits_script(asked);
+        return run_shell_in_target_capped(
+            target,
+            GitMode::ReadOnly,
+            &script,
+            GIT_TIMEOUT_SECS,
+            MAX_BYTES,
+        )
+        .await;
+    }
+    let run = async |args: &[&str]| {
+        run_git_args_capped(target, GitMode::ReadOnly, args, GIT_TIMEOUT_SECS, MAX_BYTES).await
+    };
+    let args = graph_args(asked.all_branches, asked.count);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Some(until) = &asked.until else {
+        return run(&args).await;
+    };
+    let until = format!("{until}^{{commit}}");
+    let until = run(&["rev-parse", "--short", "--verify", &until]).await?;
+    let mut raw = run(&args).await?;
+    let line = raw
+        .split_inclusive('\n')
+        .scan(0, |end, line| {
+            *end += line.len();
+            Some((*end, line))
+        })
+        .find(|(_, line)| line.starts_with(until.trim()));
+    if let Some((end, _)) = line {
+        raw.truncate(end);
+    }
+    Ok(raw)
+}
+
+pub(super) fn build_tower_script(all_branches: bool, commits: usize, topology: usize) -> String {
+    let graph = git_command_line(&graph_args(all_branches, commits));
+    let topology = git_command_line(&topology_args(topology));
     let repo_commands_fn = repo_commands_fn();
     format!(
         r#"{repo_commands_fn}
@@ -154,28 +359,25 @@ done
 printf -- '---MERGED---\n'
 git branch --merged HEAD --format='%(refname:short)' 2>/dev/null || true
 printf -- '---BRANCHES---\n'
-git for-each-ref --sort=-committerdate --format='%(HEAD)%09%(refname)%09%(refname:short)%09%(objectname:short)%09%(upstream:short)%09%(upstream:trackshort)%09%(committerdate:relative)%09%(contents:subject)' refs/heads refs/remotes 2>/dev/null | head -n 120
-printf -- '---BRANCH_DIV---\n'
-git for-each-ref --sort=-committerdate --format='%(refname:short)' refs/heads refs/remotes 2>/dev/null | head -n 60 | while IFS= read -r br; do
-  case "$br" in */HEAD|"") continue ;; esac
-  ab=$(git rev-list --left-right --count "HEAD...$br" 2>/dev/null || true)
-  if [ -n "$ab" ]; then
-    printf '%s\t%s\n' "$br" "$ab"
-  fi
-done
-printf -- '---BRANCH_TOPO---\n'
-git log --all --simplify-by-decoration --decorate=short -n 120 --format='%h%x1f%p%x1f%D' 2>/dev/null || true
+git for-each-ref --sort=-committerdate '{BRANCH_FORMAT}' refs/heads refs/remotes 2>/dev/null | head -n 120
+printf -- '---TOPOLOGY---\n'
+{topology} 2>/dev/null || true
 printf -- '---CHECKPOINTS---\n'
-git for-each-ref --sort=-committerdate --format='%(refname)%09%(refname:lstrip=3)%09%(objectname:short)%09%(committerdate:relative)%09%(contents:subject)' refs/ethyr/checkpoints 2>/dev/null | head -n 40
+git for-each-ref --sort=-committerdate '{CHECKPOINT_FORMAT}' refs/ethyr/checkpoints 2>/dev/null | head -n 40
 printf -- '---TAGS---\n'
-git for-each-ref --sort=-creatordate --format='%(refname:short)%09%(objectname:short)%09%(creatordate:short)%09%(contents:subject)' refs/tags 2>/dev/null | head -n 80
+git for-each-ref --sort=-creatordate '{TAG_FORMAT}' refs/tags 2>/dev/null | head -n 80
 printf -- '---GRAPH---\n'
-git log --graph {graph_scope} --decorate=short --date=relative -n 100 --format='%x1f%h%x1f%D%x1f%s%x1f%cd%x1f%an' 2>/dev/null || true
+{graph} 2>/dev/null || true
 "#
     )
 }
 
-async fn fetch_local_tower_bundle_raw(dir: &Path, all_branches: bool) -> Result<String, String> {
+async fn fetch_local_tower_bundle_raw(
+    dir: &Path,
+    all_branches: bool,
+    commits: usize,
+    topology: usize,
+) -> Result<String, String> {
     let root = run_local_git_opt(dir, &["rev-parse", "--show-toplevel"])
         .await
         .map(|s| s.trim().to_string())
@@ -230,7 +432,7 @@ async fn fetch_local_tower_bundle_raw(dir: &Path, all_branches: bool) -> Result<
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(HEAD)%09%(refname)%09%(refname:short)%09%(objectname:short)%09%(upstream:short)%09%(upstream:trackshort)%09%(committerdate:relative)%09%(contents:subject)",
+            BRANCH_FORMAT,
             "refs/heads",
             "refs/remotes",
         ],
@@ -242,65 +444,20 @@ async fn fetch_local_tower_bundle_raw(dir: &Path, all_branches: bool) -> Result<
             out.push('\n');
         }
     }
-
-    out.push_str("---BRANCH_DIV---\n");
-    if let Some(br_names) = run_local_git_opt(
-        dir,
-        &[
-            "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(refname:short)",
-            "refs/heads",
-            "refs/remotes",
-        ],
-    )
-    .await
-    {
-        for br in br_names.lines().take(60) {
-            let br = br.trim();
-            if br.is_empty() || br.ends_with("/HEAD") {
-                continue;
-            }
-            let range = format!("HEAD...{br}");
-            if let Some(ab) =
-                run_local_git_opt(dir, &["rev-list", "--left-right", "--count", &range])
-                    .await
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            {
-                out.push_str(&format!("{br}\t{ab}\n"));
-            }
-        }
+    out.push_str("---TOPOLOGY---\n");
+    let topology = topology_args(topology);
+    let topology: Vec<&str> = topology.iter().map(String::as_str).collect();
+    if let Some(topology) = run_local_git_opt(dir, &topology).await {
+        out.push_str(&topology);
+        out.push('\n');
     }
-
-    out.push_str("---BRANCH_TOPO---\n");
-    if let Some(topo) = run_local_git_opt(
-        dir,
-        &[
-            "log",
-            "--all",
-            "--simplify-by-decoration",
-            "--decorate=short",
-            "-n",
-            "120",
-            "--format=%h%x1f%p%x1f%D",
-        ],
-    )
-    .await
-    {
-        out.push_str(&topo);
-        if !topo.ends_with('\n') && !topo.is_empty() {
-            out.push('\n');
-        }
-    }
-
     out.push_str("---CHECKPOINTS---\n");
     if let Some(cps) = run_local_git_opt(
         dir,
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname)%09%(refname:lstrip=3)%09%(objectname:short)%09%(committerdate:relative)%09%(contents:subject)",
+            CHECKPOINT_FORMAT,
             "refs/ethyr/checkpoints",
         ],
     )
@@ -318,7 +475,7 @@ async fn fetch_local_tower_bundle_raw(dir: &Path, all_branches: bool) -> Result<
         &[
             "for-each-ref",
             "--sort=-creatordate",
-            "--format=%(refname:short)%09%(objectname:short)%09%(creatordate:short)%09%(contents:subject)",
+            TAG_FORMAT,
             "refs/tags",
         ],
     )
@@ -331,17 +488,8 @@ async fn fetch_local_tower_bundle_raw(dir: &Path, all_branches: bool) -> Result<
     }
 
     out.push_str("---GRAPH---\n");
-    let mut graph_args = vec!["log", "--graph"];
-    if all_branches {
-        graph_args.push("--all");
-    }
-    graph_args.extend([
-        "--decorate=short",
-        "--date=relative",
-        "-n",
-        "100",
-        "--format=%x1f%h%x1f%D%x1f%s%x1f%cd%x1f%an",
-    ]);
+    let graph_args = graph_args(all_branches, commits);
+    let graph_args: Vec<&str> = graph_args.iter().map(String::as_str).collect();
     if let Some(graph) = run_local_git_opt(dir, &graph_args).await {
         out.push_str(&graph);
     }
@@ -349,166 +497,78 @@ async fn fetch_local_tower_bundle_raw(dir: &Path, all_branches: bool) -> Result<
     Ok(out)
 }
 
+/// `commits` is how many the graph starts with.
 pub async fn fetch_tower_bundle(
     target: &GitTarget,
     all_branches: bool,
+    commits: usize,
 ) -> Result<GitTowerBundle, String> {
-    let raw = match target {
+    fetch_bundle_with(target, all_branches, commits, TOPOLOGY_COMMITS).await
+}
+
+pub(super) async fn fetch_bundle_with(
+    target: &GitTarget,
+    all_branches: bool,
+    commits: usize,
+    topology: usize,
+) -> Result<GitTowerBundle, String> {
+    let mut raw = match target {
         GitTarget::Local { dir } => {
-            fetch_local_tower_bundle_raw(Path::new(dir), all_branches).await?
+            fetch_local_tower_bundle_raw(Path::new(dir), all_branches, commits, topology).await?
         }
         GitTarget::Remote { .. } => {
-            let script = build_tower_script(all_branches);
+            let script = build_tower_script(all_branches, commits, topology);
             run_shell_in_target(target, GitMode::ReadOnly, &script, GIT_TIMEOUT_SECS).await?
         }
     };
-    Ok(parse_tower_bundle(&raw))
+    let mut bundle = parse_tower_bundle(&raw);
+    let is_unclear = |branch: &GitBranchInfo| {
+        branch.remote == RemoteState::DiffersSomehow
+            || (branch.parent.is_some() && branch.apart.is_none())
+    };
+    if bundle.log.commits.len() >= topology && bundle.branches.iter().any(is_unclear) {
+        // One longer read says everything, where each branch would take a walk through history.
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        let args = topology_args(LONG_TOPOLOGY_COMMITS);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let longer = run_git_args_capped(
+            target,
+            GitMode::ReadOnly,
+            &args,
+            GIT_TIMEOUT_SECS,
+            MAX_BYTES,
+        )
+        .await;
+        if let Ok(longer) = longer
+            && let Some(start) = raw.find(TOPOLOGY_SECTION)
+            && let Some(end) = raw.find(AFTER_TOPOLOGY)
+        {
+            raw.replace_range(start + TOPOLOGY_SECTION.len()..end, &longer);
+            bundle = parse_tower_bundle(&raw);
+        }
+    }
+    bundle.has_older = bundle.graph.len() == commits;
+    Ok(bundle)
+}
+
+#[cfg(test)]
+fn block_on<T>(work: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(work)
 }
 
 #[cfg(test)]
 pub fn fetch_local_tower_bundle_blocking(dir: &Path) -> Option<GitTowerBundle> {
-    let root = run_local_git_blocking_opt(dir, &["rev-parse", "--show-toplevel"])?
-        .trim()
-        .to_string();
-    if root.is_empty() {
-        return None;
-    }
-    let mut out = format!("ROOT\t{root}\n---WORKTREES---\n");
-    let wt_porcelain =
-        run_local_git_blocking_opt(dir, &["worktree", "list", "--porcelain"]).unwrap_or_default();
-    out.push_str(&wt_porcelain);
-    if !wt_porcelain.ends_with('\n') && !wt_porcelain.is_empty() {
-        out.push('\n');
-    }
-    out.push_str("---WT_DIRTY---\n");
-    for line in wt_porcelain.lines() {
-        if let Some(wt) = line.strip_prefix("worktree ") {
-            let wt_path = Path::new(wt.trim());
-            if wt_path.is_dir() {
-                let cnt = run_local_git_blocking_opt(wt_path, &["status", "--porcelain"])
-                    .map(|s| s.lines().filter(|l| !l.is_empty()).count())
-                    .unwrap_or(0);
-                out.push_str(&format!("{}\t{cnt}\n", wt.trim()));
-            }
-        }
-    }
-    out.push_str("---MERGED---\n");
-    if let Some(merged) = run_local_git_blocking_opt(
-        dir,
-        &["branch", "--merged", "HEAD", "--format=%(refname:short)"],
-    ) {
-        out.push_str(&merged);
-        if !merged.ends_with('\n') && !merged.is_empty() {
-            out.push('\n');
-        }
-    }
-    out.push_str("---BRANCHES---\n");
-    if let Some(branches) = run_local_git_blocking_opt(
-        dir,
-        &[
-            "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(HEAD)%09%(refname)%09%(refname:short)%09%(objectname:short)%09%(upstream:short)%09%(upstream:trackshort)%09%(committerdate:relative)%09%(contents:subject)",
-            "refs/heads",
-            "refs/remotes",
-        ],
-    ) {
-        for line in branches.lines().take(120) {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out.push_str("---BRANCH_DIV---\n");
-    if let Some(br_names) = run_local_git_blocking_opt(
-        dir,
-        &[
-            "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(refname:short)",
-            "refs/heads",
-            "refs/remotes",
-        ],
-    ) {
-        for br in br_names.lines().take(60) {
-            let br = br.trim();
-            if br.is_empty() || br.ends_with("/HEAD") {
-                continue;
-            }
-            let range = format!("HEAD...{br}");
-            if let Some(ab) =
-                run_local_git_blocking_opt(dir, &["rev-list", "--left-right", "--count", &range])
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            {
-                out.push_str(&format!("{br}\t{ab}\n"));
-            }
-        }
-    }
-    out.push_str("---BRANCH_TOPO---\n");
-    if let Some(topo) = run_local_git_blocking_opt(
-        dir,
-        &[
-            "log",
-            "--all",
-            "--simplify-by-decoration",
-            "--decorate=short",
-            "-n",
-            "120",
-            "--format=%h%x1f%p%x1f%D",
-        ],
-    ) {
-        out.push_str(&topo);
-        if !topo.ends_with('\n') && !topo.is_empty() {
-            out.push('\n');
-        }
-    }
-    out.push_str("---CHECKPOINTS---\n");
-    if let Some(cps) = run_local_git_blocking_opt(
-        dir,
-        &[
-            "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(refname)%09%(refname:lstrip=3)%09%(objectname:short)%09%(committerdate:relative)%09%(contents:subject)",
-            "refs/ethyr/checkpoints",
-        ],
-    ) {
-        for line in cps.lines().take(40) {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out.push_str("---TAGS---\n");
-    if let Some(tags) = run_local_git_blocking_opt(
-        dir,
-        &[
-            "for-each-ref",
-            "--sort=-creatordate",
-            "--format=%(refname:short)%09%(objectname:short)%09%(creatordate:short)%09%(contents:subject)",
-            "refs/tags",
-        ],
-    ) {
-        for line in tags.lines().take(80) {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out.push_str("---GRAPH---\n");
-    if let Some(graph) = run_local_git_blocking_opt(
-        dir,
-        &[
-            "log",
-            "--graph",
-            "--all",
-            "--decorate=short",
-            "--date=relative",
-            "-n",
-            "100",
-            "--format=%x1f%h%x1f%D%x1f%s%x1f%cd%x1f%an",
-        ],
-    ) {
-        out.push_str(&graph);
-    }
-    Some(parse_tower_bundle(&out))
+    let dir = dir.to_string_lossy().into_owned();
+    block_on(fetch_tower_bundle(
+        &GitTarget::Local { dir },
+        true,
+        GRAPH_COMMITS,
+    ))
+    .ok()
 }
 
 pub fn parse_tower_bundle(raw: &str) -> GitTowerBundle {
@@ -518,8 +578,7 @@ pub fn parse_tower_bundle(raw: &str) -> GitTowerBundle {
         WtDirty,
         Merged,
         Branches,
-        BranchDiv,
-        BranchTopo,
+        Topology,
         Checkpoints,
         Tags,
         Graph,
@@ -530,7 +589,6 @@ pub fn parse_tower_bundle(raw: &str) -> GitTowerBundle {
     let mut wt_dirty_map: HashMap<String, usize> = HashMap::new();
     let mut merged = std::collections::HashSet::<String>::new();
     let mut branch_lines: Vec<&str> = Vec::new();
-    let mut branch_div_map: HashMap<String, (usize, usize)> = HashMap::new();
     let mut topo_lines: Vec<&str> = Vec::new();
     let mut checkpoint_lines: Vec<&str> = Vec::new();
     let mut tag_lines: Vec<&str> = Vec::new();
@@ -542,8 +600,7 @@ pub fn parse_tower_bundle(raw: &str) -> GitTowerBundle {
             "---WT_DIRTY---" => sec = Sec::WtDirty,
             "---MERGED---" => sec = Sec::Merged,
             "---BRANCHES---" => sec = Sec::Branches,
-            "---BRANCH_DIV---" => sec = Sec::BranchDiv,
-            "---BRANCH_TOPO---" => sec = Sec::BranchTopo,
+            "---TOPOLOGY---" => sec = Sec::Topology,
             "---CHECKPOINTS---" => sec = Sec::Checkpoints,
             "---TAGS---" => sec = Sec::Tags,
             "---GRAPH---" => sec = Sec::Graph,
@@ -572,18 +629,7 @@ pub fn parse_tower_bundle(raw: &str) -> GitTowerBundle {
                         branch_lines.push(line);
                     }
                 }
-                Sec::BranchDiv => {
-                    let cols: Vec<&str> = line.split('\t').collect();
-                    if cols.len() >= 3
-                        && let (Ok(behind), Ok(ahead)) = (
-                            cols[1].trim().parse::<usize>(),
-                            cols[2].trim().parse::<usize>(),
-                        )
-                    {
-                        branch_div_map.insert(cols[0].trim().to_string(), (behind, ahead));
-                    }
-                }
-                Sec::BranchTopo => {
+                Sec::Topology => {
                     if !line.trim().is_empty() {
                         topo_lines.push(line);
                     }
@@ -614,66 +660,61 @@ pub fn parse_tower_bundle(raw: &str) -> GitTowerBundle {
             wt.dirty_count = Some(n);
         }
     }
-    let mut wt_by_branch: HashMap<String, String> = HashMap::new();
-    let mut wt_by_sha: HashMap<String, String> = HashMap::new();
-    for wt in &worktrees {
-        let short_dir = wt
-            .path
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or(&wt.path)
-            .to_string();
-        if !wt.branch.is_empty() && !wt.is_detached && !wt.is_bare {
-            wt_by_branch.insert(wt.branch.clone(), wt.path.clone());
-        }
-        if !wt.head_short.is_empty() && !wt.is_current {
-            wt_by_sha.insert(wt.head_short.clone(), short_dir);
-        }
-    }
+    let wt_by_branch: HashMap<String, String> = worktrees
+        .iter()
+        .filter(|wt| !wt.branch.is_empty() && !wt.is_detached && !wt.is_bare)
+        .map(|wt| (wt.branch.clone(), wt.path.clone()))
+        .collect();
 
-    let mut branches = Vec::new();
-    for line in branch_lines {
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 8 {
-            continue;
-        }
-        let full_ref = cols[1].trim();
-        let name = cols[2].trim().to_string();
-        if full_ref.ends_with("/HEAD") || name.is_empty() {
-            continue;
-        }
-        let is_current = cols[0].trim() == "*";
-        let is_remote = full_ref.starts_with("refs/remotes/");
-        let worktree_path = if is_remote {
-            None
-        } else {
-            wt_by_branch.get(&name).cloned()
-        };
-        let merged_into_head = !is_remote && !is_current && merged.contains(&name);
-        let (behind_head, ahead_head) = branch_div_map.get(&name).copied().unwrap_or((0, 0));
-        branches.push(GitBranchInfo {
-            name,
-            is_current,
-            is_remote,
-            sha: cols[3].trim().to_string(),
-            upstream: cols[4].trim().to_string(),
-            track: cols[5].trim().to_string(),
-            ahead_head,
-            behind_head,
-            tree_prefix: String::new(),
-            rel_date: cols[6].trim().to_string(),
-            subject: cols[7].trim().to_string(),
-            merged_into_head,
-            worktree_path,
-        });
-    }
-    branches = arrange_branches_as_tree(branches, &topo_lines);
+    let graph_lines: Vec<GraphLine> = graph_lines
+        .into_iter()
+        .filter_map(GraphLine::parse)
+        .collect();
+    let (refs, default_branch) = parse_branch_refs(&branch_lines);
+    // Two branches on the same commit: it belongs to the published one. The current branch does not
+    // matter, or the tree would change with it.
+    let mut tips: Vec<BranchTip> = refs.iter().map(|branch| branch.tip.clone()).collect();
+    let published = |tip: &BranchTip| {
+        refs.iter()
+            .any(|other| other.tip.is_remote && other.tip.short_name() == tip.name)
+    };
+    tips.sort_by_cached_key(|tip| (!published(tip), tip.name.clone()));
+    let mut log = CommitLog {
+        commits: topo_lines
+            .iter()
+            .filter_map(|line| {
+                let mut shas = line.split_whitespace().map(ToString::to_string);
+                Some(LogCommit {
+                    sha: shas.next()?,
+                    parents: shas.collect(),
+                    subject: String::new(),
+                })
+            })
+            .collect(),
+        tips,
+        default_branch: default_branch.map(ToString::to_string),
+    };
+    log.learn(&graph_lines);
+    let history = log.history();
+    let mut branches = describe_branches(&refs, &history, &merged, &wt_by_branch);
+    arrange_as_tree(&mut branches);
+    let mut remotes: Vec<&str> = refs
+        .iter()
+        .filter(|branch| branch.tip.is_remote)
+        .filter_map(|branch| Some(branch.tip.name.split_once('/')?.0))
+        .collect();
+    remotes.sort_unstable();
+    remotes.dedup();
+    let remote_name = match remotes[..] {
+        [] => None,
+        [only] => Some(Some(only.to_string())),
+        _ => Some(None),
+    };
 
     let mut tags = Vec::new();
     for line in checkpoint_lines {
         let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 5 {
+        if cols.len() < 6 {
             continue;
         }
         let full_ref = cols[0].trim().to_string();
@@ -686,88 +727,108 @@ pub fn parse_tower_bundle(raw: &str) -> GitTowerBundle {
             full_ref,
             is_checkpoint: true,
             sha: cols[2].trim().to_string(),
+            commit: cols[4].split(' ').next().unwrap_or("").to_string(),
             date: cols[3].trim().to_string(),
-            subject: cols[4].trim().to_string(),
+            subject: cols[5].trim().to_string(),
         });
     }
     for line in tag_lines {
         let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 4 {
+        if cols.len() < 5 {
             continue;
         }
         let name = cols[0].trim().to_string();
         if name.is_empty() {
             continue;
         }
+        // An annotated tag is an object of its own.
+        let commit = [cols[3], cols[1]].map(str::trim);
+        let commit = commit.into_iter().find(|sha| !sha.is_empty());
         tags.push(GitTagInfo {
             full_ref: format!("refs/tags/{name}"),
             name,
             is_checkpoint: false,
             sha: cols[1].trim().to_string(),
+            commit: commit.unwrap_or("").to_string(),
             date: cols[2].trim().to_string(),
-            subject: cols[3].trim().to_string(),
+            subject: cols[4].trim().to_string(),
         });
     }
 
-    let mut graph = Vec::new();
-    for line in graph_lines {
-        if let Some((prefix, rest)) = line.split_once('\x1f') {
-            let parts: Vec<&str> = rest.split('\x1f').collect();
-            let sha = parts.first().copied().unwrap_or("").trim().to_string();
-            let decorations = parts.get(1).copied().unwrap_or("").trim().to_string();
-            let subject = parts.get(2).copied().unwrap_or("").trim().to_string();
-            let rel_date = parts.get(3).copied().unwrap_or("").trim().to_string();
-            let author = parts.get(4).copied().unwrap_or("").trim().to_string();
-            let worktree_hint = wt_by_sha.get(&sha).cloned().or_else(|| {
-                // Also match any non-current worktree whose branch appears in decorations
-                worktrees.iter().find_map(|wt| {
-                    if !wt.is_current
-                        && !wt.is_detached
-                        && !wt.branch.is_empty()
-                        && decorations
-                            .split(',')
-                            .any(|d| d.trim() == wt.branch.as_str())
-                    {
-                        Some(
-                            wt.path
-                                .trim_end_matches('/')
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or(&wt.path)
-                                .to_string(),
-                        )
-                    } else {
-                        None
-                    }
-                })
-            });
-            graph.push(GitGraphEntry {
-                graph_prefix: prefix.to_string(),
-                sha: if sha.is_empty() { None } else { Some(sha) },
-                decorations,
-                subject,
-                rel_date,
-                author,
-                worktree_hint,
-            });
-        } else {
-            graph.push(GitGraphEntry {
-                graph_prefix: line.to_string(),
-                sha: None,
-                decorations: String::new(),
-                subject: String::new(),
-                rel_date: String::new(),
-                author: String::new(),
-                worktree_hint: None,
-            });
+    let mut bundle = GitTowerBundle {
+        graph: Vec::new(),
+        has_older: false,
+        branches,
+        remote_name,
+        tags,
+        worktrees,
+        log,
+    };
+    bundle.draw_graph(&graph_lines);
+    bundle
+}
+
+struct GraphLine<'a> {
+    sha: &'a str,
+    parents: &'a str,
+    decorations: &'a str,
+    subject: &'a str,
+    rel_date: &'a str,
+    author: &'a str,
+}
+
+impl<'a> GraphLine<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let mut parts = line.split('\x1f').map(str::trim);
+        let sha = parts.next().filter(|sha| !sha.is_empty())?;
+        let mut next = || parts.next().unwrap_or("");
+        Some(Self {
+            sha,
+            parents: next(),
+            decorations: next(),
+            subject: next(),
+            rel_date: next(),
+            author: next(),
+        })
+    }
+
+    fn commit(&self) -> LogCommit {
+        LogCommit {
+            sha: self.sha.to_string(),
+            parents: self
+                .parents
+                .split_whitespace()
+                .map(ToString::to_string)
+                .collect(),
+            subject: self.subject.to_string(),
         }
     }
 
-    GitTowerBundle {
-        graph,
-        branches,
-        tags,
-        worktrees,
+    fn entry(&self, lanes: LaneRow, worktrees: &[GitWorktreeInfo]) -> GitGraphEntry {
+        // A worktree on this commit, or on a branch of this commit.
+        let elsewhere = || worktrees.iter().filter(|wt| !wt.is_current);
+        let worktree = elsewhere()
+            .find(|wt| same_commit(&wt.head_short, self.sha))
+            .or_else(|| {
+                elsewhere().find(|wt| {
+                    !wt.is_detached
+                        && !wt.branch.is_empty()
+                        && self.decorations.split(',').any(|d| d.trim() == wt.branch)
+                })
+            });
+        GitGraphEntry {
+            sha: self.sha.to_string(),
+            lanes,
+            is_merge: self.parents.split_whitespace().count() > 1,
+            decorations: self.decorations.to_string(),
+            subject: self.subject.to_string(),
+            rel_date: self.rel_date.to_string(),
+            author: self.author.to_string(),
+            worktree_hint: worktree.map(|wt| {
+                let dir = wt.path.trim_end_matches('/');
+                dir.rsplit('/').next().unwrap_or(dir).to_string()
+            }),
+        }
     }
 }
 
@@ -854,176 +915,38 @@ fn parse_worktrees(lines: &[&str], current_root: &str) -> Vec<GitWorktreeInfo> {
     out
 }
 
-/// Build a clean parent-child visual tree of local branches using Git's simplified decoration
-/// graph (`git log --all --simplify-by-decoration`), then append remote branches neatly below.
-fn arrange_branches_as_tree(
-    branches: Vec<GitBranchInfo>,
-    topo_lines: &[&str],
-) -> Vec<GitBranchInfo> {
-    let mut locals: Vec<GitBranchInfo> = Vec::new();
-    let mut remotes: Vec<GitBranchInfo> = Vec::new();
-    for b in branches {
-        if b.is_remote {
-            remotes.push(b);
-        } else {
-            locals.push(b);
-        }
-    }
-    if locals.is_empty() {
-        return remotes;
-    }
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const COMMIT_FORMAT: &str = "--format=%h%x1f%an%x1f%cd%x1f%D%x1f%s%n%b";
+const MINI_GRAPH_FORMAT: &str = "--format=%h%x1f%p%x1f%m%x1f%D%x1f%s%x1f%cd";
+const MINI_GRAPH_COMMITS: &str = "18";
 
-    // Parse simplified commit DAG: sha -> parent shas, plus sha -> local branch names on that commit.
-    let mut parents_of: HashMap<String, Vec<String>> = HashMap::new();
-    let mut branches_at_sha: HashMap<String, Vec<String>> = HashMap::new();
-    let local_names: std::collections::HashSet<&str> =
-        locals.iter().map(|b| b.name.as_str()).collect();
-    for line in topo_lines {
-        let parts: Vec<&str> = line.split('\x1f').collect();
-        if parts.len() < 3 {
-            continue;
+pub(super) fn build_ref_changes_script(what: &RefComparison) -> String {
+    let find_fork = match what.kind {
+        CompareKind::SinceFork => {
+            r#"
+fork=$(git merge-base "$left" "$right" 2>/dev/null) && left=$(git rev-parse --short "$fork")"#
         }
-        let sha = parts[0].trim().to_string();
-        let ps: Vec<String> = parts[1]
-            .split_whitespace()
-            .map(ToString::to_string)
-            .collect();
-        parents_of.insert(sha.clone(), ps);
-        for tok in parts[2].split(',') {
-            let t = tok.trim();
-            let name = t.strip_prefix("HEAD -> ").unwrap_or(t).trim();
-            if local_names.contains(name) {
-                branches_at_sha
-                    .entry(sha.clone())
-                    .or_default()
-                    .push(name.to_string());
-            }
-        }
-    }
-
-    // Choose the root branch: prefer current branch, else first local branch.
-    let root_idx = locals.iter().position(|b| b.is_current).unwrap_or(0);
-    let root_name = locals[root_idx].name.clone();
-    let name_to_idx: HashMap<String, usize> = locals
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.name.clone(), i))
-        .collect();
-
-    // For every non-root local branch, BFS its ancestors in the simplified DAG to find the closest
-    // local branch it was branched from (falling back to root_idx).
-    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (idx, b) in locals.iter().enumerate() {
-        if idx == root_idx {
-            continue;
-        }
-        let mut parent_idx = root_idx;
-        let mut visited = std::collections::HashSet::new();
-        let mut queue = std::collections::VecDeque::new();
-        if let Some(ps) = parents_of.get(&b.sha) {
-            for p in ps {
-                queue.push_back(p.clone());
-            }
-        }
-        'bfs: while let Some(sha) = queue.pop_front() {
-            if !visited.insert(sha.clone()) {
-                continue;
-            }
-            if let Some(at_sha) = branches_at_sha.get(&sha) {
-                // Prefer a non-root local branch if found strictly closer than root, else root.
-                if let Some(found) = at_sha
-                    .iter()
-                    .find(|n| *n != &b.name && *n != &root_name)
-                    .or_else(|| at_sha.iter().find(|n| *n != &b.name))
-                    && let Some(&p_i) = name_to_idx.get(found)
-                {
-                    parent_idx = p_i;
-                    break 'bfs;
-                }
-            }
-            if let Some(ps) = parents_of.get(&sha) {
-                for p in ps {
-                    queue.push_back(p.clone());
-                }
-            }
-        }
-        children.entry(parent_idx).or_default().push(idx);
-    }
-
-    // DFS emit tree with crisp Unicode box connectors (`├─ `, `└─ `, `│  `).
-    struct TreeEmitter<'a> {
-        locals: &'a [GitBranchInfo],
-        children: &'a HashMap<usize, Vec<usize>>,
-        emitted: Vec<bool>,
-        ordered: Vec<GitBranchInfo>,
-    }
-
-    impl TreeEmitter<'_> {
-        fn emit(&mut self, idx: usize, prefix: &str, is_root: bool, is_last: bool) {
-            if self.emitted[idx] {
-                return;
-            }
-            self.emitted[idx] = true;
-            let mut item = self.locals[idx].clone();
-            item.tree_prefix = if is_root {
-                String::new()
-            } else if is_last {
-                format!("{prefix}└─ ")
-            } else {
-                format!("{prefix}├─ ")
-            };
-            self.ordered.push(item);
-
-            if let Some(kids) = self.children.get(&idx) {
-                let next_prefix = if is_root {
-                    String::new()
-                } else if is_last {
-                    format!("{prefix}   ")
-                } else {
-                    format!("{prefix}│  ")
-                };
-                let valid_kids: Vec<usize> =
-                    kids.iter().copied().filter(|&k| !self.emitted[k]).collect();
-                for (pos, &kid) in valid_kids.iter().enumerate() {
-                    self.emit(kid, &next_prefix, false, pos + 1 == valid_kids.len());
-                }
-            }
-        }
-    }
-
-    let mut emitter = TreeEmitter {
-        locals: &locals,
-        children: &children,
-        emitted: vec![false; locals.len()],
-        ordered: Vec::with_capacity(locals.len() + remotes.len()),
+        CompareKind::Commit | CompareKind::Versions => "",
     };
-    emitter.emit(root_idx, "", true, true);
-    let mut ordered = emitter.ordered;
-    let emitted = emitter.emitted;
-    // Catch any cyclic/orphan local branch so none is ever dropped.
-    for (idx, item) in locals.into_iter().enumerate() {
-        if !emitted[idx] {
-            ordered.push(item);
-        }
-    }
-    ordered.extend(remotes);
-    ordered
-}
-
-fn build_ref_changes_script(left_ref: &str, right_ref: &str, is_single_commit: bool) -> String {
-    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-    let extra = if is_single_commit {
-        r#"
+    let dots = match what.kind {
+        CompareKind::SinceFork => "..",
+        CompareKind::Commit | CompareKind::Versions => "...",
+    };
+    let extra = match what.kind {
+        CompareKind::Commit => format!(
+            r#"
 printf -- '---COMMIT_META---\n'
-git show -s --date=relative --format='%h%x1f%an%x1f%cd%x1f%D%x1f%s%n%b' "$right" -- 2>/dev/null || true
+git log -1 --date=relative '{COMMIT_FORMAT}' "$right" -- 2>/dev/null || true
 "#
-    } else {
-        r#"
+        ),
+        CompareKind::Versions | CompareKind::SinceFork => format!(
+            r#"
 printf -- '---MINIGRAPH---\n'
-if [ "$left" != "4b825dc642cb6eb9a060e54bf8d69288fbee4904" ]; then
-  git log --graph --decorate=short --date=relative --left-right --boundary -n 18 --format='%x1f%h%x1f%m%x1f%D%x1f%s%x1f%cd' "$left...$right" -- 2>/dev/null || true
+if [ "$from" != "{EMPTY_TREE}" ]; then
+  git log --topo-order --decorate=short --date=relative --boundary -n {MINI_GRAPH_COMMITS} '{MINI_GRAPH_FORMAT}' "$from{dots}$right" -- 2>/dev/null || true
 fi
 "#
+        ),
     };
     format!(
         r#"
@@ -1032,6 +955,7 @@ right={right}
 if [ -z "$left" ] || ! git rev-parse --verify --quiet "$left^{{commit}}" >/dev/null 2>&1; then
   left="{EMPTY_TREE}"
 fi
+from=$left{find_fork}
 printf 'LEFT\t%s\n' "$left"
 printf -- '---STAT---\n'
 git -c core.quotepath=false diff --find-renames --name-status "$left" "$right" -- 2>/dev/null ||
@@ -1040,8 +964,8 @@ printf -- '---NUMSTAT---\n'
 git -c core.quotepath=false diff --numstat "$left" "$right" -- 2>/dev/null
 {extra}
 "#,
-        left = sh_quote(left_ref),
-        right = sh_quote(right_ref),
+        left = sh_quote(&what.left),
+        right = sh_quote(&what.right),
     )
 }
 
@@ -1053,17 +977,12 @@ pub struct RefChangesPayload {
     pub mini_graph: Vec<GitMiniGraphLine>,
 }
 
-async fn fetch_local_ref_changes_raw(
-    dir: &Path,
-    left_ref: &str,
-    right_ref: &str,
-    is_single_commit: bool,
-) -> Result<String, String> {
-    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+async fn fetch_local_ref_changes_raw(dir: &Path, what: &RefComparison) -> Result<String, String> {
+    let (left_ref, right_ref) = (what.left.as_str(), what.right.as_str());
     if !dir.is_dir() {
         return Err(format!("Directory does not exist: {}", dir.display()));
     }
-    let resolved_left = if left_ref.trim().is_empty() {
+    let from = if left_ref.trim().is_empty() {
         EMPTY_TREE.to_string()
     } else {
         let verify = format!("{left_ref}^{{commit}}");
@@ -1076,6 +995,14 @@ async fn fetch_local_ref_changes_raw(
             EMPTY_TREE.to_string()
         }
     };
+
+    let mut resolved_left = from.clone();
+    if what.kind == CompareKind::SinceFork
+        && let Some(fork) = run_local_git_opt(dir, &["merge-base", &from, right_ref]).await
+        && let Some(fork) = run_local_git_opt(dir, &["rev-parse", "--short", fork.trim()]).await
+    {
+        resolved_left = fork.trim().to_string();
+    }
 
     let mut out = format!("LEFT\t{resolved_left}\n---STAT---\n");
     let name_status = |renames| {
@@ -1121,15 +1048,15 @@ async fn fetch_local_ref_changes_raw(
             out.push('\n');
         }
     }
-    if is_single_commit {
+    if what.kind == CompareKind::Commit {
         out.push_str("---COMMIT_META---\n");
         if let Some(meta) = run_local_git_opt(
             dir,
             &[
-                "show",
-                "-s",
+                "log",
+                "-1",
                 "--date=relative",
-                "--format=%h%x1f%an%x1f%cd%x1f%D%x1f%s%n%b",
+                COMMIT_FORMAT,
                 right_ref,
                 "--",
             ],
@@ -1140,20 +1067,22 @@ async fn fetch_local_ref_changes_raw(
         }
     } else {
         out.push_str("---MINIGRAPH---\n");
-        if resolved_left != EMPTY_TREE {
-            let range = format!("{resolved_left}...{right_ref}");
+        if from != EMPTY_TREE {
+            let range = match what.kind {
+                CompareKind::SinceFork => format!("{from}..{right_ref}"),
+                CompareKind::Commit | CompareKind::Versions => format!("{from}...{right_ref}"),
+            };
             if let Some(mg) = run_local_git_opt(
                 dir,
                 &[
                     "log",
-                    "--graph",
+                    "--topo-order",
                     "--decorate=short",
                     "--date=relative",
-                    "--left-right",
                     "--boundary",
                     "-n",
-                    "18",
-                    "--format=%x1f%h%x1f%m%x1f%D%x1f%s%x1f%cd",
+                    MINI_GRAPH_COMMITS,
+                    MINI_GRAPH_FORMAT,
                     &range,
                     "--",
                 ],
@@ -1171,128 +1100,32 @@ async fn fetch_local_ref_changes_raw(
 /// mini-graph in a single round-trip on SSH or direct git calls locally.
 pub async fn fetch_ref_changes(
     target: &GitTarget,
-    left_ref: &str,
-    right_ref: &str,
-    is_single_commit: bool,
+    what: &RefComparison,
 ) -> Result<RefChangesPayload, String> {
-    if !left_ref.trim().is_empty() {
-        validate_git_ref(left_ref)?;
+    if !what.left.trim().is_empty() {
+        validate_git_ref(&what.left)?;
     }
-    validate_git_ref(right_ref)?;
+    validate_git_ref(&what.right)?;
     let raw = match target {
-        GitTarget::Local { dir } => {
-            fetch_local_ref_changes_raw(Path::new(dir), left_ref, right_ref, is_single_commit)
-                .await?
-        }
+        GitTarget::Local { dir } => fetch_local_ref_changes_raw(Path::new(dir), what).await?,
         GitTarget::Remote { .. } => {
-            let script = build_ref_changes_script(left_ref, right_ref, is_single_commit);
+            let script = build_ref_changes_script(what);
             run_shell_in_target(target, GitMode::ReadOnly, &script, GIT_TIMEOUT_SECS).await?
         }
     };
-    Ok(parse_ref_changes_payload(&raw))
+    Ok(parse_ref_changes_payload(&raw, what))
 }
 
 #[cfg(test)]
 pub fn fetch_local_ref_changes_blocking(
     dir: &Path,
-    left_ref: &str,
-    right_ref: &str,
-    is_single_commit: bool,
+    what: &RefComparison,
 ) -> Option<RefChangesPayload> {
-    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-    if !dir.is_dir() {
-        return None;
-    }
-    let resolved_left = if left_ref.trim().is_empty() {
-        EMPTY_TREE.to_string()
-    } else {
-        let verify = format!("{left_ref}^{{commit}}");
-        if run_local_git_blocking_opt(dir, &["rev-parse", "--verify", "--quiet", &verify]).is_some()
-        {
-            left_ref.to_string()
-        } else {
-            EMPTY_TREE.to_string()
-        }
-    };
-    let mut out = format!("LEFT\t{resolved_left}\n---STAT---\n");
-    if let Some(stat) = run_local_git_blocking_opt(
-        dir,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "diff",
-            "--name-status",
-            &resolved_left,
-            right_ref,
-            "--",
-        ],
-    ) {
-        out.push_str(&stat);
-        if !stat.ends_with('\n') && !stat.is_empty() {
-            out.push('\n');
-        }
-    }
-    out.push_str("---NUMSTAT---\n");
-    if let Some(numstat) = run_local_git_blocking_opt(
-        dir,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "diff",
-            "--numstat",
-            &resolved_left,
-            right_ref,
-            "--",
-        ],
-    ) {
-        out.push_str(&numstat);
-        if !numstat.ends_with('\n') && !numstat.is_empty() {
-            out.push('\n');
-        }
-    }
-    if is_single_commit {
-        out.push_str("---COMMIT_META---\n");
-        if let Some(meta) = run_local_git_blocking_opt(
-            dir,
-            &[
-                "show",
-                "-s",
-                "--date=relative",
-                "--format=%h%x1f%an%x1f%cd%x1f%D%x1f%s%n%b",
-                right_ref,
-                "--",
-            ],
-        ) {
-            out.push_str(&meta);
-        }
-    } else {
-        out.push_str("---MINIGRAPH---\n");
-        if resolved_left != EMPTY_TREE {
-            let range = format!("{resolved_left}...{right_ref}");
-            if let Some(mg) = run_local_git_blocking_opt(
-                dir,
-                &[
-                    "log",
-                    "--graph",
-                    "--decorate=short",
-                    "--date=relative",
-                    "--left-right",
-                    "--boundary",
-                    "-n",
-                    "18",
-                    "--format=%x1f%h%x1f%m%x1f%D%x1f%s%x1f%cd",
-                    &range,
-                    "--",
-                ],
-            ) {
-                out.push_str(&mg);
-            }
-        }
-    }
-    Some(parse_ref_changes_payload(&out))
+    let dir = dir.to_string_lossy().into_owned();
+    block_on(fetch_ref_changes(&GitTarget::Local { dir }, what)).ok()
 }
 
-pub fn parse_ref_changes_payload(raw: &str) -> RefChangesPayload {
+pub fn parse_ref_changes_payload(raw: &str, what: &RefComparison) -> RefChangesPayload {
     enum Sec {
         Head,
         Stat,
@@ -1389,38 +1222,7 @@ pub fn parse_ref_changes_payload(raw: &str) -> RefChangesPayload {
         })
     });
 
-    let mut mini_graph = Vec::new();
-    for line in mini_lines {
-        if let Some((prefix, rest)) = line.split_once('\x1f') {
-            let parts: Vec<&str> = rest.split('\x1f').collect();
-            let sha = parts.first().copied().unwrap_or("").trim().to_string();
-            let side = parts
-                .get(1)
-                .copied()
-                .and_then(|s| s.trim().chars().next())
-                .unwrap_or(' ');
-            let decorations = parts.get(2).copied().unwrap_or("").trim().to_string();
-            let subject = parts.get(3).copied().unwrap_or("").trim().to_string();
-            let rel_date = parts.get(4).copied().unwrap_or("").trim().to_string();
-            mini_graph.push(GitMiniGraphLine {
-                graph_prefix: prefix.to_string(),
-                sha: if sha.is_empty() { None } else { Some(sha) },
-                side,
-                decorations,
-                subject,
-                rel_date,
-            });
-        } else {
-            mini_graph.push(GitMiniGraphLine {
-                graph_prefix: line.to_string(),
-                sha: None,
-                side: ' ',
-                decorations: String::new(),
-                subject: String::new(),
-                rel_date: String::new(),
-            });
-        }
-    }
+    let mini_graph = parse_mini_graph(&mini_lines, what);
 
     RefChangesPayload {
         resolved_left,
@@ -1428,4 +1230,70 @@ pub fn parse_ref_changes_payload(raw: &str) -> RefChangesPayload {
         commit_meta,
         mini_graph,
     }
+}
+
+fn parse_mini_graph(lines: &[&str], what: &RefComparison) -> Vec<GitMiniGraphLine> {
+    const LEFT: &str = "<";
+    const RIGHT: &str = ">";
+    const BOUNDARY: &str = "-";
+    // Sha, parents, side, decorations, subject, date.
+    let lines: Vec<[&str; 6]> = lines
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.split('\x1f').map(str::trim);
+            let fields: [&str; 6] = std::array::from_fn(|_| parts.next().unwrap_or(""));
+            (!fields[0].is_empty()).then_some(fields)
+        })
+        .collect();
+    let commits: Vec<LogCommit> = lines
+        .iter()
+        .map(|[sha, parents, side, _, subject, _]| LogCommit {
+            sha: sha.to_string(),
+            parents: parents
+                .split_whitespace()
+                // What comes before the comparison is not part of it.
+                .filter(|parent| *side != BOUNDARY || lines.iter().any(|l| l[0] == *parent))
+                .map(ToString::to_string)
+                .collect(),
+            subject: subject.to_string(),
+        })
+        .collect();
+    let tip = |name: &str, line: &[&str; 6]| {
+        // The branch one is on has its own colour, whatever it is called here.
+        let current = (line[3].split(", ")).find_map(|label| label.strip_prefix("HEAD -> "));
+        let name = current.filter(|_| name == "HEAD").unwrap_or(name);
+        BranchTip {
+            name: name.to_string(),
+            is_remote: name.starts_with("origin/") || name.starts_with("upstream/"),
+            sha: line[0].to_string(),
+        }
+    };
+    let first = |side: &str| lines.iter().find(|line| line[2] == side);
+    let mut tips: Vec<BranchTip> = Vec::new();
+    match first(LEFT) {
+        Some(line) => tips.push(tip(&what.left, line)),
+        // The left side did nothing since: it is where both separated.
+        None => tips.extend(
+            lines
+                .iter()
+                .filter(|line| line[2] == BOUNDARY)
+                .map(|line| tip(&what.left, line)),
+        ),
+    }
+    tips.extend(first(RIGHT).map(|line| tip(&what.right, line)));
+    let lanes = History::new(&commits, &tips, None).draw(lines.iter().map(|line| line[0]));
+    lines
+        .iter()
+        .zip(lanes)
+        .map(
+            |(&[sha, _, side, decorations, subject, rel_date], lanes)| GitMiniGraphLine {
+                lanes,
+                sha: sha.to_string(),
+                is_merge_base: side == BOUNDARY,
+                decorations: decorations.to_string(),
+                subject: subject.to_string(),
+                rel_date: rel_date.to_string(),
+            },
+        )
+        .collect()
 }

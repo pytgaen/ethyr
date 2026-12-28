@@ -49,8 +49,9 @@ use crate::editor::{
 };
 use crate::fsutil::{WriteMode, atomic_write, parent_dir};
 use crate::git::{
-    self, GitBranchInfo, GitDirtyFile, GitRadar, GitRefDiffSummary, GitTagInfo, GitTarget,
-    GitTowerBundle, GitWorktreeInfo, RefChangesPayload,
+    self, CompareKind, GitBranchInfo, GitDirtyFile, GitRadar, GitRefDiffSummary, GitRefFileChange,
+    GitTagInfo, GitTarget, GitTowerBundle, GitWorktreeInfo, MoreCommits, RefChangesPayload,
+    RefComparison, same_commit,
 };
 use crate::sftp::client::{
     EditSave, PREVIEW_MAX_BYTES, RemoteSftpClient, TransferBatch, remote_dir_sizes,

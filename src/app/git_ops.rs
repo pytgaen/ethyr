@@ -134,23 +134,9 @@ impl App {
             self.ask_to_trust_repo(&target, &radar);
             return;
         }
-        self.modal = Modal::GitTower(Box::new(GitTowerState {
-            pane,
-            target,
-            radar,
-            bundle: GitTowerBundle::default(),
-            tab: GitTowerTab::Graph,
-            focus: GitTowerFocus::Left,
-            selected: 0,
-            file_selected: 0,
-            filter: String::new(),
-            filter_active: false,
-            graph_all_branches: true,
-            base_ref: None,
-            ref_diff: GitRefDiffSummary::default(),
-            diff_request_id: 0,
-            loading: true,
-        }));
+        let mut tower = GitTowerState::new(pane, target, radar);
+        tower.loading = true;
+        self.modal = Modal::GitTower(Box::new(tower));
         self.refresh_git_radar(pane);
         self.refresh_git_tower_bundle();
     }
@@ -213,67 +199,209 @@ impl App {
         }
     }
 
+    /// The Git window, even while a file that was opened from it is shown.
+    pub(super) fn git_tower(&mut self) -> Option<&mut GitTowerState> {
+        match &mut self.modal {
+            Modal::GitTower(tower) => Some(tower),
+            _ => self.git_tower_return.as_deref_mut(),
+        }
+    }
+
     pub(super) fn refresh_git_tower_bundle(&mut self) {
-        let (pane, target, all_branches) = match &self.modal {
-            Modal::GitTower(t) => (t.pane, t.target.clone(), t.graph_all_branches),
-            _ => return,
+        const MAX_COMMITS: usize = 5000;
+        let Some(tower) = self.git_tower() else {
+            return;
         };
+        let (pane, target, all_branches) =
+            (tower.pane, tower.target.clone(), tower.graph_all_branches);
+        // As many commits as before, to stay on the same one.
+        let commits = tower.bundle.graph.len();
+        let commits = commits.clamp(git::GRAPH_COMMITS, MAX_COMMITS);
         let tx = self.event_tx.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let result = git::fetch_tower_bundle(&target, all_branches).await;
+                let result = git::fetch_tower_bundle(&target, all_branches, commits).await;
                 let _ = tx.send(AppEvent::GitTowerBundleLoaded { pane, result });
             });
         }
     }
 
-    pub(super) fn trigger_git_tower_ref_diff(&mut self) {
-        let (target, left_ref, right_ref, label, is_single_commit, req_id) = match &mut self.modal {
-            Modal::GitTower(t) => {
-                if t.tab == GitTowerTab::Dirty {
-                    return;
-                }
-                let Some((left_ref, right_ref, label, is_single_commit)) = t.comparison_spec()
-                else {
-                    t.ref_diff = GitRefDiffSummary::default();
-                    return;
-                };
-                t.diff_request_id += 1;
-                let req_id = t.diff_request_id;
-                t.ref_diff = GitRefDiffSummary {
-                    label: label.clone(),
-                    left_ref: left_ref.clone(),
-                    right_ref: right_ref.clone(),
-                    files: Vec::new(),
-                    commit_meta: None,
-                    mini_graph: Vec::new(),
-                    loading: true,
-                    error: None,
-                };
-                t.file_selected = 0;
-                (
-                    t.target.clone(),
-                    left_ref,
-                    right_ref,
-                    label,
-                    is_single_commit,
-                    req_id,
-                )
-            }
-            _ => return,
+    /// Reads the commits the selection is about to reach, or those up to `going_to`.
+    pub(super) fn read_more_commits(&mut self) {
+        let Some(tower) = self.git_tower() else {
+            return;
         };
+        let Some(asked) = tower.more_commits_to_read() else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        tower.reading_older = true;
+        let (pane, target) = (tower.pane, tower.target.clone());
+        let tx = self.event_tx.clone();
+        rt.spawn(async move {
+            let result = git::fetch_more_commits(&target, &asked).await;
+            let _ = tx.send(AppEvent::GitMoreCommitsLoaded {
+                pane,
+                asked,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn more_commits_loaded(
+        &mut self,
+        pane: SftpPane,
+        asked: MoreCommits,
+        result: Result<String, String>,
+    ) {
+        let Some(tower) = self.git_tower() else {
+            return;
+        };
+        if tower.pane != pane || tower.graph_all_branches != asked.all_branches {
+            return;
+        }
+        tower.reading_older = false;
+        let raw = match result {
+            Ok(raw) => raw,
+            Err(err) => {
+                tower.going_to = None;
+                self.set_error(format!("Reading older commits failed: {err}"));
+                return;
+            }
+        };
+        let selected = tower.selected_ref_name();
+        if !tower.bundle.show_more(&raw, &asked) {
+            tower.loading = true;
+            self.refresh_git_tower_bundle();
+            return;
+        }
+        if tower.tab != GitTowerTab::Graph {
+            return;
+        }
+        if let Some(commit) = selected {
+            tower.select_commit(&commit);
+        }
+        let going_to = tower.going_to.take();
+        let arrival = going_to.map(|commit| match tower.select_commit(&commit) {
+            true => format!("{commit} is {} commits back", tower.selected + 1),
+            false => {
+                let read = tower.bundle.graph.len();
+                format!("{commit} is not in the last {read} commits")
+            }
+        });
+        // The list may have been empty before.
+        let compared = tower.comparison_spec().map(|what| what.right);
+        let moved = compared.is_some_and(|right| right != tower.ref_diff.right_ref);
+        if moved {
+            self.trigger_git_tower_ref_diff();
+        }
+        if let Some(arrival) = arrival {
+            self.set_info(arrival);
+            // What was read stops there: go on, to show what is around.
+            self.read_more_commits();
+        }
+    }
+
+    /// Selects the commit the graph was opened for, after reading what is missing.
+    pub(super) fn go_to_commit(&mut self) {
+        let Some(tower) = self.git_tower() else {
+            return;
+        };
+        let Some(commit) = tower.going_to.clone().filter(|_| !tower.loading) else {
+            return;
+        };
+        if tower.select_commit(&commit) {
+            tower.going_to = None;
+        } else if !tower.graph_all_branches {
+            tower.graph_all_branches = true;
+            tower.loading = true;
+            self.refresh_git_tower_bundle();
+        } else if tower.bundle.has_older {
+            self.read_more_commits();
+            self.set_info(format!("Looking for {commit} in older commits…"));
+        } else {
+            tower.going_to = None;
+            self.set_info(format!("{commit} is not in the graph"));
+        }
+    }
+
+    /// Opens the selected file as it was in the selected version.
+    pub(super) fn show_git_file_version(&mut self, tower: Box<GitTowerState>) {
+        let Some(file) = tower.selected_file().cloned() else {
+            self.modal = Modal::GitTower(tower);
+            return;
+        };
+        let version = tower.version_of(&file);
+        let target = tower.target.clone();
+        self.git_tower_return = Some(tower);
+        let shown = version.trim_start_matches("refs/ethyr/checkpoints/");
+        let shown = shown.to_string();
+        self.sftp.busy_label = Some(format!("Reading {} in {shown}…", file.rel_path));
         let tx = self.event_tx.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let result =
-                    git::fetch_ref_changes(&target, &left_ref, &right_ref, is_single_commit).await;
+                let path = file.rel_path;
+                let result = git::read_file_version(&target, &version, &path, PREVIEW_MAX_BYTES)
+                    .await
+                    .map(|(bytes, size)| {
+                        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                        let truncated = size > bytes.len() as u64;
+                        let is_remote = target.is_remote();
+                        FilePreviewState {
+                            version: Some(shown),
+                            ..FilePreviewState::from_bytes(
+                                name, path, is_remote, size, &bytes, truncated,
+                            )
+                        }
+                    });
+                let _ = tx.send(AppEvent::GitFileLoaded { result });
+            });
+        }
+    }
+
+    pub(super) fn trigger_git_tower_ref_diff(&mut self) {
+        let tx = self.event_tx.clone();
+        let Some(tower) = self.git_tower() else {
+            return;
+        };
+        if tower.tab == GitTowerTab::Dirty {
+            return;
+        }
+        // Going through several commits only looks at the last one.
+        let outdated = tower.diff_task.take().filter(|task| !task.is_finished());
+        if let Some(outdated) = &outdated {
+            outdated.abort();
+        }
+        let Some(what) = tower.comparison_spec() else {
+            tower.ref_diff = GitRefDiffSummary::default();
+            return;
+        };
+        tower.diff_request_id += 1;
+        tower.ref_diff = GitRefDiffSummary {
+            label: what.label.clone(),
+            kind: what.kind,
+            left_ref: what.left.clone(),
+            right_ref: what.right.clone(),
+            loading: true,
+            ..GitRefDiffSummary::default()
+        };
+        tower.file_selected = 0;
+        let (target, request_id) = (tower.target.clone(), tower.diff_request_id);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let task = rt.spawn(async move {
+                if outdated.is_some() {
+                    tokio::time::sleep(Self::NAVIGATION_PAUSE).await;
+                }
+                let result = git::fetch_ref_changes(&target, &what).await;
                 let _ = tx.send(AppEvent::GitRefChangesLoaded {
-                    request_id: req_id,
-                    label,
-                    right_ref,
+                    request_id,
+                    what,
                     result,
                 });
             });
+            tower.diff_task = Some(task.abort_handle());
         }
     }
 
@@ -678,5 +806,261 @@ impl App {
         self.set_success(format!(
             "Showing {count} file(s) changed since the last commit"
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// 700 commits on `main`, a tag on the 50th, and a branch started from the 100th.
+    fn long_history(dir: &Path) -> PathBuf {
+        let repo = dir.join("repo");
+        let git = |args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            command
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", dir.join("none"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(std::process::Stdio::piped());
+            command
+        };
+        let path = repo.to_str().unwrap();
+        assert!(
+            git(&["init", "-qb", "main", path])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut history = String::new();
+        let mut commit = |branch: &str, n: usize, from: &str| {
+            let subject = format!("{branch} {n}");
+            history.push_str(&format!(
+                "commit refs/heads/{branch}\ncommitter A <a@b.c> {} +0000\ndata {}\n{subject}\n{from}M 100644 inline f.txt\ndata {}\n{subject}\n",
+                1_700_000_000 + n * 60,
+                subject.len(),
+                subject.len(),
+            ));
+            if (branch, n) == ("main", 50) {
+                history.push_str("tag v0.1\nfrom refs/heads/main\ntagger A <a@b.c> 1700000000 +0000\ndata 3\nold\n");
+            }
+        };
+        for n in 1..=100 {
+            commit("main", n, "");
+        }
+        commit("old/topic", 101, "from refs/heads/main\n");
+        for n in 101..=700 {
+            commit("main", n, "");
+        }
+        let mut import = git(&["-C", path, "fast-import", "--quiet"])
+            .spawn()
+            .unwrap();
+        let mut stdin = import.stdin.take().unwrap();
+        stdin.write_all(history.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(import.wait().unwrap().success());
+        assert!(
+            git(&["-C", path, "reset", "-q", "--hard"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        repo
+    }
+
+    fn app_on(dir: &Path, repo: &Path) -> App {
+        let cfg = dir.join("config");
+        std::fs::write(&cfg, "Host web\n").unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = repo.to_path_buf();
+        app.sftp.active_pane = SftpPane::Local;
+        let target = app.git_target_for_pane(SftpPane::Local).unwrap();
+        let mut tower = GitTowerState::new(SftpPane::Local, target, GitRadar::default());
+        tower.loading = true;
+        app.modal = Modal::GitTower(Box::new(tower));
+        app.refresh_git_tower_bundle();
+        app
+    }
+
+    /// Handles what comes from the background until nothing is expected any more.
+    async fn settle(app: &mut App) {
+        let waiting = |app: &mut App| {
+            app.sftp.busy_label.is_some()
+                || app.git_tower().is_some_and(|tower| {
+                    tower.loading || tower.reading_older || tower.ref_diff.loading
+                })
+        };
+        while waiting(app) {
+            let event = tokio::time::timeout(Duration::from_secs(20), app.event_rx.recv());
+            let event = event.await.expect("nothing came").unwrap();
+            app.handle_async_event(event);
+        }
+    }
+
+    async fn press(app: &mut App, keys: &str) {
+        for key in keys.chars() {
+            let code = match key {
+                '↓' => KeyCode::Down,
+                '⇟' => KeyCode::PageDown,
+                '⤓' => KeyCode::End,
+                '⏎' => KeyCode::Enter,
+                '⎋' => KeyCode::Esc,
+                key => KeyCode::Char(key),
+            };
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        settle(app).await;
+    }
+
+    fn tower(app: &App) -> &GitTowerState {
+        match &app.modal {
+            Modal::GitTower(tower) => tower,
+            _ => panic!("the Git window is not shown"),
+        }
+    }
+
+    /// The selected commit, and how many were read.
+    fn commit(app: &App) -> (String, usize) {
+        let tower = tower(app);
+        let sha = tower.selected_ref_name().expect("nothing is selected");
+        let graph = &tower.bundle.graph;
+        let entry = graph.iter().find(|entry| entry.sha == sha).unwrap();
+        assert_eq!(tower.tab, GitTowerTab::Graph);
+        assert_eq!(
+            tower.ref_diff.right_ref, sha,
+            "the details are those of the commit"
+        );
+        (entry.subject.clone(), graph.len())
+    }
+
+    fn at(subject: &str, read: usize) -> (String, usize) {
+        (subject.to_string(), read)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_graph_goes_on_as_one_scrolls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_on(dir.path(), &long_history(dir.path()));
+        settle(&mut app).await;
+        assert_eq!(commit(&app), at("main 700", 100));
+        press(&mut app, "⇟⇟⇟⇟").await;
+        assert_eq!(commit(&app), at("main 660", 100));
+        press(&mut app, "⇟").await;
+        assert_eq!(
+            commit(&app),
+            at("main 650", 400),
+            "read before it is needed"
+        );
+
+        // A refresh stays where one was.
+        app.refresh_git_tower_bundle();
+        tower_mut(&mut app).loading = true;
+        settle(&mut app).await;
+        assert_eq!(commit(&app), at("main 650", 400));
+
+        press(&mut app, "⤓").await;
+        assert_eq!(commit(&app), at("main 301", 701));
+        press(&mut app, "⤓").await;
+        assert_eq!(commit(&app), at("main 1", 701));
+        assert!(!tower(&app).bundle.has_older);
+        press(&mut app, "↓").await;
+        assert_eq!(
+            commit(&app),
+            at("main 700", 701),
+            "it starts again at the end"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_filter_searches_older_commits_on_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_on(dir.path(), &long_history(dir.path()));
+        settle(&mut app).await;
+        press(&mut app, "/topic 101").await;
+        assert_eq!(tower(&app).bundle.graph.len(), 100, "not while typing");
+        press(&mut app, "⏎").await;
+        assert_eq!(commit(&app).0, "old/topic 101");
+        press(&mut app, "⎋/main 65").await;
+        press(&mut app, "⏎").await;
+        assert_eq!(tower(&app).list_len(), 11);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_graph_opens_on_what_was_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = long_history(dir.path());
+        let mut app = app_on(dir.path(), &repo);
+        settle(&mut app).await;
+        // `old/topic` comes after `main`, and is far away in the graph.
+        press(&mut app, "2").await;
+        press(&mut app, "↓1").await;
+        assert_eq!(commit(&app).0, "old/topic 101");
+
+        // From the current branch only, a commit of another one brings all of them back.
+        press(&mut app, "a").await;
+        assert!(!tower(&app).graph_all_branches);
+        assert_eq!(tower(&app).selected, 0, "it is not on the current branch");
+        press(&mut app, "2").await;
+        press(&mut app, "↓1").await;
+        assert!(tower(&app).graph_all_branches);
+        assert_eq!(commit(&app).0, "old/topic 101");
+
+        // An annotated tag names another object. A filter that hides the commit goes away.
+        let mut app = app_on(dir.path(), &repo);
+        settle(&mut app).await;
+        press(&mut app, "4/v0.1⏎1").await;
+        assert_eq!(commit(&app).0, "main 50");
+        assert_eq!(tower(&app).filter, "");
+
+        // Going elsewhere meanwhile is what counts.
+        let mut app = app_on(dir.path(), &repo);
+        settle(&mut app).await;
+        press(&mut app, "41↓").await;
+        assert_eq!(commit(&app).0, "main 699");
+        press(&mut app, "413").await;
+        assert_eq!(tower(&app).tab, GitTowerTab::Worktrees);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_opens_as_it_was_and_closes_on_the_git_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = long_history(dir.path());
+        let mut app = app_on(dir.path(), &repo);
+        settle(&mut app).await;
+        let shown = |app: &App| match &app.modal {
+            Modal::FilePreview(preview) => {
+                (preview.version.clone().unwrap(), preview.lines.join("\n"))
+            }
+            _ => panic!("no file is shown"),
+        };
+        press(&mut app, "↓↓").await;
+        let sha = tower(&app).selected_ref_name().unwrap();
+        for close in ["⎋", "q", "v"] {
+            press(&mut app, "v").await;
+            assert_eq!(shown(&app), (sha.clone(), "main 698".to_string()));
+            // Neither editing nor following: this is not the file itself.
+            press(&mut app, "eEf").await;
+            assert_eq!(shown(&app).0, sha);
+            press(&mut app, close).await;
+            assert_eq!(commit(&app).0, "main 698");
+        }
+        // A tag is on the left of its comparison.
+        press(&mut app, "4").await;
+        press(&mut app, "v").await;
+        assert_eq!(shown(&app), at_version("v0.1", "main 50"));
+        press(&mut app, "⎋2").await;
+        press(&mut app, "↓").await;
+        press(&mut app, "v").await;
+        assert_eq!(shown(&app), at_version("old/topic", "old/topic 101"));
+    }
+
+    fn at_version(version: &str, content: &str) -> (String, String) {
+        (version.to_string(), content.to_string())
+    }
+
+    fn tower_mut(app: &mut App) -> &mut GitTowerState {
+        app.git_tower().unwrap()
     }
 }

@@ -27,11 +27,21 @@ commands change. See the [security model](../reference/security.md).
 
 Press `G` in `[2] Files` to open the 5-tab Control Tower:
 
-1. **`[1] Graph`:** compact commit graph with branch, tag, and worktree
-   (`[wt:…]`) badges.
-2. **`[2] Branches`:** switch local or remote-tracking branches (`c`), fetch
-   all remotes with prune (`f`), fast-forward pull (`P`, `git pull --ff-only`,
-   guarded on protected hosts), create (`n`), delete (`d`), or refresh (`F5`).
+1. **`[1] Graph`:** one row per commit, and one lane per branch. `main` (or
+   `master`, `trunk`, or the default branch of the remote) stays on the left.
+   `○` is a merge, `◉` is where you are, and `[main ≡]` is on the same commit
+   here and on the remote. The details name the branch a commit was made on, even
+   once it was merged and deleted, when the merge message tells it. `a` shows the
+   current branch only. Older commits are read as you scroll. A filter (`/`)
+   searches the commits that were read, then older ones when you press `↓` on the
+   last match.
+2. **`[2] Branches`:** each branch under the one it was started from.
+   *On origin* tells what is left to push or to pull. *Own work* tells what the
+   branch adds to the one above, or that it is already in it (`✓ in develop`).
+   Below, the commits and files that it adds, and nothing else. Switch local or
+   remote-tracking branches (`c`), fetch all remotes with prune (`f`),
+   fast-forward pull (`P`, `git pull --ff-only`, guarded on protected hosts),
+   create (`n`), delete (`d`), or refresh (`F5`).
 3. **`[3] Worktrees`:** jump into a worktree (`Enter`), open it side-by-side in
    dual-pane (`=`), or remove it (`d`).
 4. **`[4] Tags / CP`:** create non-destructive **Checkpoints** (`K`) and restore
@@ -46,11 +56,24 @@ Press `G` in `[2] Files` to open the 5-tab Control Tower:
    `⚠ SENSITIVE` alerts for secrets/env/key patterns, stage or revert changes,
    and show the dirty files (`p`) in the active file pane.
 
+From `[2]`, `[3]` or `[4]`, `1` opens the graph on the commit of the selected
+branch, worktree, tag or checkpoint.
+
+Below each list, the changed files: `F` compares one, `v` reads it as it is in
+the selected version, or as it was before it was deleted.
+
 !!! note "100% local — no LLM or network telemetry"
     ethyr's **AI Review** and basket context-export shortcuts (`@`, `A`, `g`)
     are completely local: they only inspect files you select and copy formatted
     Markdown/diff context to your clipboard. ethyr never calls an AI API or
     sends code over the network.
+
+!!! note "Where a branch comes from is a deduction"
+    Git does not record it. As [git-graph](https://github.com/git-bahn/git-graph)
+    does, ethyr gives each commit to the most important branch that leads to it:
+    `main`, then `develop`, then the others. A branch merged by *squash* has
+    commits that `main` does not have, so it does not count as merged. It often
+    shows as `deleted` on the remote.
 
 ### Free `Base..Target` comparison (`b`)
 

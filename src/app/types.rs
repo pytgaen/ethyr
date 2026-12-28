@@ -333,14 +333,21 @@ pub enum AppEvent {
         message: String,
         result: Result<(), String>,
     },
+    GitMoreCommitsLoaded {
+        pane: SftpPane,
+        asked: MoreCommits,
+        result: Result<String, String>,
+    },
+    GitFileLoaded {
+        result: Result<FilePreviewState, String>,
+    },
     GitTowerBundleLoaded {
         pane: SftpPane,
         result: Result<GitTowerBundle, String>,
     },
     GitRefChangesLoaded {
         request_id: u64,
-        label: String,
-        right_ref: String,
+        what: RefComparison,
         result: Result<RefChangesPayload, String>,
     },
 }
@@ -509,6 +516,8 @@ pub struct FilePreviewState {
     pub offset: u64,
     pub last_poll: Instant,
     pub poll_in_flight: bool,
+    /// The Git version it was read from. Only the file itself can be edited or followed.
+    pub version: Option<String>,
 }
 
 impl FilePreviewState {
@@ -544,6 +553,7 @@ impl FilePreviewState {
             offset: bytes.len() as u64,
             last_poll: Instant::now(),
             poll_in_flight: false,
+            version: None,
         };
         st.rebuild_lines();
         if !st.hex_mode && st.syntax == SyntaxKind::Plain {
@@ -843,6 +853,8 @@ pub enum DeleteAction {
         target: GitTarget,
         branch: String,
         force: bool,
+        /// A branch that has all of its commits.
+        contained_in: Option<String>,
     },
     GitRemoveWorktree {
         pane: SftpPane,
@@ -1275,10 +1287,78 @@ pub struct GitTowerState {
     pub base_ref: Option<String>,
     pub ref_diff: GitRefDiffSummary,
     pub diff_request_id: u64,
+    pub diff_task: Option<tokio::task::AbortHandle>,
     pub loading: bool,
+    pub reading_older: bool,
+    /// The commit to select in the graph as soon as it is read.
+    pub going_to: Option<String>,
+}
+
+/// A move in a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListStep {
+    Next,
+    Previous,
+    NextPage,
+    PreviousPage,
+    First,
+    Last,
+}
+
+impl ListStep {
+    const PAGE: usize = 10;
+
+    pub fn of_key(code: KeyCode) -> Option<Self> {
+        Some(match code {
+            KeyCode::Down | KeyCode::Char('j') => Self::Next,
+            KeyCode::Up | KeyCode::Char('k') => Self::Previous,
+            KeyCode::PageDown => Self::NextPage,
+            KeyCode::PageUp => Self::PreviousPage,
+            KeyCode::Home => Self::First,
+            KeyCode::End => Self::Last,
+            _ => return None,
+        })
+    }
+
+    /// Where it leads from `at`, in a list that has at least one entry.
+    fn from(self, at: usize, len: usize) -> usize {
+        let last = len - 1;
+        match self {
+            Self::Next if at >= last => 0,
+            Self::Next => at + 1,
+            Self::Previous => at.checked_sub(1).unwrap_or(last),
+            Self::NextPage => (at + Self::PAGE).min(last),
+            Self::PreviousPage => at.saturating_sub(Self::PAGE),
+            Self::First => 0,
+            Self::Last => last,
+        }
+    }
 }
 
 impl GitTowerState {
+    pub fn new(pane: SftpPane, target: GitTarget, radar: GitRadar) -> Self {
+        Self {
+            pane,
+            target,
+            radar,
+            bundle: GitTowerBundle::default(),
+            tab: GitTowerTab::Graph,
+            focus: GitTowerFocus::Left,
+            selected: 0,
+            file_selected: 0,
+            filter: String::new(),
+            filter_active: false,
+            graph_all_branches: true,
+            base_ref: None,
+            ref_diff: GitRefDiffSummary::default(),
+            diff_request_id: 0,
+            diff_task: None,
+            loading: false,
+            reading_older: false,
+            going_to: None,
+        }
+    }
+
     pub fn visible_graph_indices(&self) -> Vec<usize> {
         let q = self.filter.trim().to_ascii_lowercase();
         if q.is_empty() {
@@ -1289,16 +1369,14 @@ impl GitTowerState {
             .iter()
             .enumerate()
             .filter(|(_, g)| {
-                g.sha.is_some()
-                    && (g.subject.to_ascii_lowercase().contains(&q)
-                        || g.decorations.to_ascii_lowercase().contains(&q)
-                        || g.author.to_ascii_lowercase().contains(&q)
-                        || g.sha
-                            .as_deref()
-                            .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
-                        || g.worktree_hint
-                            .as_deref()
-                            .is_some_and(|w| w.to_ascii_lowercase().contains(&q)))
+                let has = |text: &str| text.to_ascii_lowercase().contains(&q);
+                has(&g.subject)
+                    || has(&g.decorations)
+                    || has(&g.author)
+                    || has(&g.sha)
+                    || g.worktree_hint.as_deref().is_some_and(has)
+                    // The commits of a branch, even once it was merged and deleted.
+                    || g.lanes.branch.as_deref().is_some_and(has)
             })
             .map(|(i, _)| i)
             .collect()
@@ -1406,24 +1484,37 @@ impl GitTowerState {
         }
     }
 
+    /// The graph opens on the commit of what was selected.
+    pub fn show_tab(&mut self, tab: GitTowerTab) {
+        self.going_to = (tab == GitTowerTab::Graph)
+            .then(|| self.selected_commit())
+            .flatten();
+        if self.going_to.is_some() {
+            // It found the entry. What is around its commit matters now.
+            self.filter.clear();
+        }
+        self.tab = tab;
+        self.focus = GitTowerFocus::Left;
+        self.select_first();
+        self.clamp_selection();
+    }
+
+    /// The first entry, or the branch one is on.
+    pub fn select_first(&mut self) {
+        self.selected = match self.tab {
+            GitTowerTab::Branches => self
+                .visible_branch_indices()
+                .iter()
+                .position(|&i| self.bundle.branches[i].is_current)
+                .unwrap_or(0),
+            _ => 0,
+        };
+    }
+
     pub fn clamp_selection(&mut self) {
         let len = self.list_len();
         if self.selected >= len {
             self.selected = len.saturating_sub(1);
-        }
-        if self.tab == GitTowerTab::Graph {
-            let vis = self.visible_graph_indices();
-            if !vis.is_empty()
-                && vis
-                    .get(self.selected)
-                    .and_then(|&i| self.bundle.graph.get(i))
-                    .is_some_and(|e| e.sha.is_none())
-                && let Some(pos) = vis
-                    .iter()
-                    .position(|&i| self.bundle.graph.get(i).is_some_and(|e| e.sha.is_some()))
-            {
-                self.selected = pos;
-            }
         }
         let flen = self.ref_diff.files.len();
         if self.file_selected >= flen {
@@ -1434,33 +1525,102 @@ impl GitTowerState {
         }
     }
 
-    pub fn move_selection(&mut self, forward: bool) {
-        let len = self.list_len();
-        if len == 0 {
-            return;
-        }
-        if self.tab == GitTowerTab::Graph {
-            let vis = self.visible_graph_indices();
-            for step in 1..=len {
-                let candidate = if forward {
-                    (self.selected + step) % len
-                } else {
-                    (self.selected + len - step) % len
-                };
-                if vis
-                    .get(candidate)
-                    .and_then(|&i| self.bundle.graph.get(i))
-                    .is_some_and(|e| e.sha.is_some())
-                {
-                    self.selected = candidate;
-                    return;
+    /// Moves in the list that has the focus. Returns whether there is something else to compare.
+    pub fn step(&mut self, step: ListStep) -> bool {
+        self.going_to = None;
+        match self.focus {
+            GitTowerFocus::Left => {
+                let len = self.list_len();
+                let goes_on = self.tab == GitTowerTab::Graph && self.bundle.has_older;
+                if len == 0 || (goes_on && step == ListStep::Next && self.selected + 1 >= len) {
+                    return false;
                 }
+                let before = self.selected;
+                self.selected = step.from(before, len);
+                before != self.selected && self.tab != GitTowerTab::Dirty
             }
-        } else if forward {
-            self.selected = (self.selected + 1) % len;
-        } else {
-            self.selected = (self.selected + len - 1) % len;
+            GitTowerFocus::Files => {
+                let len = self.ref_diff.files.len();
+                if len > 0 {
+                    self.file_selected = step.from(self.file_selected, len);
+                }
+                false
+            }
         }
+    }
+
+    pub fn selected_file(&self) -> Option<&GitRefFileChange> {
+        let files = &self.ref_diff.files;
+        files.get(self.file_selected.min(files.len().saturating_sub(1)))
+    }
+
+    /// The version of a changed file that goes with the selection: a tag is on the left of its
+    /// comparison, anything else on the right. A file that is not there comes from the other side.
+    pub fn version_of(&self, file: &GitRefFileChange) -> String {
+        let is_left = self.tab == GitTowerTab::Tags && self.base_ref.is_none();
+        let left = match file.status {
+            'D' => true,
+            // A renamed file only has its new name.
+            'A' | 'R' | 'C' => false,
+            _ => is_left,
+        };
+        let diff = &self.ref_diff;
+        if left {
+            &diff.left_ref
+        } else {
+            &diff.right_ref
+        }
+        .clone()
+    }
+
+    fn selected_commit(&self) -> Option<String> {
+        match self.tab {
+            GitTowerTab::Branches => self.selected_branch().map(|b| b.sha.clone()),
+            GitTowerTab::Worktrees => self.selected_worktree().map(|w| w.head_short.clone()),
+            GitTowerTab::Tags => self.selected_tag().map(|t| t.commit.clone()),
+            GitTowerTab::Graph | GitTowerTab::Dirty => None,
+        }
+        .filter(|commit| !commit.is_empty())
+    }
+
+    /// Selects a commit of the graph, if it is there.
+    pub fn select_commit(&mut self, commit: &str) -> bool {
+        let graph = &self.bundle.graph;
+        let entry = graph.iter().position(|g| same_commit(&g.sha, commit));
+        let row = entry.and_then(|entry| self.visible_graph_indices().binary_search(&entry).ok());
+        self.selected = row.unwrap_or(self.selected);
+        row.is_some()
+    }
+
+    /// What to read once the selection comes near the last commits. With a filter, only when it
+    /// reaches the last match: there may be few of them.
+    pub fn more_commits_to_read(&self) -> Option<MoreCommits> {
+        const AHEAD: usize = 50;
+        const PAGE: usize = 300;
+        const SEARCHED: usize = 3000;
+        const TO_A_COMMIT: usize = 50_000;
+        let searching = !self.filter.trim().is_empty();
+        let ahead = if searching { 1 } else { AHEAD };
+        let near_the_end = self.selected + ahead >= self.list_len();
+        if self.tab != GitTowerTab::Graph || !(near_the_end || self.going_to.is_some()) {
+            return None;
+        }
+        let loaded = self.bundle.graph.len();
+        let busy = self.loading || self.reading_older;
+        if busy || !self.bundle.has_older || loaded >= git::MAX_GRAPH_COMMITS {
+            return None;
+        }
+        let more = match &self.going_to {
+            Some(_) => TO_A_COMMIT,
+            None if searching => SEARCHED,
+            None => PAGE,
+        };
+        Some(MoreCommits {
+            all_branches: self.graph_all_branches,
+            // The longer it is, the more it takes to read it again.
+            count: (loaded + more.max(loaded)).min(git::MAX_GRAPH_COMMITS),
+            until: self.going_to.clone(),
+        })
     }
 
     /// Reference name (SHA, branch, worktree ref, tag, or checkpoint ref) currently selected.
@@ -1469,7 +1629,7 @@ impl GitTowerState {
             GitTowerTab::Graph => {
                 let vis = self.visible_graph_indices();
                 let idx = *vis.get(self.selected)?;
-                self.bundle.graph.get(idx).and_then(|e| e.sha.clone())
+                self.bundle.graph.get(idx).map(|e| e.sha.clone())
             }
             GitTowerTab::Branches => self.selected_branch().map(|b| b.name.clone()),
             GitTowerTab::Worktrees => self.selected_worktree().map(|w| {
@@ -1490,81 +1650,58 @@ impl GitTowerState {
         }
     }
 
-    /// Compute `(left_ref, right_ref, display_label, is_single_commit)` for the bottom inspector.
-    pub fn comparison_spec(&self) -> Option<(String, String, String, bool)> {
+    /// What to compare at the bottom for the current selection.
+    pub fn comparison_spec(&self) -> Option<RefComparison> {
+        let last_commit = |sha: &str, label: String| RefComparison {
+            left: format!("{sha}^"),
+            right: sha.to_string(),
+            label,
+            kind: CompareKind::Commit,
+        };
+        let versions = |left: &str, right: &str, label: String| RefComparison {
+            left: left.to_string(),
+            right: right.to_string(),
+            label,
+            kind: CompareKind::Versions,
+        };
         if let Some(base) = &self.base_ref {
             let target = self.selected_ref_name()?;
-            return Some((
-                base.clone(),
-                target.clone(),
-                format!("{base}..{target}"),
-                false,
-            ));
+            return Some(versions(base, &target, format!("{base}..{target}")));
         }
         match self.tab {
             GitTowerTab::Graph => {
                 let sha = self.selected_ref_name()?;
-                Some((
-                    format!("{sha}^"),
-                    sha.clone(),
-                    format!("commit {sha}"),
-                    true,
-                ))
+                Some(last_commit(&sha, format!("commit {sha}")))
             }
             GitTowerTab::Branches => {
-                let br = self.selected_branch()?;
-                if br.is_current {
-                    Some((
-                        "HEAD^".to_string(),
-                        "HEAD".to_string(),
-                        format!("{} (HEAD^..HEAD)", br.name),
-                        true,
-                    ))
-                } else {
-                    Some((
-                        "HEAD".to_string(),
-                        br.name.clone(),
-                        format!("HEAD..{}", br.name),
-                        false,
-                    ))
+                let branch = self.selected_branch()?;
+                match &branch.parent {
+                    Some(parent) if branch.contained_in().is_none() => Some(RefComparison {
+                        left: parent.newest.clone(),
+                        right: branch.name.clone(),
+                        label: format!("{} → {}", branch.name, parent.name),
+                        kind: CompareKind::SinceFork,
+                    }),
+                    // It adds nothing: what is left to show is where it is.
+                    _ => Some(last_commit(
+                        &branch.sha,
+                        format!("last commit of {}", branch.name),
+                    )),
                 }
             }
             GitTowerTab::Worktrees => {
                 let wt = self.selected_worktree()?;
-                let wt_ref = if wt.is_detached || wt.is_bare || wt.branch.starts_with('@') {
-                    wt.head_short.clone()
-                } else {
-                    wt.branch.clone()
-                };
                 if wt.is_current {
-                    Some((
-                        "HEAD^".to_string(),
-                        "HEAD".to_string(),
-                        format!("wt:{} (HEAD^..HEAD)", wt.branch),
-                        true,
-                    ))
-                } else {
-                    Some((
-                        "HEAD".to_string(),
-                        wt_ref,
-                        format!("HEAD..wt:{}", wt.branch),
-                        false,
-                    ))
+                    let label = format!("wt:{} (HEAD^..HEAD)", wt.branch);
+                    return Some(last_commit("HEAD", label));
                 }
+                let label = format!("HEAD..wt:{}", wt.branch);
+                Some(versions("HEAD", &self.selected_ref_name()?, label))
             }
             GitTowerTab::Tags => {
-                let tag = self.selected_tag()?;
-                let left = if tag.is_checkpoint {
-                    tag.full_ref.clone()
-                } else {
-                    tag.name.clone()
-                };
-                Some((
-                    left,
-                    "HEAD".to_string(),
-                    format!("{}..HEAD", tag.name),
-                    false,
-                ))
+                let tag = self.selected_ref_name()?;
+                let label = format!("{}..HEAD", self.selected_tag()?.name);
+                Some(versions(&tag, "HEAD", label))
             }
             GitTowerTab::Dirty => None,
         }

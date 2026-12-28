@@ -105,7 +105,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if let crate::app::Modal::MiniEditor(ed) = &mut app.modal {
         app.ui_rects.editor = editor_view::render_mini_editor(frame, above_footer, ed);
     } else if let crate::app::Modal::GitTower(state) = &app.modal {
-        app.ui_rects.git_tower = git_tower::render_git_tower_modal(frame, above_footer, state);
+        let previous = &app.ui_rects.git_tower;
+        app.ui_rects.git_tower =
+            git_tower::render_git_tower_modal(frame, above_footer, state, previous);
     } else {
         if let crate::app::Modal::Help(help) = &app.modal {
             app.ui_rects.help_max_scroll = help::max_scroll(frame.area(), help, app);
@@ -608,6 +610,88 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn clicks_find_the_branch_below_the_title_of_the_remote_ones() {
+        use crate::app::GitTowerState;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        std::fs::write(&cfg, "Host web\n").unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+        let bundle = crate::git::parse_tower_bundle(
+            "ROOT\t/srv/app\n---BRANCHES---\n\
+             *\trefs/heads/feature/ours\tfeature/ours\tbbb2222\t\t\t\t1 day ago\tours\n \
+             \trefs/heads/main\tmain\taaa1111\torigin/main\t[behind 2]\t\t2 days ago\tfirst\n \
+             \trefs/remotes/origin/main\torigin/main\teee5555\t\t\t\t1 day ago\tthird\n \
+             \trefs/remotes/origin/theirs\torigin/theirs\tccc3333\t\t\t\t1 day ago\ttheirs\n\
+             ---TOPOLOGY---\nbbb2222 aaa1111\nccc3333 ddd4444\neee5555 ddd4444\n\
+             ddd4444 aaa1111\naaa1111\n",
+        );
+        let target = crate::git::GitTarget::Local {
+            dir: dir.path().to_string_lossy().into_owned(),
+        };
+        let mut tower = GitTowerState::new(SftpPane::Local, target, Default::default());
+        tower.bundle = bundle;
+        app.modal = Modal::GitTower(Box::new(tower));
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        let selected = |app: &App| match &app.modal {
+            Modal::GitTower(tower) => tower.selected_branch().unwrap().name.clone(),
+            _ => panic!("the window was closed"),
+        };
+        assert_eq!(
+            selected(&app),
+            "feature/ours",
+            "the current branch comes first"
+        );
+
+        for width in [80, 120] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            for (needle, expected) in [
+                ("origin/theirs", "origin/theirs"),
+                ("Only on origin (1)", "origin/theirs"),
+                ("● main", "main"),
+                ("Only on origin (1)", "main"),
+                ("feature/ours", "feature/ours"),
+            ] {
+                terminal.draw(|f| render(f, &mut app)).unwrap();
+                let row = buffer_text(&terminal)
+                    .lines()
+                    .position(|line| line.contains(needle))
+                    .unwrap();
+                app.handle_mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 10,
+                    row: row as u16,
+                    modifiers: KeyModifiers::NONE,
+                });
+                assert_eq!(selected(&app), expected, "{needle}");
+            }
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            let text = buffer_text(&terminal);
+            assert!(text.contains("↓2 to pull"), "{text}");
+            assert!(text.contains("↑1 ↓1 vs main"), "{text}");
+            assert!(text.contains("└─ ◉ feature/ours"), "{text}");
+        }
+    }
+
+    /// What the window asks Git for in the background.
+    fn compare_selection(tower: &mut crate::app::GitTowerState, repo: &std::path::Path) {
+        let what = tower.comparison_spec().unwrap();
+        let payload = crate::git::fetch_local_ref_changes_blocking(repo, &what).unwrap();
+        tower.ref_diff = crate::git::GitRefDiffSummary {
+            label: what.label,
+            kind: what.kind,
+            left_ref: payload.resolved_left,
+            right_ref: what.right,
+            files: payload.files,
+            commit_meta: payload.commit_meta,
+            mini_graph: payload.mini_graph,
+            loading: false,
+            error: None,
+        };
+    }
 
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
         let buf = terminal.backend().buffer();
@@ -1774,25 +1858,7 @@ mod tests {
             tower.bundle = bundle;
             tower.loading = false;
             tower.clamp_selection();
-            if let Some((left, right, label, is_single)) = tower.comparison_spec()
-                && let Some(payload) = crate::git::fetch_local_ref_changes_blocking(
-                    root.path(),
-                    &left,
-                    &right,
-                    is_single,
-                )
-            {
-                tower.ref_diff = crate::git::GitRefDiffSummary {
-                    label,
-                    left_ref: payload.resolved_left,
-                    right_ref: right,
-                    files: payload.files,
-                    commit_meta: payload.commit_meta,
-                    mini_graph: payload.mini_graph,
-                    loading: false,
-                    error: None,
-                };
-            }
+            compare_selection(tower, root.path());
         }
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let graph_txt = buffer_text(&terminal);
@@ -1817,28 +1883,16 @@ mod tests {
         // Switch to [2] Branches -> verify branch tree, divergence gauge (+1), and Mini-Graph
         app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        if let Modal::GitTower(ref mut tower) = app.modal
-            && let Some((left, right, label, is_single)) = tower.comparison_spec()
-            && let Some(payload) =
-                crate::git::fetch_local_ref_changes_blocking(root.path(), &left, &right, is_single)
-        {
-            tower.ref_diff = crate::git::GitRefDiffSummary {
-                label,
-                left_ref: payload.resolved_left,
-                right_ref: right,
-                files: payload.files,
-                commit_meta: payload.commit_meta,
-                mini_graph: payload.mini_graph,
-                loading: false,
-                error: None,
-            };
+        if let Modal::GitTower(ref mut tower) = app.modal {
+            compare_selection(tower, root.path());
         }
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let br_txt = buffer_text(&terminal);
-        assert!(br_txt.contains("↑Ahead ↓Behind"), "{br_txt}");
-        assert!(br_txt.contains("agent/ui"), "{br_txt}");
+        assert!(br_txt.contains("Own work"), "{br_txt}");
+        assert!(br_txt.contains("└─ ● agent/ui"), "{br_txt}");
         assert!(br_txt.contains("↑1"), "{br_txt}");
-        assert!(br_txt.contains("Mini-Graph: HEAD..agent/ui"), "{br_txt}");
+        assert!(br_txt.contains("agent/ui → main"), "{br_txt}");
+        assert!(br_txt.contains("What it adds (1 file"), "{br_txt}");
         assert!(br_txt.contains("ui.rs"), "{br_txt}");
 
         // Test live '/' filter on Branches
@@ -2001,6 +2055,7 @@ mod tests {
             tower.filter_active = true; // Tab clicks must still work even while filtering!
             tower.ref_diff = crate::git::GitRefDiffSummary {
                 label: "HEAD~1..HEAD".to_string(),
+                kind: crate::git::CompareKind::Versions,
                 left_ref: "HEAD~1".to_string(),
                 right_ref: "HEAD".to_string(),
                 files: vec![

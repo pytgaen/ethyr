@@ -1,4 +1,6 @@
 mod ai_context;
+mod branches;
+mod lanes;
 mod ops;
 mod radar;
 mod submodules;
@@ -6,6 +8,8 @@ mod tower;
 mod trust;
 
 pub use ai_context::*;
+pub use branches::*;
+pub use lanes::*;
 pub use ops::*;
 pub use radar::*;
 pub use submodules::*;
@@ -141,6 +145,17 @@ pub async fn run_shell_in_target_capped(
     timeout_secs: u64,
     max_stdout: usize,
 ) -> Result<String, String> {
+    let out = run_shell_for_bytes(target, mode, script, timeout_secs, max_stdout).await?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn run_shell_for_bytes(
+    target: &GitTarget,
+    mode: GitMode,
+    script: &str,
+    timeout_secs: u64,
+    max_stdout: usize,
+) -> Result<Vec<u8>, String> {
     let script = format!("{}{script}", shell_prelude(mode));
     match target {
         GitTarget::Local { dir } => {
@@ -157,9 +172,7 @@ pub async fn run_shell_in_target_capped(
             )
             .await
             {
-                Ok(out) if out.status.success() => {
-                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-                }
+                Ok(out) if out.status.success() => Ok(out.stdout),
                 Ok(out) => {
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     Err(if err.is_empty() {
@@ -204,9 +217,7 @@ pub async fn run_shell_in_target_capped(
             )
             .await
             {
-                Ok(out) if out.status.success() => {
-                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-                }
+                Ok(out) if out.status.success() => Ok(out.stdout),
                 Ok(out) => {
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     Err(if err.is_empty() {
@@ -450,18 +461,20 @@ branch refs/heads/agent/refactor
 main
 feat/done
 ---BRANCHES---
-*\trefs/heads/main\tmain\t1111111\torigin/main\t=\t2 hours ago\tRelease prep
- \trefs/heads/agent/refactor\tagent/refactor\t2222222\t\t\t5 minutes ago\tAgent UI split
- \trefs/heads/feat/done\tfeat/done\t3333333\t\t\t1 day ago\tMerged feature
+*\trefs/heads/main\tmain\t1111111\torigin/main\t=\t\t2 hours ago\tRelease prep
+ \trefs/heads/agent/refactor\tagent/refactor\t2222222\t\t\t\t5 minutes ago\tAgent UI split
+ \trefs/heads/feat/done\tfeat/done\t3333333\t\t\t\t1 day ago\tMerged feature
 ---TAGS---
-v0.2\t1111111\t2026-12-26\tRelease v0.2
-v0.1\t3333333\t2026-12-20\tInitial release
+v0.2\t1111111\t2026-12-26\t\tRelease v0.2
+v0.1\t3333333\t2026-12-20\t\tInitial release
+---TOPOLOGY---
+2222222 3333333
+1111111 3333333
+3333333
 ---GRAPH---
-* \x1f1111111\x1fHEAD -> main, tag: v0.2\x1fRelease prep\x1f2 hours ago\x1fAlice
-|\\
-| * \x1f2222222\x1fagent/refactor\x1fAgent UI split\x1f5 minutes ago\x1fBot
-|/
-* \x1f3333333\x1ftag: v0.1, feat/done\x1fInitial release\x1f1 day ago\x1fAlice
+2222222\x1f3333333\x1fagent/refactor\x1fAgent UI split\x1f5 minutes ago\x1fBot
+1111111\x1f3333333\x1fHEAD -> main, tag: v0.2\x1fRelease prep\x1f2 hours ago\x1fAlice
+3333333\x1f\x1ftag: v0.1, feat/done\x1fInitial release\x1f1 day ago\x1fAlice
 ";
         let bundle = parse_tower_bundle(sample);
         assert_eq!(bundle.worktrees.len(), 2);
@@ -479,13 +492,14 @@ v0.1\t3333333\t2026-12-20\tInitial release
         assert_eq!(bundle.tags.len(), 2);
         assert_eq!(bundle.tags[0].name, "v0.2");
 
-        assert_eq!(bundle.graph.len(), 5);
-        assert_eq!(bundle.graph[0].sha.as_deref(), Some("1111111"));
-        assert_eq!(bundle.graph[1].sha, None);
+        assert_eq!(bundle.graph.len(), 3);
+        assert_eq!(bundle.graph[0].sha, "2222222");
         assert_eq!(
-            bundle.graph[2].worktree_hint.as_deref(),
+            bundle.graph[0].worktree_hint.as_deref(),
             Some("app-wt-agent")
         );
+        assert_eq!(bundle.graph[1].subject, "Release prep");
+        assert_eq!(bundle.graph[1].lanes.branch.as_deref(), Some("main"));
     }
 
     #[test]
@@ -501,7 +515,7 @@ D\told.txt
 5\t0\t.env
 0\t12\told.txt
 ";
-        let payload = parse_ref_changes_payload(raw);
+        let payload = parse_ref_changes_payload(raw, &RefComparison::default());
         assert_eq!(payload.resolved_left, "v0.1");
         assert_eq!(payload.files.len(), 3);
         assert_eq!(payload.files[0].added, Some(18));
@@ -520,17 +534,14 @@ D\told.txt
         let sample = "\
 ROOT\t/srv/app
 ---BRANCHES---
-*\trefs/heads/develop\tdevelop\taaa1111\t\t\t10 minutes ago\tMain dev
- \trefs/heads/agent/ui\tagent/ui\tbbb2222\t\t\t5 minutes ago\tUI work
- \trefs/heads/agent/ui-tests\tagent/ui-tests\tccc3333\t\t\t2 minutes ago\tUI tests
----BRANCH_DIV---
-develop\t0\t0
-agent/ui\t0\t2
-agent/ui-tests\t0\t3
----BRANCH_TOPO---
-ccc3333\x1fbbb2222\x1fagent/ui-tests
-bbb2222\x1faaa1111\x1fagent/ui
-aaa1111\x1f\x1fHEAD -> develop
+*\trefs/heads/develop\tdevelop\taaa1111\t\t\t\t10 minutes ago\tMain dev
+ \trefs/heads/agent/ui\tagent/ui\tbbb2222\t\t\t\t5 minutes ago\tUI work
+ \trefs/heads/agent/ui-tests\tagent/ui-tests\tccc3333\t\t\t\t2 minutes ago\tUI tests
+---TOPOLOGY---
+ccc3333 bbb2222
+bbb2222 bbb1111
+bbb1111 aaa1111
+aaa1111
 ";
         let bundle = parse_tower_bundle(sample);
         assert_eq!(bundle.branches.len(), 3);
@@ -538,10 +549,10 @@ aaa1111\x1f\x1fHEAD -> develop
         assert_eq!(bundle.branches[0].tree_prefix, "");
         assert_eq!(bundle.branches[1].name, "agent/ui");
         assert_eq!(bundle.branches[1].tree_prefix, "└─ ");
-        assert_eq!(bundle.branches[1].ahead_head, 2);
+        assert_eq!(bundle.branches[1].apart, Some((2, 0)));
         assert_eq!(bundle.branches[2].name, "agent/ui-tests");
         assert_eq!(bundle.branches[2].tree_prefix, "   └─ ");
-        assert_eq!(bundle.branches[2].ahead_head, 3);
+        assert_eq!(bundle.branches[2].apart, Some((1, 0)));
     }
 
     #[test]
@@ -561,9 +572,9 @@ branch refs/heads/agent/fix
 /srv/app\t0
 /srv/app-wt\t4
 ---CHECKPOINTS---
-refs/ethyr/checkpoints/20261226-pre-agent\t20261226-pre-agent\t9999999\t3 minutes ago\tethyr checkpoint: pre-agent
+refs/ethyr/checkpoints/20261226-pre-agent\t20261226-pre-agent\t9999999\t3 minutes ago\t1111111111111111111111111111111111111111 8888888\tethyr checkpoint: pre-agent
 ---TAGS---
-v0.2\t1111111\t2026-12-26\tRelease v0.2
+v0.2\t7777777\t2026-12-26\t1111111\tRelease v0.2
 ";
         let bundle = parse_tower_bundle(sample);
         assert_eq!(bundle.worktrees[0].dirty_count, Some(0));
@@ -573,6 +584,11 @@ v0.2\t1111111\t2026-12-26\tRelease v0.2
         assert_eq!(bundle.tags[0].name, "20261226-pre-agent");
         assert!(!bundle.tags[1].is_checkpoint);
         assert_eq!(bundle.tags[1].name, "v0.2");
+        assert_eq!(bundle.tags[1].subject, "Release v0.2");
+        // Neither the object of the tag nor the one of the checkpoint is in the graph.
+        for tag in &bundle.tags {
+            assert!(same_commit(&tag.commit, "1111111"), "{tag:?}");
+        }
     }
 
     #[test]

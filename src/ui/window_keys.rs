@@ -158,6 +158,8 @@ pub fn git(tower: &GitTowerState) -> WindowKeys {
     const TABS: WindowKey = key("1-5", "tabs", "Go to a tab");
     const FILTER: WindowKey = key("/", "filter", "Filter the list");
     const DIFF: WindowKey = key("F", "diff", "Compare the selected file");
+    const VIEW: WindowKey = key("v", "view", "Read the file as it is in this version");
+    const IN_GRAPH: WindowKey = key("1", "in graph", "Go to its commit in the graph");
     const FETCH: WindowKey = key("f", "fetch", "Fetch all, forget deleted branches");
     const PULL: WindowKey = key("P", "pull", "Pull, by fast-forward only");
     const SAVE: WindowKey = key(
@@ -175,6 +177,7 @@ pub fn git(tower: &GitTowerState) -> WindowKeys {
                 FILTER,
                 listed("Enter", "Go to the changed files, then compare one"),
                 DIFF,
+                VIEW,
                 BASE,
                 SAVE,
                 FETCH,
@@ -192,6 +195,8 @@ pub fn git(tower: &GitTowerState) -> WindowKeys {
                 FETCH,
                 PULL,
                 DIFF,
+                VIEW,
+                IN_GRAPH,
                 FILTER,
                 BASE,
                 SAVE,
@@ -206,9 +211,11 @@ pub fn git(tower: &GitTowerState) -> WindowKeys {
                 key("=", "dual-pane", "Open the worktree in the other pane"),
                 key("d", "remove", "Remove the worktree"),
                 FILTER,
+                IN_GRAPH,
                 FETCH,
                 PULL,
                 DIFF,
+                VIEW,
                 BASE,
                 SAVE,
             ],
@@ -221,6 +228,8 @@ pub fn git(tower: &GitTowerState) -> WindowKeys {
                 key("R", "restore", "Restore the file from the checkpoint"),
                 key("d", "delete", "Delete the checkpoint"),
                 DIFF,
+                VIEW,
+                IN_GRAPH,
                 FILTER,
                 BASE,
                 FETCH,
@@ -330,24 +339,28 @@ pub fn preview(state: &FilePreviewState) -> WindowKeys {
         )
         .typing();
     }
-    let mut keys = vec![
-        key("/", "find", "Find in the file"),
-        key("e", "edit", "Edit in ethyr (same as F4)"),
-        if state.hex_mode {
-            key("h", "text", "Show as text")
-        } else {
-            key("h", "hex", "Show as hexadecimal")
-        },
-        if state.follow {
+    let mut keys = vec![key("/", "find", "Find in the file")];
+    if state.version.is_none() {
+        keys.push(key("e", "edit", "Edit in ethyr (same as F4)"));
+    }
+    keys.push(if state.hex_mode {
+        key("h", "text", "Show as text")
+    } else {
+        key("h", "hex", "Show as hexadecimal")
+    });
+    if state.version.is_none() {
+        keys.push(if state.follow {
             key("f", "stop following", "Stop following the end of the file")
         } else {
             key("f", "follow", "Follow the end of the file, like tail -f")
-        },
-        key("E", "$EDITOR", "Edit in $EDITOR (same as Shift+F4)"),
+        });
+        keys.push(key("E", "$EDITOR", "Edit in $EDITOR (same as Shift+F4)"));
+    }
+    keys.extend([
         key("g/G", "top/end", "Top / End of the file"),
         MOVE,
         listed("PgUp / PgDn", "Previous / Next page (Ctrl+U, Ctrl+D too)"),
-    ];
+    ]);
     let mut close = key("Esc", "close", "Close (same as q)");
     if !state.search_query.is_empty() {
         keys.insert(0, key("n/N", "next/prev", "Next / Previous match (F3 too)"));
@@ -680,25 +693,13 @@ mod tests {
         app.active_tab = ActiveTab::Sftp;
 
         let git = |tab, filter_active| {
-            Modal::GitTower(Box::new(GitTowerState {
-                pane: SftpPane::Local,
-                target: crate::git::GitTarget::Local {
-                    dir: dir.display().to_string(),
-                },
-                radar: Default::default(),
-                bundle: Default::default(),
-                tab,
-                focus: GitTowerFocus::Left,
-                selected: 0,
-                file_selected: 0,
-                filter: String::new(),
-                filter_active,
-                graph_all_branches: true,
-                base_ref: None,
-                ref_diff: Default::default(),
-                diff_request_id: 0,
-                loading: false,
-            }))
+            let target = crate::git::GitTarget::Local {
+                dir: dir.display().to_string(),
+            };
+            let mut tower = GitTowerState::new(SftpPane::Local, target, Default::default());
+            tower.tab = tab;
+            tower.filter_active = filter_active;
+            Modal::GitTower(Box::new(tower))
         };
         windows.push(git(GitTowerTab::Graph, true));
         for tab in [

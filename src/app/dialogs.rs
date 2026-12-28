@@ -143,12 +143,15 @@ impl App {
                 target,
                 branch,
                 force,
+                contained_in,
             } => {
                 let tx = self.event_tx.clone();
                 let message = format!("Deleted branch '{branch}'");
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
                     rt.spawn(async move {
-                        let result = git::delete_branch(&target, &branch, force).await;
+                        let result =
+                            git::delete_branch(&target, &branch, force, contained_in.as_deref())
+                                .await;
                         let _ = tx.send(AppEvent::GitActionFinished {
                             pane,
                             message,

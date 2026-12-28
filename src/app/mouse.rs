@@ -402,8 +402,9 @@ impl App {
                             }
                         } else {
                             tower.focus = GitTowerFocus::Left;
-                            tower.move_selection(false);
-                            moved_ref = tower.tab != GitTowerTab::Dirty;
+                            if tower.selected > 0 {
+                                moved_ref = tower.step(ListStep::Previous);
+                            }
                         }
                     }
                     MouseEventKind::ScrollDown => {
@@ -417,8 +418,9 @@ impl App {
                             }
                         } else {
                             tower.focus = GitTowerFocus::Left;
-                            tower.move_selection(true);
-                            moved_ref = tower.tab != GitTowerTab::Dirty;
+                            if tower.selected + 1 < tower.list_len() {
+                                moved_ref = tower.step(ListStep::Next);
+                            }
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -441,10 +443,7 @@ impl App {
                         {
                             tower.filter_active = false;
                             if tower.tab != tab {
-                                tower.tab = tab;
-                                tower.focus = GitTowerFocus::Left;
-                                tower.selected = 0;
-                                tower.clamp_selection();
+                                tower.show_tab(tab);
                                 moved_ref = tower.tab != GitTowerTab::Dirty;
                             } else {
                                 tower.focus = GitTowerFocus::Left;
@@ -469,26 +468,19 @@ impl App {
                             } else {
                                 UiRects::bordered_list_row(gt.top_pane, col, row)
                             };
-                            if let Some(rel_row) = rel_row {
-                                let idx = gt.top_offset + rel_row;
-                                let selectable = if tower.tab == GitTowerTab::Graph {
-                                    tower
-                                        .visible_graph_indices()
-                                        .get(idx)
-                                        .and_then(|&i| tower.bundle.graph.get(i))
-                                        .is_some_and(|e| e.sha.is_some())
-                                } else {
-                                    idx < tower.list_len()
-                                };
-                                if selectable {
-                                    let changed = tower.selected != idx;
-                                    tower.selected = idx;
-                                    tower.clamp_selection();
-                                    moved_ref = changed && tower.tab != GitTowerTab::Dirty;
-                                    if is_double {
-                                        activate_enter = true;
-                                    }
-                                }
+                            let idx = rel_row.map(|rel_row| gt.top_offset + rel_row);
+                            // A title between two groups is a row, but not an entry.
+                            let idx = match gt.top_divider {
+                                Some(title) if idx == Some(title) => None,
+                                Some(title) => idx.map(|idx| idx - usize::from(idx > title)),
+                                None => idx,
+                            };
+                            if let Some(idx) = idx.filter(|&idx| idx < tower.list_len()) {
+                                moved_ref =
+                                    tower.selected != idx && tower.tab != GitTowerTab::Dirty;
+                                tower.selected = idx;
+                                tower.clamp_selection();
+                                activate_enter = is_double;
                             }
                         } else if UiRects::contains(gt.files_table, col, row)
                             && tower.tab != GitTowerTab::Dirty
@@ -512,6 +504,10 @@ impl App {
                 }
 
                 self.modal = Modal::GitTower(tower);
+                if !matches!(mouse.kind, MouseEventKind::Moved) {
+                    self.go_to_commit();
+                    self.read_more_commits();
+                }
                 if moved_ref {
                     self.trigger_git_tower_ref_diff();
                 }

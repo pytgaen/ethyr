@@ -34,10 +34,79 @@ pub async fn read_file_at_ref(
         {
             Ok(String::new())
         }
-        Err(err) if err.contains("promisor") || err.contains("lazy fetching") => Err(format!(
-            "'{rel_path}' at {git_ref} is not in this partial clone yet — run `git show {spec}` in a shell to download it"
-        )),
-        Err(err) => Err(err),
+        Err(err) => Err(explain_missing(err, &spec)),
+    }
+}
+
+fn explain_missing(err: String, spec: &str) -> String {
+    if err.contains("promisor") || err.contains("lazy fetching") {
+        return format!(
+            "'{spec}' is not in this partial clone yet — run `git show {spec}` in a shell to download it"
+        );
+    }
+    err
+}
+
+/// Prints the size of the file, then its first `max` bytes.
+pub(super) fn build_file_version_script(spec: &str, max: usize) -> String {
+    let spec = sh_quote(spec);
+    format!(
+        "size=$(git cat-file -s {spec}) || exit 1\nprintf '%s\\n' \"$size\"\ngit cat-file blob {spec} | head -c {max}"
+    )
+}
+
+pub(super) fn split_first_line(out: &[u8]) -> (String, &[u8]) {
+    let mut parts = out.splitn(2, |&b| b == b'\n');
+    let line = String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
+    (line, parts.next().unwrap_or_default())
+}
+
+/// The first `max` bytes of a file as it was in `git_ref`, and its whole size.
+pub async fn read_file_version(
+    target: &GitTarget,
+    git_ref: &str,
+    rel_path: &str,
+    max: usize,
+) -> Result<(Vec<u8>, u64), String> {
+    validate_git_ref(git_ref)?;
+    let spec = format!("{git_ref}:{rel_path}");
+    let parse_size = |size: &str| {
+        let size = size.trim().parse::<u64>();
+        size.map_err(|_| format!("'{spec}' is not a file"))
+    };
+    let GitTarget::Local { dir } = target else {
+        let script = build_file_version_script(&spec, max);
+        let out = run_shell_for_bytes(
+            target,
+            GitMode::ReadOnly,
+            &script,
+            GIT_TIMEOUT_SECS,
+            max + 32,
+        )
+        .await
+        .map_err(|err| explain_missing(err, &spec))?;
+        let (size, bytes) = split_first_line(&out);
+        return Ok((bytes.to_vec(), parse_size(&size)?));
+    };
+
+    let size = run_git_args_capped(
+        target,
+        GitMode::ReadOnly,
+        &["cat-file", "-s", &spec],
+        GIT_TIMEOUT_SECS,
+        DEFAULT_GIT_MAX_STDOUT,
+    )
+    .await
+    .map_err(|err| explain_missing(err, &spec))?;
+    let size = parse_size(&size)?;
+    let mut cmd = Command::from(git_command(Path::new(dir), GitMode::ReadOnly));
+    cmd.args(["cat-file", "blob", &spec]);
+    let timeout = Duration::from_secs(GIT_TIMEOUT_SECS);
+    match run_capped_output(&mut cmd, timeout, max, DEFAULT_GIT_MAX_STDERR).await {
+        // Git fails when it is stopped in the middle of a large file.
+        Ok(out) if out.status.success() || out.stdout.len() == max => Ok((out.stdout, size)),
+        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Err(err) => Err(format!("Failed to read '{spec}': {err}")),
     }
 }
 
@@ -210,8 +279,24 @@ pub async fn checkout_remote_branch(
     }
 }
 
-pub async fn delete_branch(target: &GitTarget, branch: &str, force: bool) -> Result<(), String> {
+/// `contained_in` is a branch said to have all of its commits, which is checked again.
+pub async fn delete_branch(
+    target: &GitTarget,
+    branch: &str,
+    force: bool,
+    contained_in: Option<&str>,
+) -> Result<(), String> {
     validate_git_ref(branch)?;
+    if let Some(parent) = contained_in.filter(|_| force) {
+        validate_git_ref(parent)?;
+        let full = format!("refs/heads/{branch}");
+        let check = ["merge-base", "--is-ancestor", &full, parent];
+        run_git_args(target, &check, GIT_TIMEOUT_SECS)
+            .await
+            .map_err(|_| {
+                format!("'{branch}' has commits that {parent} does not have: press F5 to see them")
+            })?;
+    }
     let flag = if force { "-D" } else { "-d" };
     run_git_args(target, &["branch", flag, "--", branch], GIT_TIMEOUT_SECS)
         .await

@@ -3,7 +3,11 @@ use super::*;
 pub(super) fn render_file_preview_modal(frame: &mut Frame, area: Rect, preview: &FilePreviewState) {
     frame.render_widget(Clear, area);
 
-    let scope = if preview.is_remote { "Remote" } else { "Local" };
+    let scope = match &preview.version {
+        Some(version) => version.as_str(),
+        None if preview.is_remote => "Remote",
+        None => "Local",
+    };
     let trunc_badge = if preview.from_tail {
         " [tail 64 KB]"
     } else if preview.truncated {

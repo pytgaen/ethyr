@@ -287,9 +287,21 @@ impl App {
                                 preview.search_query.clear();
                                 preview.recompute_matches();
                                 self.modal = Modal::FilePreview(preview);
+                            } else if preview.version.is_some() {
+                                self.return_to_git_tower();
                             }
                         }
-                        KeyCode::Char('q') | KeyCode::Char('v') => {}
+                        KeyCode::Char('q') | KeyCode::Char('v') => {
+                            if preview.version.is_some() {
+                                self.return_to_git_tower();
+                            }
+                        }
+                        KeyCode::Char('e' | 'E' | 'f') | KeyCode::F(4)
+                            if preview.version.is_some() =>
+                        {
+                            self.set_info("A version from Git can only be read");
+                            self.modal = Modal::FilePreview(preview);
+                        }
                         KeyCode::Char('/') => {
                             preview.search_active = true;
                             self.modal = Modal::FilePreview(preview);
@@ -455,11 +467,7 @@ impl App {
             Modal::FileDiff(mut diff) => {
                 let max_scroll = diff.display_len().saturating_sub(1);
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => {
-                        if let Some(tower) = self.git_tower_return.take() {
-                            self.modal = Modal::GitTower(tower);
-                        }
-                    }
+                    KeyCode::Esc | KeyCode::Char('q') => self.return_to_git_tower(),
                     KeyCode::Down | KeyCode::Char('j') => {
                         diff.scroll = (diff.scroll + 1).min(max_scroll);
                         self.modal = Modal::FileDiff(diff);
@@ -911,6 +919,11 @@ impl App {
                         }
                         KeyCode::Enter => {
                             tower.filter_active = false;
+                            if tower.list_len() == 0 {
+                                self.modal = Modal::GitTower(tower);
+                                self.read_more_commits();
+                                return;
+                            }
                         }
                         KeyCode::Backspace => {
                             tower.filter.pop();
@@ -942,6 +955,15 @@ impl App {
                     }
                     return;
                 }
+                if let Some(step) = ListStep::of_key(key.code) {
+                    let moved = tower.step(step);
+                    self.modal = Modal::GitTower(tower);
+                    self.read_more_commits();
+                    if moved {
+                        self.trigger_git_tower_ref_diff();
+                    }
+                    return;
+                }
                 match key.code {
                     KeyCode::Esc => {
                         if !tower.filter.is_empty() {
@@ -961,60 +983,22 @@ impl App {
                         tower.focus = GitTowerFocus::Left;
                         self.modal = Modal::GitTower(tower);
                     }
-                    KeyCode::Char('1') => {
-                        tower.tab = GitTowerTab::Graph;
-                        tower.focus = GitTowerFocus::Left;
-                        tower.selected = 0;
-                        tower.clamp_selection();
+                    KeyCode::Char(key @ ('1'..='5' | '[' | ']')) => {
+                        tower.show_tab(match key {
+                            '1' => GitTowerTab::Graph,
+                            '2' => GitTowerTab::Branches,
+                            '3' => GitTowerTab::Worktrees,
+                            '4' => GitTowerTab::Tags,
+                            '5' => GitTowerTab::Dirty,
+                            '[' => tower.tab.prev(),
+                            _ => tower.tab.next(),
+                        });
                         self.modal = Modal::GitTower(tower);
+                        self.go_to_commit();
                         self.trigger_git_tower_ref_diff();
                     }
-                    KeyCode::Char('2') => {
-                        tower.tab = GitTowerTab::Branches;
-                        tower.focus = GitTowerFocus::Left;
-                        tower.selected = 0;
-                        tower.clamp_selection();
-                        self.modal = Modal::GitTower(tower);
-                        self.trigger_git_tower_ref_diff();
-                    }
-                    KeyCode::Char('3') => {
-                        tower.tab = GitTowerTab::Worktrees;
-                        tower.focus = GitTowerFocus::Left;
-                        tower.selected = 0;
-                        tower.clamp_selection();
-                        self.modal = Modal::GitTower(tower);
-                        self.trigger_git_tower_ref_diff();
-                    }
-                    KeyCode::Char('4') => {
-                        tower.tab = GitTowerTab::Tags;
-                        tower.focus = GitTowerFocus::Left;
-                        tower.selected = 0;
-                        tower.clamp_selection();
-                        self.modal = Modal::GitTower(tower);
-                        self.trigger_git_tower_ref_diff();
-                    }
-                    KeyCode::Char('5') => {
-                        tower.tab = GitTowerTab::Dirty;
-                        tower.focus = GitTowerFocus::Left;
-                        tower.selected = 0;
-                        tower.clamp_selection();
-                        self.modal = Modal::GitTower(tower);
-                    }
-                    KeyCode::Char(']') => {
-                        tower.tab = tower.tab.next();
-                        tower.focus = GitTowerFocus::Left;
-                        tower.selected = 0;
-                        tower.clamp_selection();
-                        self.modal = Modal::GitTower(tower);
-                        self.trigger_git_tower_ref_diff();
-                    }
-                    KeyCode::Char('[') => {
-                        tower.tab = tower.tab.prev();
-                        tower.focus = GitTowerFocus::Left;
-                        tower.selected = 0;
-                        tower.clamp_selection();
-                        self.modal = Modal::GitTower(tower);
-                        self.trigger_git_tower_ref_diff();
+                    KeyCode::Char('v') if tower.tab != GitTowerTab::Dirty => {
+                        self.show_git_file_version(tower);
                     }
                     KeyCode::Tab | KeyCode::BackTab => {
                         if tower.tab != GitTowerTab::Dirty {
@@ -1027,7 +1011,6 @@ impl App {
                     }
                     KeyCode::Char('a') if tower.tab == GitTowerTab::Graph => {
                         tower.graph_all_branches = !tower.graph_all_branches;
-                        tower.selected = 0;
                         tower.loading = true;
                         let mode = if tower.graph_all_branches {
                             "All branches"
@@ -1064,114 +1047,6 @@ impl App {
                     KeyCode::Right | KeyCode::Char('l') if tower.tab != GitTowerTab::Dirty => {
                         tower.focus = GitTowerFocus::Files;
                         self.modal = Modal::GitTower(tower);
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        let mut reload_diff = false;
-                        match tower.focus {
-                            GitTowerFocus::Left => {
-                                tower.move_selection(true);
-                                reload_diff = tower.tab != GitTowerTab::Dirty;
-                            }
-                            GitTowerFocus::Files => {
-                                let flen = tower.ref_diff.files.len();
-                                if flen > 0 {
-                                    tower.file_selected = (tower.file_selected + 1) % flen;
-                                }
-                            }
-                        }
-                        self.modal = Modal::GitTower(tower);
-                        if reload_diff {
-                            self.trigger_git_tower_ref_diff();
-                        }
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        let mut reload_diff = false;
-                        match tower.focus {
-                            GitTowerFocus::Left => {
-                                tower.move_selection(false);
-                                reload_diff = tower.tab != GitTowerTab::Dirty;
-                            }
-                            GitTowerFocus::Files => {
-                                let flen = tower.ref_diff.files.len();
-                                if flen > 0 {
-                                    tower.file_selected = (tower.file_selected + flen - 1) % flen;
-                                }
-                            }
-                        }
-                        self.modal = Modal::GitTower(tower);
-                        if reload_diff {
-                            self.trigger_git_tower_ref_diff();
-                        }
-                    }
-                    KeyCode::Home => {
-                        let mut reload_diff = false;
-                        match tower.focus {
-                            GitTowerFocus::Left => {
-                                tower.selected = 0;
-                                reload_diff = tower.tab != GitTowerTab::Dirty;
-                            }
-                            GitTowerFocus::Files => {
-                                tower.file_selected = 0;
-                            }
-                        }
-                        self.modal = Modal::GitTower(tower);
-                        if reload_diff {
-                            self.trigger_git_tower_ref_diff();
-                        }
-                    }
-                    KeyCode::End => {
-                        let mut reload_diff = false;
-                        match tower.focus {
-                            GitTowerFocus::Left => {
-                                tower.selected = tower.list_len().saturating_sub(1);
-                                reload_diff = tower.tab != GitTowerTab::Dirty;
-                            }
-                            GitTowerFocus::Files => {
-                                tower.file_selected = tower.ref_diff.files.len().saturating_sub(1);
-                            }
-                        }
-                        self.modal = Modal::GitTower(tower);
-                        if reload_diff {
-                            self.trigger_git_tower_ref_diff();
-                        }
-                    }
-                    KeyCode::PageDown => {
-                        let mut reload_diff = false;
-                        match tower.focus {
-                            GitTowerFocus::Left => {
-                                let len = tower.list_len();
-                                if len > 0 {
-                                    tower.selected = (tower.selected + 10).min(len - 1);
-                                    reload_diff = tower.tab != GitTowerTab::Dirty;
-                                }
-                            }
-                            GitTowerFocus::Files => {
-                                let flen = tower.ref_diff.files.len();
-                                if flen > 0 {
-                                    tower.file_selected = (tower.file_selected + 10).min(flen - 1);
-                                }
-                            }
-                        }
-                        self.modal = Modal::GitTower(tower);
-                        if reload_diff {
-                            self.trigger_git_tower_ref_diff();
-                        }
-                    }
-                    KeyCode::PageUp => {
-                        let mut reload_diff = false;
-                        match tower.focus {
-                            GitTowerFocus::Left => {
-                                tower.selected = tower.selected.saturating_sub(10);
-                                reload_diff = tower.tab != GitTowerTab::Dirty;
-                            }
-                            GitTowerFocus::Files => {
-                                tower.file_selected = tower.file_selected.saturating_sub(10);
-                            }
-                        }
-                        self.modal = Modal::GitTower(tower);
-                        if reload_diff {
-                            self.trigger_git_tower_ref_diff();
-                        }
                     }
                     KeyCode::Char('b') if tower.tab != GitTowerTab::Dirty => {
                         if let Some(sel_ref) = tower.selected_ref_name() {
@@ -1278,16 +1153,7 @@ impl App {
                             } else {
                                 self.modal = Modal::GitTower(tower);
                             }
-                        } else if let Some(file) = tower
-                            .ref_diff
-                            .files
-                            .get(
-                                tower
-                                    .file_selected
-                                    .min(tower.ref_diff.files.len().saturating_sub(1)),
-                            )
-                            .cloned()
-                        {
+                        } else if let Some(file) = tower.selected_file().cloned() {
                             let target = tower.target.clone();
                             let left = tower.ref_diff.left_ref.clone();
                             let right = tower.ref_diff.right_ref.clone();
@@ -1307,16 +1173,7 @@ impl App {
                                 self.modal = Modal::GitTower(tower);
                             }
                         } else if tower.focus == GitTowerFocus::Files {
-                            if let Some(file) = tower
-                                .ref_diff
-                                .files
-                                .get(
-                                    tower
-                                        .file_selected
-                                        .min(tower.ref_diff.files.len().saturating_sub(1)),
-                                )
-                                .cloned()
-                            {
+                            if let Some(file) = tower.selected_file().cloned() {
                                 let target = tower.target.clone();
                                 let left = tower.ref_diff.left_ref.clone();
                                 let right = tower.ref_diff.right_ref.clone();
@@ -1498,7 +1355,9 @@ impl App {
                                 );
                                 self.modal = Modal::GitTower(tower);
                             } else {
+                                let contained_in = br.contained_in().cloned();
                                 let force = !br.merged_into_head;
+                                let loses_commits = force && contained_in.is_none();
                                 let (title, guard) = match &tower.target {
                                     GitTarget::Remote { alias, .. }
                                         if self.is_protected_alias(alias) =>
@@ -1509,7 +1368,7 @@ impl App {
                                         )
                                     }
                                     _ => (
-                                        if force {
+                                        if loses_commits {
                                             "Force-Delete Unmerged Branch".to_string()
                                         } else {
                                             "Delete Merged Branch".to_string()
@@ -1517,13 +1376,24 @@ impl App {
                                         ConfirmGuard::YOnly,
                                     ),
                                 };
-                                let msg = if force {
-                                    format!(
+                                let msg = match (&contained_in, &br.parent, br.apart) {
+                                    _ if !force => {
+                                        format!("Delete merged local branch '{}'?", br.name)
+                                    }
+                                    (Some(parent), ..) => format!(
+                                        "Delete local branch '{}'? All of its commits are in {}.",
+                                        br.name, parent.name
+                                    ),
+                                    (None, Some(parent), Some((ahead, _))) => format!(
+                                        "Branch '{}' has {ahead} commit{} that {} does not have. Force-delete with `git branch -D`?",
+                                        br.name,
+                                        if ahead == 1 { "" } else { "s" },
+                                        parent.name
+                                    ),
+                                    _ => format!(
                                         "Branch '{}' is NOT merged into HEAD. Force-delete with `git branch -D`?",
                                         br.name
-                                    )
-                                } else {
-                                    format!("Delete merged local branch '{}'?", br.name)
+                                    ),
                                 };
                                 let pane = tower.pane;
                                 let target = tower.target.clone();
@@ -1536,6 +1406,7 @@ impl App {
                                         target,
                                         branch: br.name,
                                         force,
+                                        contained_in: contained_in.map(|parent| parent.newest),
                                     },
                                 };
                             }

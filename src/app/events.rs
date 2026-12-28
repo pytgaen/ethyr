@@ -985,23 +985,30 @@ impl App {
                 }
                 if let Modal::GitTower(ref mut tower) = self.modal
                     && tower.pane == pane
+                    && let Some(radar) = radar
                 {
-                    tower.loading = false;
-                    if let Some(r) = radar {
-                        tower.radar = r;
-                        tower.clamp_selection();
-                    }
+                    tower.radar = radar;
+                    tower.clamp_selection();
                 }
             }
             AppEvent::GitTowerBundleLoaded { pane, result } => {
                 let mut should_load_diff = false;
-                if let Modal::GitTower(ref mut tower) = self.modal
+                if let Some(tower) = self.git_tower()
                     && tower.pane == pane
                 {
                     tower.loading = false;
+                    tower.reading_older = false;
                     match result {
                         Ok(bundle) => {
+                            let first_time = tower.bundle.branches.is_empty();
+                            let commit = match tower.tab {
+                                GitTowerTab::Graph => tower.selected_ref_name(),
+                                _ => None,
+                            };
                             tower.bundle = bundle;
+                            if first_time || !commit.is_none_or(|c| tower.select_commit(&c)) {
+                                tower.select_first();
+                            }
                             tower.clamp_selection();
                             should_load_diff = tower.tab != GitTowerTab::Dirty;
                         }
@@ -1011,60 +1018,52 @@ impl App {
                     }
                 }
                 if should_load_diff {
+                    self.go_to_commit();
                     self.trigger_git_tower_ref_diff();
                 }
             }
+            AppEvent::GitMoreCommitsLoaded {
+                pane,
+                asked,
+                result,
+            } => self.more_commits_loaded(pane, asked, result),
             AppEvent::GitRefChangesLoaded {
                 request_id,
-                label,
-                right_ref,
+                what,
                 result,
             } => {
-                if let Modal::GitTower(ref mut tower) = self.modal
+                if let Some(tower) = self.git_tower()
                     && tower.diff_request_id == request_id
                 {
-                    match result {
+                    let shown = GitRefDiffSummary {
+                        label: what.label,
+                        kind: what.kind,
+                        right_ref: what.right,
+                        ..GitRefDiffSummary::default()
+                    };
+                    tower.ref_diff = match result {
                         Ok(payload) => {
-                            tower.ref_diff = GitRefDiffSummary {
-                                label,
+                            tower.file_selected = 0;
+                            GitRefDiffSummary {
                                 left_ref: payload.resolved_left,
-                                right_ref,
                                 files: payload.files,
                                 commit_meta: payload.commit_meta,
                                 mini_graph: payload.mini_graph,
-                                loading: false,
-                                error: None,
-                            };
-                            tower.file_selected = 0;
+                                ..shown
+                            }
                         }
-                        Err(err) => {
-                            tower.ref_diff = GitRefDiffSummary {
-                                label,
-                                left_ref: String::new(),
-                                right_ref,
-                                files: Vec::new(),
-                                commit_meta: None,
-                                mini_graph: Vec::new(),
-                                loading: false,
-                                error: Some(err),
-                            };
-                        }
-                    }
+                        Err(err) => GitRefDiffSummary {
+                            error: Some(err),
+                            ..shown
+                        },
+                    };
                 }
             }
             AppEvent::GitDiffLoaded { result } => {
-                self.sftp.busy_label = None;
-                match result {
-                    Ok(diff) => {
-                        self.modal = Modal::FileDiff(diff);
-                    }
-                    Err(err) => {
-                        if let Some(tower) = self.git_tower_return.take() {
-                            self.modal = Modal::GitTower(tower);
-                        }
-                        self.set_error(err);
-                    }
-                }
+                self.show_from_git_tower(result.map(Modal::FileDiff));
+            }
+            AppEvent::GitFileLoaded { result } => {
+                self.show_from_git_tower(result.map(Modal::FilePreview));
             }
             AppEvent::GitActionFinished {
                 pane,
@@ -1085,9 +1084,7 @@ impl App {
                     SftpPane::Remote => self.trigger_remote_refresh(),
                 }
                 self.refresh_git_radar(pane);
-                if matches!(self.modal, Modal::GitTower(_)) {
-                    self.refresh_git_tower_bundle();
-                }
+                self.refresh_git_tower_bundle();
             }
             AppEvent::FindFinished {
                 pane,
@@ -1287,6 +1284,24 @@ impl App {
 
     pub(super) fn is_current_connection(&self, connection: u64) -> bool {
         self.sftp.client_for_connection(connection).is_some()
+    }
+
+    /// Show what was opened from the Git window, or go back to it.
+    fn show_from_git_tower(&mut self, result: Result<Modal, String>) {
+        self.sftp.busy_label = None;
+        match result {
+            Ok(modal) => self.modal = modal,
+            Err(err) => {
+                self.return_to_git_tower();
+                self.set_error(err);
+            }
+        }
+    }
+
+    pub(super) fn return_to_git_tower(&mut self) {
+        if let Some(tower) = self.git_tower_return.take() {
+            self.modal = Modal::GitTower(tower);
+        }
     }
 
     /// Show the outcome of a background task, unless the user has a dialog open: replacing it

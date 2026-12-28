@@ -261,11 +261,32 @@ mod tests {
         }
 
         async fn assert_tower_quiet(&self, what: &str) {
-            let _ = fetch_tower_bundle(&self.target(), true).await.unwrap();
+            let _ = fetch_tower_bundle(&self.target(), true, GRAPH_COMMITS)
+                .await
+                .unwrap();
             assert!(!self.proof().exists(), "{what}: local tower ran a command");
-            self.over_ssh(&build_tower_script(true)).await;
+            self.over_ssh(&build_tower_script(true, GRAPH_COMMITS, 3000))
+                .await;
             assert!(!self.proof().exists(), "{what}: remote tower ran a command");
-            let _ = fetch_ref_changes(&self.target(), "", "HEAD", true).await;
+            for kind in [
+                CompareKind::Commit,
+                CompareKind::Versions,
+                CompareKind::SinceFork,
+            ] {
+                let what = RefComparison {
+                    left: if kind == CompareKind::Commit {
+                        ""
+                    } else {
+                        "HEAD"
+                    }
+                    .to_string(),
+                    right: "HEAD".to_string(),
+                    label: String::new(),
+                    kind,
+                };
+                let _ = fetch_ref_changes(&self.target(), &what).await;
+                self.over_ssh(&build_ref_changes_script(&what)).await;
+            }
             let _ = read_file_at_ref(&self.target(), "HEAD", "a.txt").await;
             let file = self.repo().join("a.txt").to_string_lossy().into_owned();
             let _ = build_local_git_diff_context(&self.repo().to_string_lossy(), &[file]);
@@ -446,7 +467,9 @@ mod tests {
                 .and_then(|w| w.dirty_count)
         };
         std::fs::write(linked.join("new.md"), "x\n").unwrap();
-        let bundle = fetch_tower_bundle(&trap.target(), true).await.unwrap();
+        let bundle = fetch_tower_bundle(&trap.target(), true, GRAPH_COMMITS)
+            .await
+            .unwrap();
         assert_eq!(status(&bundle), Some(1));
 
         // The registered path now holds a repository with a filter of its own.
