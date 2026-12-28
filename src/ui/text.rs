@@ -1,11 +1,22 @@
 //! Fitting names into narrow columns without making them ambiguous.
 
 use std::borrow::Cow;
+use std::path::Path;
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Span;
 
 const ELLIPSIS: char = '…';
+
+/// `path` as people write it: from `~` when it is in the home directory.
+pub fn from_home(path: &Path) -> String {
+    let home = dirs::home_dir().filter(|home| home.parent().is_some());
+    match home.and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
 
 pub fn width(text: &str) -> usize {
     Span::raw(text).width()
@@ -101,6 +112,18 @@ pub fn column_widths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_of_the_home_directory_starts_with_a_tilde() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(from_home(&home), "~");
+        assert_eq!(from_home(&home.join(".ssh/config")), "~/.ssh/config");
+        assert_eq!(from_home(Path::new("/etc/hosts")), "/etc/hosts");
+        // Another user, whose name starts the same way.
+        let mut other = home.into_os_string();
+        other.push("2/notes");
+        assert_eq!(from_home(Path::new(&other)), other.to_string_lossy());
+    }
 
     #[test]
     fn similar_names_stay_distinct() {

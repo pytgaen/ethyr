@@ -194,6 +194,31 @@ impl TunnelManager {
         Ok(())
     }
 
+    /// A process that does nothing, counted as a running tunnel.
+    #[cfg(test)]
+    pub(crate) fn pretend_running(&mut self, host_alias: &str, spec: &str) {
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("sleep");
+        let key = TunnelKey {
+            host_alias: host_alias.into(),
+            rule: ForwardRule::new(crate::config::ForwardKind::Local, spec),
+        };
+        self.processes.insert(
+            key,
+            ManagedProcess {
+                pid: child.id(),
+                child,
+                started_at: Local::now(),
+                stderr_buf: Arc::default(),
+                stderr_done: Arc::default(),
+                _sanitized_config: None,
+            },
+        );
+    }
+
     pub fn stop(&mut self, key: &TunnelKey) -> bool {
         if let Some(mut proc) = self.processes.remove(key) {
             let _ = proc.child.start_kill();

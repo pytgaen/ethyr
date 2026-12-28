@@ -5,7 +5,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Gauge, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Gauge, Paragraph, Wrap};
 
 use crate::app::{App, Button};
 use crate::sftp::format_size;
@@ -170,10 +170,9 @@ pub fn render_sync_run(frame: &mut Frame, app: &App) -> Vec<Button> {
     } else {
         format!(" Sync with {}{mode} ", sync.job.host_alias)
     };
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_teal()))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -458,7 +457,7 @@ mod tests {
         for (text, expected) in [
             ("Dry run", (push, true, true, false, false)),
             ("Watch", (push, false, true, false, true)),
-            ("Keep the files", (push, false, false, false, true)),
+            ("Keep files", (push, false, false, false, true)),
             ("Delete every", (push, false, false, true, true)),
             ("Local → Remote", (pull, false, false, true, true)),
             ("flip", (push, false, false, true, true)),

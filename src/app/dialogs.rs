@@ -347,6 +347,10 @@ impl App {
                     });
                 });
             }
+            DeleteAction::AllTunnels => {
+                self.tunnels.stop_all();
+                self.set_info("Stopped all tunnels");
+            }
             DeleteAction::Bookmark { index, name } => {
                 if self.bookmarks.remove(index).is_some() {
                     self.set_success(format!("Deleted bookmark '{name}'"));

@@ -2,12 +2,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::app::{App, ModalListRect, SettingsModalState};
 use crate::config::settings::{SettingKind, SettingSource};
 use crate::ui::modals::centered_rect;
-use crate::ui::theme;
+use crate::ui::text::{from_home, truncate_end, width};
+use crate::ui::{theme, window_keys};
 
 pub fn render_settings_modal(
     frame: &mut Frame,
@@ -20,11 +21,10 @@ pub fn render_settings_modal(
     let area = centered_rect(pct_x, height, full);
     frame.render_widget(Clear, area);
 
-    let title = format!(" Settings · {} ", app.settings.config_path.display());
-    let block = Block::default()
+    let title = format!(" Settings · {} ", from_home(&app.settings.config_path));
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -246,17 +246,21 @@ pub fn render_settings_modal(
             Span::styled("— ", theme::muted_style()),
             Span::styled(desc.description, Style::default().fg(theme::text_primary())),
         ]));
+        const DEFAULT: &str = " Default: ";
+        const VALUES: &str = "   •   Values: ";
+        let taken = width(DEFAULT) + width(&desc.default_display) + width(VALUES);
+        let room = (chunks[2].width as usize).saturating_sub(taken);
         detail_lines.push(Line::from(vec![
-            Span::styled(" Default: ", theme::muted_style()),
+            Span::styled(DEFAULT, theme::muted_style()),
             Span::styled(
                 &desc.default_display,
                 Style::default()
                     .fg(theme::accent_green())
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("   •   Values: ", theme::muted_style()),
+            Span::styled(VALUES, theme::muted_style()),
             Span::styled(
-                desc.possible_values,
+                truncate_end(desc.possible_values, room),
                 Style::default().fg(theme::accent_teal()),
             ),
         ]));
@@ -281,31 +285,8 @@ pub fn render_settings_modal(
         detail_lines.push(Line::raw(""));
     }
 
-    let hints = if state.editing_buffer.is_some() {
-        Line::from(vec![
-            Span::styled(" Enter", theme::key_badge_style()),
-            Span::styled(" Save value  ", theme::muted_style()),
-            Span::styled("Ctrl+U", theme::key_badge_style()),
-            Span::styled(" Clear  ", theme::muted_style()),
-            Span::styled("Esc", theme::key_badge_style()),
-            Span::styled(" Cancel edit", theme::muted_style()),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(" ←/→/Space", theme::key_badge_style()),
-            Span::styled(" Change  ", theme::muted_style()),
-            Span::styled("Enter", theme::key_badge_style()),
-            Span::styled(" Edit  ", theme::muted_style()),
-            Span::styled("Bksp/r", theme::key_badge_style()),
-            Span::styled(" Reset default  ", theme::muted_style()),
-            Span::styled("/", theme::key_badge_style()),
-            Span::styled(" Filter  ", theme::muted_style()),
-            Span::styled("E", theme::key_badge_style()),
-            Span::styled(" Raw TOML  ", theme::muted_style()),
-            Span::styled("Esc/q", theme::key_badge_style()),
-            Span::styled(" Close", theme::muted_style()),
-        ])
-    };
+    let keys = window_keys::settings(state.editing_buffer.is_some(), state.filter_active);
+    let hints = keys.line(None, chunks[2].width);
     detail_lines.push(hints);
 
     frame.render_widget(Paragraph::new(detail_lines), chunks[2]);

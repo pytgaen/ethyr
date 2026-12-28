@@ -2,13 +2,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 
-use crate::editor::{EditorBarMode, MiniEditor, SyntaxKind};
+use crate::editor::{EditorBarMode, MiniEditor};
 use crate::text_encoding::TextEncoding;
 use crate::ui::editor_syntax::style_line_chars;
-use crate::ui::text::{truncate_middle, width};
-use crate::ui::theme;
+use crate::ui::text::{truncate_end, truncate_middle, width};
+use crate::ui::{theme, window_keys};
 
 #[derive(Debug, Default, Clone)]
 pub struct EditorLayoutRect {
@@ -17,36 +17,12 @@ pub struct EditorLayoutRect {
     pub visual_row_map: Vec<(usize, usize)>,
 }
 
-/// Render the built-in mini-editor modal and return its hit-test layout for mouse clicks/drags.
-pub fn render_mini_editor(frame: &mut Frame, editor: &mut MiniEditor) -> EditorLayoutRect {
-    render_mini_editor_mode(frame, editor, false)
-}
-
-/// Render the built-in mini-editor edge-to-edge (standalone `ethyr file edit` mode).
-pub fn render_mini_editor_fullscreen(
+/// Render the built-in mini-editor over all of `area`.
+pub fn render_mini_editor(
     frame: &mut Frame,
+    area: Rect,
     editor: &mut MiniEditor,
 ) -> EditorLayoutRect {
-    render_mini_editor_mode(frame, editor, true)
-}
-
-fn render_mini_editor_mode(
-    frame: &mut Frame,
-    editor: &mut MiniEditor,
-    fullscreen: bool,
-) -> EditorLayoutRect {
-    let full = frame.area();
-    let area = if !fullscreen && full.width >= 90 && full.height >= 26 {
-        Rect {
-            x: full.x + 2,
-            y: full.y + 1,
-            width: full.width.saturating_sub(4),
-            height: full.height.saturating_sub(2),
-        }
-    } else {
-        full
-    };
-
     frame.render_widget(Clear, area);
 
     let is_prod = editor.target.is_prod();
@@ -88,7 +64,7 @@ fn render_mini_editor_mode(
     let location = editor.target.location_label();
     let title = format!("{before}{}{after}", truncate_middle(&location, room));
 
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(
             Style::default()
@@ -99,7 +75,6 @@ fn render_mini_editor_mode(
                 })
                 .add_modifier(Modifier::BOLD),
         )
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -455,10 +430,7 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, editor: &mut MiniEditor) {
                     Span::styled("[Aa]", case_st),
                     Span::raw(" "),
                     Span::styled("[W]", word_st),
-                    Span::styled(
-                        "   Enter:next • Shift+Enter/Alt+p:prev • Alt+c:case • Alt+w:word • Esc",
-                        theme::muted_style(),
-                    ),
+                    Span::raw("  "),
                 ])
             }
             EditorBarMode::Replace {
@@ -523,10 +495,7 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, editor: &mut MiniEditor) {
                     Span::styled("[Aa]", case_st),
                     Span::raw(" "),
                     Span::styled("[W]", word_st),
-                    Span::styled(
-                        "  Tab:field • Enter:next • Ctrl+A:all • Alt+C/W • Esc",
-                        theme::muted_style(),
-                    ),
+                    Span::raw("  "),
                 ])
             }
             EditorBarMode::GoToLine { value } => Line::from(vec![
@@ -542,83 +511,28 @@ fn render_bottom_bar(frame: &mut Frame, area: Rect, editor: &mut MiniEditor) {
                         .fg(theme::text_primary())
                         .bg(theme::bg_highlight()),
                 ),
-                Span::styled("   (Enter: jump • Esc: cancel)", theme::muted_style()),
+                Span::raw("  "),
             ]),
             EditorBarMode::Normal => {
                 let active_diag = editor
                     .diagnostic_on_line(editor.cursor_row)
                     .or_else(|| editor.diagnostics.first());
-                if let Some(hint) = &editor.status_hint {
-                    Line::from(vec![
-                        Span::styled(
-                            format!(" {hint}  •  "),
-                            Style::default().fg(theme::accent_teal()),
-                        ),
-                        Span::styled("Ctrl+S", theme::key_badge_style()),
-                        Span::styled(" Save  ", theme::muted_style()),
-                        Span::styled("Ctrl+F/H", theme::key_badge_style()),
-                        Span::styled(" Find/Repl  ", theme::muted_style()),
-                        Span::styled("Esc", theme::key_badge_style()),
-                        Span::styled(" Close", theme::muted_style()),
-                    ])
-                } else if let Some(diag) = active_diag {
-                    let mut spans = vec![
-                        Span::styled(
-                            format!(" ✗ L{}: {}  ", diag.line + 1, diag.message),
-                            Style::default()
-                                .fg(theme::accent_red())
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled("Alt+E", theme::key_badge_style()),
-                        Span::styled(" jump  ", theme::muted_style()),
-                    ];
-                    if editor.syntax == SyntaxKind::Json {
-                        spans.push(Span::styled("Alt+F/M", theme::key_badge_style()));
-                        spans.push(Span::styled(" Fmt/Min  ", theme::muted_style()));
-                    }
-                    spans.push(Span::styled("Ctrl+S", theme::key_badge_style()));
-                    spans.push(Span::styled(" Save", theme::muted_style()));
-                    Line::from(spans)
-                } else if area.width < 115 {
-                    Line::from(vec![
-                        Span::styled(" Ctrl+S", theme::key_badge_style()),
-                        Span::styled(" Save ", theme::muted_style()),
-                        Span::styled("Ctrl+F/H", theme::key_badge_style()),
-                        Span::styled(" Find ", theme::muted_style()),
-                        Span::styled("Ctrl+C/X/V", theme::key_badge_style()),
-                        Span::styled(" Clip ", theme::muted_style()),
-                        Span::styled("Ctrl+/", theme::key_badge_style()),
-                        Span::styled(" Cmt ", theme::muted_style()),
-                        Span::styled("Alt+Z", theme::key_badge_style()),
-                        Span::styled(" Wrap ", theme::muted_style()),
-                        Span::styled("Esc", theme::key_badge_style()),
-                        Span::styled(" Close", theme::muted_style()),
-                    ])
+                let half = area.width as usize / 2;
+                let lead = if let Some(hint) = &editor.status_hint {
+                    let style = Style::default().fg(theme::accent_teal());
+                    Some((hint.clone(), style))
                 } else {
-                    let mut spans = vec![
-                        Span::styled(" Ctrl+S", theme::key_badge_style()),
-                        Span::styled(" Save  ", theme::muted_style()),
-                        Span::styled("Ctrl+F/H", theme::key_badge_style()),
-                        Span::styled(" Find/Repl  ", theme::muted_style()),
-                        Span::styled("Ctrl+C/X/V", theme::key_badge_style()),
-                        Span::styled(" Clip  ", theme::muted_style()),
-                        Span::styled("Ctrl+Z/Y", theme::key_badge_style()),
-                        Span::styled(" Undo/Redo  ", theme::muted_style()),
-                        Span::styled("Ctrl+/", theme::key_badge_style()),
-                        Span::styled(" Cmt  ", theme::muted_style()),
-                        Span::styled("Alt+↑↓", theme::key_badge_style()),
-                        Span::styled(" Move  ", theme::muted_style()),
-                        Span::styled("Alt+Z", theme::key_badge_style()),
-                        Span::styled(" Wrap  ", theme::muted_style()),
-                    ];
-                    if editor.syntax == SyntaxKind::Json {
-                        spans.push(Span::styled("Alt+F/M", theme::key_badge_style()));
-                        spans.push(Span::styled(" Fmt/Min  ", theme::muted_style()));
-                    }
-                    spans.push(Span::styled("Esc", theme::key_badge_style()));
-                    spans.push(Span::styled(" Close", theme::muted_style()));
-                    Line::from(spans)
-                }
+                    active_diag.map(|diag| {
+                        let style = Style::default()
+                            .fg(theme::accent_red())
+                            .add_modifier(Modifier::BOLD);
+                        (format!("✗ L{}: {}", diag.line + 1, diag.message), style)
+                    })
+                };
+                let lead = lead.map(|(text, style)| {
+                    Span::styled(format!("{}   ", truncate_end(&text, half)), style)
+                });
+                window_keys::editor(editor).line(lead, area.width)
             }
         }
     };

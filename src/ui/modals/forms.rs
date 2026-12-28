@@ -13,10 +13,9 @@ pub(super) fn render_host_form(frame: &mut Frame, form: &HostFormState) {
         " Add SSH Host ".to_string()
     };
 
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -96,14 +95,7 @@ pub(super) fn render_host_form(frame: &mut Frame, form: &HostFormState) {
                 .add_modifier(Modifier::BOLD),
         )));
     } else {
-        lines.push(Line::from(vec![
-            Span::styled("  Tab/↑↓", theme::key_badge_style()),
-            Span::styled(" navigate  ", theme::muted_style()),
-            Span::styled("Enter", theme::key_badge_style()),
-            Span::styled(" save (auto-backup)  ", theme::muted_style()),
-            Span::styled("Esc", theme::key_badge_style()),
-            Span::styled(" cancel", theme::muted_style()),
-        ]));
+        lines.push(window_keys::host_form().line(None, inner.width));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -116,10 +108,9 @@ pub(super) fn render_tunnel_form(frame: &mut Frame, form: &TunnelFormState) {
     let area = centered_rect(pct_x, height, full);
     frame.render_widget(Clear, area);
 
-    let block = Block::default()
+    let block = theme::window()
         .title(" New SSH Tunnel ")
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -212,16 +203,7 @@ pub(super) fn render_tunnel_form(frame: &mut Frame, form: &TunnelFormState) {
                 .add_modifier(Modifier::BOLD),
         )));
     } else {
-        lines.push(Line::from(vec![
-            Span::styled("  Tab/↑↓", theme::key_badge_style()),
-            Span::styled(" field  ", theme::muted_style()),
-            Span::styled("←/→", theme::key_badge_style()),
-            Span::styled(" cycle  ", theme::muted_style()),
-            Span::styled("Enter", theme::key_badge_style()),
-            Span::styled(" start  ", theme::muted_style()),
-            Span::styled("Esc", theme::key_badge_style()),
-            Span::styled(" cancel", theme::muted_style()),
-        ]));
+        lines.push(window_keys::tunnel_form().line(None, inner.width));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -235,13 +217,12 @@ pub(super) fn render_copy_key_modal(frame: &mut Frame, state: &CopyKeyModalState
     let area = centered_rect(pct_x, height, full);
     frame.render_widget(Clear, area);
 
-    let block = Block::default()
+    let block = theme::window()
         .title(format!(
             " Copy SSH Key (ssh-copy-id) → {} ",
             state.host_alias
         ))
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -335,16 +316,7 @@ pub(super) fn render_copy_key_modal(frame: &mut Frame, state: &CopyKeyModalState
     lines.push(Line::from(checkbox));
 
     lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
-        Span::styled(" Enter", theme::key_badge_style()),
-        Span::styled(" ssh-copy-id  ", theme::muted_style()),
-        Span::styled("g", theme::key_badge_style()),
-        Span::styled(" new ed25519 key  ", theme::muted_style()),
-        Span::styled("Space", theme::key_badge_style()),
-        Span::styled(" IdentityFile  ", theme::muted_style()),
-        Span::styled("Esc/q", theme::key_badge_style()),
-        Span::styled(" cancel", theme::muted_style()),
-    ]));
+    lines.push(window_keys::copy_key().line(None, inner.width));
 
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -361,10 +333,9 @@ pub(super) fn render_snippet_form(frame: &mut Frame, form: &SnippetFormState) {
     } else {
         " New Snippet / File Action "
     };
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -511,16 +482,7 @@ pub(super) fn render_snippet_form(frame: &mut Frame, form: &SnippetFormState) {
                 .add_modifier(Modifier::BOLD),
         )));
     } else {
-        lines.push(Line::from(vec![
-            Span::styled("  Tab/↑↓", theme::key_badge_style()),
-            Span::styled(" field  ", theme::muted_style()),
-            Span::styled("←/→/Space", theme::key_badge_style()),
-            Span::styled(" toggle  ", theme::muted_style()),
-            Span::styled("Enter", theme::key_badge_style()),
-            Span::styled(" save  ", theme::muted_style()),
-            Span::styled("Esc", theme::key_badge_style()),
-            Span::styled(" cancel", theme::muted_style()),
-        ]));
+        lines.push(window_keys::snippet_form().line(None, inner.width));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -534,10 +496,9 @@ pub(super) fn render_remote_tmux_modal(frame: &mut Frame, state: &RemoteTmuxModa
     let area = centered_rect(pct_x, height, full);
     frame.render_widget(Clear, area);
 
-    let block = Block::default()
+    let block = theme::window()
         .title(format!(" Remote Sessions — {} ", state.host_alias))
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -628,22 +589,7 @@ pub(super) fn render_remote_tmux_modal(frame: &mut Frame, state: &RemoteTmuxModa
     }
 
     lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
-        Span::styled(" Enter", theme::key_badge_style()),
-        Span::styled(" attach  ", theme::muted_style()),
-        Span::styled("a", theme::key_badge_style()),
-        Span::styled(" main  ", theme::muted_style()),
-        Span::styled("n", theme::key_badge_style()),
-        Span::styled(" new  ", theme::muted_style()),
-        Span::styled("r/F2", theme::key_badge_style()),
-        Span::styled(" rename  ", theme::muted_style()),
-        Span::styled("d", theme::key_badge_style()),
-        Span::styled(" kill  ", theme::muted_style()),
-        Span::styled("F5", theme::key_badge_style()),
-        Span::styled(" refresh  ", theme::muted_style()),
-        Span::styled("Esc/q", theme::key_badge_style()),
-        Span::styled(" close", theme::muted_style()),
-    ]));
+    lines.push(window_keys::tmux().line(None, inner.width));
 
     frame.render_widget(Paragraph::new(lines), inner);
 }

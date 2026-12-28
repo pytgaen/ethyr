@@ -14,6 +14,7 @@ mod types;
 pub use sftp_state::*;
 pub use types::*;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ use ratatui::layout::Rect;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::actions::registry::evaluate_availability;
+use crate::actions::search::{has_whole_word, match_words};
 use crate::actions::{ActionAvailability, ActionId, ActionScope, ActionSpec, all_actions};
 use crate::config::bookmarks::{Bookmark, BookmarkScope, BookmarkStore};
 use crate::config::history::{ConnectionKind, HistoryStore};
@@ -82,6 +84,7 @@ use crate::ssh::tunnel::{TunnelEntry, TunnelKey, TunnelManager};
 use crate::text_encoding::TextEncoding;
 use crate::ui::editor_view::EditorLayoutRect;
 use crate::ui::git_tower::GitTowerLayoutRect;
+use crate::ui::text::from_home;
 use crate::ui::theme::ThemeName;
 
 pub struct App {
@@ -154,8 +157,14 @@ pub struct App {
 
     // Overlays & status
     pub modal: Modal,
+    /// The keys of the open window, shown over it: the window stays there and keeps receiving
+    /// what it is waiting for.
+    pub window_help: Option<HelpState>,
     pub git_tower_return: Option<Box<GitTowerState>>,
     pub status: StatusMessage,
+    /// How many messages there have been, to tell a new one from an old one.
+    pub(super) status_changes: u64,
+    pub(super) status_since: Instant,
     pub pending_suspend: Option<PendingSuspend>,
     /// Edited files currently being written to a host.
     pub remote_writes: usize,
@@ -222,13 +231,13 @@ impl App {
         let status_text = if hosts.is_empty() {
             format!(
                 "No hosts in {} — press 'a' to add one",
-                config_path.display()
+                from_home(&config_path)
             )
         } else {
             format!(
                 "Loaded {} host(s) from {}",
                 hosts.len(),
-                config_path.display()
+                from_home(&config_path)
             )
         };
 
@@ -291,11 +300,14 @@ impl App {
             snippet_results: Vec::new(),
             snippet_output_scroll: 0,
             modal: Modal::None,
+            window_help: None,
             git_tower_return: None,
             status: StatusMessage {
                 level: StatusLevel::Info,
                 text: status_text,
             },
+            status_changes: 0,
+            status_since: Instant::now(),
             pending_suspend: None,
             remote_writes: 0,
             ui_rects: UiRects::default(),
@@ -388,25 +400,37 @@ impl App {
         self.hosts.iter().find(|h| h.alias == alias)
     }
 
+    fn set_status(&mut self, level: StatusLevel, text: String) {
+        self.status_changes += 1;
+        self.status_since = Instant::now();
+        self.status = StatusMessage { level, text };
+    }
+
+    /// Clears a message that there was time to read, once the user goes on with something else:
+    /// what happened while they were away is still there when they come back. Errors stay, and so
+    /// does what is in progress.
+    pub(super) fn drop_status_already_read(&mut self) {
+        let text = &self.status.text;
+        let in_progress = text.ends_with('…') || text.ends_with("...");
+        let to_read = Duration::from_millis(4000 + 50 * text.chars().count() as u64);
+        if self.status.level != StatusLevel::Error
+            && !in_progress
+            && self.status_since.elapsed() > to_read
+        {
+            self.status.text.clear();
+        }
+    }
+
     pub fn set_info(&mut self, msg: impl Into<String>) {
-        self.status = StatusMessage {
-            level: StatusLevel::Info,
-            text: msg.into(),
-        };
+        self.set_status(StatusLevel::Info, msg.into());
     }
 
     pub fn set_success(&mut self, msg: impl Into<String>) {
-        self.status = StatusMessage {
-            level: StatusLevel::Success,
-            text: msg.into(),
-        };
+        self.set_status(StatusLevel::Success, msg.into());
     }
 
     pub fn set_error(&mut self, msg: impl Into<String>) {
-        self.status = StatusMessage {
-            level: StatusLevel::Error,
-            text: msg.into(),
-        };
+        self.set_status(StatusLevel::Error, msg.into());
     }
 
     pub fn is_pinned(&self, host: &SshHost) -> bool {
@@ -1226,21 +1250,6 @@ mod tests {
     }
 
     #[test]
-    fn standalone_files_exits_on_esc_instead_of_returning_to_hosts() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = dir.path().join("config");
-        std::fs::write(&cfg, "").unwrap();
-
-        let mut app = App::new(Some(cfg)).unwrap();
-        app.open_local_files(dir.path().to_path_buf(), None);
-        app.standalone_files = true;
-        assert!(!app.should_quit);
-
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.should_quit);
-    }
-
-    #[test]
     fn palette_guardrails_restore_focus_block_drift_and_keep_confirm_priority() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("config");
@@ -1547,6 +1556,7 @@ mod tests {
 
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.modal, Modal::None) && app.sync_is_active());
+        app.settings.return_to_tui.value = false;
         assert!(app.returns_after_ssh());
         app.quit_unless_busy();
         assert!(matches!(&app.modal, Modal::Confirm { message, .. } if message.contains("sync")));
@@ -1628,6 +1638,9 @@ mod tests {
         let mut app = two_hosts(dir.path());
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.marked_hosts.len(), 1);
+        // It moves files in Files.
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.marked_hosts.len(), 1);
         // Next to `k`: must not weaken the host key policy any more, nor change tab.
         let policy = app.host_key_policy();
         press(&mut app, KeyCode::Char('K'));
@@ -1640,6 +1653,289 @@ mod tests {
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.sftp.local_marked.len(), 1);
+    }
+
+    #[test]
+    fn esc_never_leaves_the_tab_or_ethyr() {
+        let dir = tempfile::tempdir().unwrap();
+        for standalone in [false, true] {
+            let mut app = two_hosts(dir.path());
+            app.open_local_files(dir.path().to_path_buf(), None);
+            app.standalone_files = standalone;
+            for tab in [ActiveTab::Sftp, ActiveTab::Tunnels, ActiveTab::Snippets] {
+                app.active_tab = tab;
+                app.set_info("");
+                press(&mut app, KeyCode::Esc);
+                assert_eq!((app.active_tab, app.should_quit), (tab, false));
+                assert_eq!(app.status.text, "Nothing to close — 1: Hosts, q: quit");
+            }
+        }
+    }
+
+    #[test]
+    fn enter_and_double_click_preview_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        app.open_local_files(dir.path().to_path_buf(), None);
+        app.execute_action(ActionId::FilesToggleDualPane);
+        let config = |entries: Vec<&FileEntry>| entries.iter().position(|e| e.name == "config");
+        app.sftp.local_selected = config(app.sftp.visible_local_entries()).unwrap();
+        app.sftp.remote_selected = config(app.sftp.visible_remote_entries()).unwrap();
+        for pane in [SftpPane::Local, SftpPane::Remote] {
+            app.sftp.active_pane = pane;
+            press(&mut app, KeyCode::Enter);
+            let Modal::FilePreview(preview) = &app.modal else {
+                panic!("{pane:?}: no preview, {}", app.status.text);
+            };
+            assert!(
+                Path::new(&preview.path).ends_with("config"),
+                "{}",
+                preview.path
+            );
+            press(&mut app, KeyCode::Esc);
+        }
+
+        app.ui_rects.sftp_local = Rect::new(0, 0, 40, 20);
+        let row = app.sftp.local_selected as u16 + 2;
+        app.handle_mouse_left_click(5, row, false);
+        assert!(matches!(app.modal, Modal::None));
+        app.handle_mouse_left_click(5, row, true);
+        assert!(matches!(app.modal, Modal::FilePreview(_)));
+    }
+
+    #[test]
+    fn messages_do_not_follow_the_user_into_another_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        app.set_error("about hosts");
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.status.text, "about hosts");
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(
+            (app.active_tab, &*app.status.text),
+            (ActiveTab::Tunnels, "")
+        );
+
+        // The message that comes with the change of tab stays.
+        app.set_info("about tunnels");
+        app.modal = Modal::None;
+        press(&mut app, KeyCode::Char('1'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        for c in "hidden dotfiles".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.active_tab, ActiveTab::Sftp);
+        assert_eq!(app.status.text, "Showing hidden files");
+    }
+
+    #[test]
+    fn a_snippet_that_fails_somewhere_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        for (exit_code, level) in [(0, StatusLevel::Success), (1, StatusLevel::Error)] {
+            app.snippet_results = vec![SnippetHostResult {
+                alias: "staging".into(),
+                status: SnippetExecStatus::Running,
+            }];
+            app.handle_async_event(AppEvent::SnippetResult {
+                run_id: app.snippet_run_id,
+                alias: "staging".into(),
+                status: SnippetExecStatus::Done {
+                    exit_code,
+                    duration_ms: 1,
+                    output: String::new(),
+                },
+            });
+            assert_eq!(app.status.level, level, "{}", app.status.text);
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_every_tunnel_is_confirmed_and_says_the_truth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        app.active_tab = ActiveTab::Tunnels;
+        press(&mut app, KeyCode::Char('X'));
+        assert_eq!(app.status.text, "No tunnel is running");
+        assert!(matches!(app.modal, Modal::None));
+
+        app.tunnels.pretend_running("staging", "8080 localhost:80");
+        press(&mut app, KeyCode::Char('X'));
+        assert!(
+            matches!(&app.modal, Modal::Confirm { message, .. } if message.contains("8080 localhost:80"))
+        );
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.tunnels.active_count(), 1);
+        press(&mut app, KeyCode::Char('X'));
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(app.tunnels.active_count(), 0);
+    }
+
+    #[test]
+    fn overwriting_takes_the_key_that_is_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        app.modal = Modal::OverwriteGuard(OverwriteGuardState {
+            direction: TransferDirection::Upload,
+            op: TransferOp::Copy,
+            items: Vec::new(),
+            conflicts: vec!["a.txt".into()],
+            destination_label: "staging:/srv".into(),
+            protected_alias: None,
+            typed: String::new(),
+            preserve: Default::default(),
+        });
+        // It synchronizes directories in Files: a key too many must not overwrite.
+        press(&mut app, KeyCode::Char('y'));
+        assert!(matches!(app.modal, Modal::OverwriteGuard(_)));
+        press(&mut app, KeyCode::Char('o'));
+        assert!(!matches!(app.modal, Modal::OverwriteGuard(_)));
+    }
+
+    /// The labels that the palette shows for `query`, from `tab`.
+    fn palette_labels(app: &mut App, tab: ActiveTab, query: &str) -> Vec<String> {
+        app.modal = Modal::None;
+        app.active_tab = tab;
+        app.open_command_palette();
+        let Modal::Palette(palette) = &mut app.modal else {
+            panic!("no palette");
+        };
+        palette.query = query.into();
+        let palette = palette.clone();
+        let found = app.palette_filtered_items(&palette);
+        found.into_iter().map(|item| item.label).collect()
+    }
+
+    #[test]
+    fn the_palette_puts_what_was_typed_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        app.open_local_files(dir.path().to_path_buf(), None);
+        for (query, first) in [
+            ("ping", "Ping api-prod"),
+            ("git", "Git Control Tower"),
+            ("copy", "Copy full path to clipboard"),
+            ("delete", "Delete selected file(s)"),
+            ("theme", "Cycle Color Theme"),
+            ("sort", "Cycle file sort order"),
+            ("tunnel", "Go to Tunnels tab"),
+            ("chmod", "Change permissions (chmod)"),
+            ("rsync", "Sync directories with rsync"),
+            ("key", "Show Keybindings & Help"),
+            ("settings", "Open Settings & Keybindings"),
+            ("help", "Show Keybindings & Help"),
+            ("quit", "Quit ethyr"),
+            ("whale", "Toggle disk usage (size bars, largest first)"),
+        ] {
+            let found = palette_labels(&mut app, ActiveTab::Sftp, query);
+            assert_eq!(found[0], first, "{query}: {found:?}");
+        }
+        for (query, first) in [
+            ("edit", "Edit host api-prod"),
+            ("delete", "Delete host api-prod"),
+            ("git", "Git Control Tower"),
+            ("copy", "Copy SSH public key to api-prod"),
+        ] {
+            let found = palette_labels(&mut app, ActiveTab::Hosts, query);
+            assert_eq!(found[0], first, "{query}: {found:?}");
+        }
+        // A typo still finds something, when no line has the word.
+        let typo = palette_labels(&mut app, ActiveTab::Sftp, "snipets tab");
+        assert_eq!(typo[0], "Go to Snippets tab", "{typo:?}");
+    }
+
+    #[test]
+    fn the_palette_opens_any_host_from_any_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        let found = palette_labels(&mut app, ActiveTab::Snippets, "api");
+        assert_eq!(
+            found[..2],
+            [
+                "Connect to api-prod (SSH) (⚠ protected)",
+                "Open files on api-prod (SFTP) (⚠ protected)"
+            ]
+        );
+        // The verb chooses, and an address finds its host.
+        let files = palette_labels(&mut app, ActiveTab::Snippets, "files stag");
+        assert_eq!(files[0], "Open files on staging (SFTP)");
+        assert!(!files.iter().any(|l| l.starts_with("Connect")), "{files:?}");
+        let address = palette_labels(&mut app, ActiveTab::Snippets, "10.0.0.2");
+        assert_eq!(address[0], "Connect to staging (SSH)");
+        // A verb alone is not about every host.
+        let verb = palette_labels(&mut app, ActiveTab::Snippets, "ssh");
+        assert!(!verb.iter().any(|l| l.contains("staging")), "{verb:?}");
+
+        // Hosts has `api-prod` selected: the name typed decides, not the selection.
+        assert_eq!(app.selected_host().unwrap().alias, "api-prod");
+        palette_labels(&mut app, ActiveTab::Snippets, "connect stag");
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&app.pending_suspend, Some(PendingSuspend::Ssh { alias, .. }) if alias == "staging")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_be_reached_keeps_its_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        app.open_local_files(dir.path().to_path_buf(), None);
+        let fail = |app: &mut App| {
+            app.handle_async_event(AppEvent::SftpConnected {
+                pane: SftpPane::Remote,
+                attempt_id: app.sftp.connect_gen,
+                alias: "staging".into(),
+                target: route::SshTarget::new("staging"),
+                port: 22,
+                user: None,
+                initial_path: Some("/srv".into()),
+                allow_interactive_retry: false,
+                result: Err("No route to host".into()),
+            });
+        };
+        app.sftp.connecting = true;
+        app.sftp.remote_alias = Some("staging".into());
+        fail(&mut app);
+        assert!(app.sftp.is_dual_pane());
+        assert_eq!(app.sftp.active_pane, SftpPane::Remote);
+        let failure = app.sftp.pane_failure(SftpPane::Remote).unwrap();
+        assert_eq!(failure.message, "No route to host");
+
+        // Enter tries again, and asks for the same directory.
+        press(&mut app, KeyCode::Enter);
+        assert!(app.sftp.connecting && app.sftp.remote_failure.is_none());
+        fail(&mut app);
+        let again = app.sftp.pane_failure(SftpPane::Remote).unwrap();
+        assert_eq!(again.initial_path.as_deref(), Some("/srv"));
+
+        // Esc closes it, and the second local pane can still be opened.
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.sftp.is_dual_pane());
+        assert_eq!(app.active_tab, ActiveTab::Sftp);
+        app.sftp.connecting = true;
+        app.sftp.remote_alias = Some("staging".into());
+        fail(&mut app);
+        press(&mut app, KeyCode::Char('p'));
+        assert!(app.sftp.is_local_dual_pane());
+    }
+
+    #[test]
+    fn help_is_searched_and_esc_shows_everything_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = two_hosts(dir.path());
+        press(&mut app, KeyCode::Char('?'));
+        for c in "/quit".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert!(matches!(&app.modal, Modal::Help(help) if help.query == "quit" && help.typing));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+        assert!(matches!(&app.modal, Modal::Help(help) if help.query == "quit" && !help.typing));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(&app.modal, Modal::Help(help) if help.query.is_empty()));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
     }
 
     #[test]
@@ -2146,7 +2442,7 @@ mod tests {
         );
 
         // P1: Ctrl+P works while Modal::Help is open.
-        app.modal = Modal::Help(0);
+        app.modal = Modal::Help(Default::default());
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert!(matches!(app.modal, Modal::Palette(_)));
         app.modal = Modal::None;
@@ -2263,6 +2559,31 @@ mod tests {
     }
 
     #[test]
+    fn a_message_goes_once_it_was_read_and_the_user_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(&config, "Host web\n").unwrap();
+        let mut app = App::new(Some(config)).unwrap();
+        let after = |app: &mut App, seconds| {
+            app.status_since = Instant::now() - Duration::from_secs(seconds);
+            app.on_tick();
+            assert!(!app.status.text.is_empty(), "nobody was there to read it");
+            press(app, KeyCode::Down);
+            app.status.text.clone()
+        };
+
+        app.set_success("Copied 300 files");
+        assert_eq!(after(&mut app, 1), "Copied 300 files");
+        app.set_success("Copied 300 files");
+        assert_eq!(after(&mut app, 60), "");
+        // The answer is still to come.
+        app.set_info("Fetching all Git remotes…");
+        assert_eq!(after(&mut app, 60), "Fetching all Git remotes…");
+        app.set_error("No such host");
+        assert_eq!(after(&mut app, 60), "No such host");
+    }
+
+    #[test]
     fn function_keys_option_b_cover_global_tabs_editor_and_preview() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("sample.txt");
@@ -2342,16 +2663,13 @@ mod tests {
         ));
         press(&mut app, KeyCode::Esc);
 
-        // F4 opens MiniEditor; F1 shows shortcut hint without closing buffer; F3/Shift+F3 navigate search.
+        // F4 opens MiniEditor; F1 lists its keys over it; F3/Shift+F3 navigate search.
         press(&mut app, KeyCode::F(4));
         assert!(matches!(app.modal, Modal::MiniEditor(_)));
         press(&mut app, KeyCode::F(1));
-        match &app.modal {
-            Modal::MiniEditor(ed) => {
-                assert!(ed.status_hint.as_deref().unwrap_or("").contains("F3"));
-            }
-            _ => panic!("F1 in MiniEditor must keep the editor open"),
-        }
+        assert!(app.window_help.is_some() && matches!(app.modal, Modal::MiniEditor(_)));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.window_help.is_none() && matches!(app.modal, Modal::MiniEditor(_)));
         // F3 with empty last_search opens search bar, then F3 / Shift+F3 jump between matches.
         press(&mut app, KeyCode::F(3));
         for ch in "alpha".chars() {

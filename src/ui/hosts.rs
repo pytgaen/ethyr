@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::actions::ActionId;
 use crate::app::App;
@@ -12,16 +12,13 @@ use crate::config::{HostGroupBy, HostGroupKind, active_logical_groups};
 use crate::ssh::ping::PingStatus;
 use crate::ssh::route::{self, RouteKind};
 use crate::ssh::telemetry::{self, TelemetryState};
-use crate::ui::text::{truncate_end, truncate_middle, width};
-use crate::ui::{compact_bar, is_compact, theme};
+use crate::ui::text::{from_home, truncate_end, truncate_middle, width};
+use crate::ui::{one_line_bar, theme};
 
 pub fn render_hosts(frame: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(if is_compact(frame) { 1 } else { 3 }),
-            Constraint::Min(6),
-        ])
+        .constraints([Constraint::Length(1), Constraint::Min(6)])
         .split(area);
 
     render_search_bar(frame, chunks[0], app);
@@ -35,10 +32,8 @@ pub fn render_hosts(frame: &mut Frame, area: Rect, app: &mut App) {
         };
         let main_split = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(table_pct),
-                Constraint::Percentage(insp_pct),
-            ])
+            .constraints([Constraint::Fill(table_pct), Constraint::Fill(insp_pct)])
+            .spacing(-1)
             .split(chunks[1]);
 
         app.ui_rects.hosts_table = main_split[0];
@@ -52,6 +47,9 @@ pub fn render_hosts(frame: &mut Frame, area: Rect, app: &mut App) {
         let (max_scroll, clamped_scroll) = render_host_details(frame, main_split[1], app);
         app.ui_rects.hosts_inspector_max_scroll = max_scroll;
         app.host_inspector_scroll = clamped_scroll;
+        if !app.search_active {
+            theme::light_up(frame.buffer_mut(), main_split[0]);
+        }
     } else {
         app.ui_rects.hosts_table = chunks[1];
         app.ui_rects.hosts_inspector = Rect::default();
@@ -82,73 +80,38 @@ fn render_search_bar(frame: &mut Frame, area: Rect, app: &App) {
         format!("HostKey: {hk_label}"),
     ];
 
-    if is_compact(frame) {
-        let accent = Style::default().fg(theme::accent_yellow());
-        let lead = if app.search_active {
-            vec![
-                Span::styled(format!(" {search_key} "), accent),
-                Span::styled(
-                    format!("{}▌", app.search_query),
-                    Style::default().fg(theme::text_primary()),
-                ),
-            ]
-        } else if app.search_query.is_empty() {
-            vec![
-                Span::styled(format!(" {search_key}"), theme::key_badge_style()),
-                Span::styled(" Search", theme::muted_style()),
-            ]
-        } else {
-            vec![
-                Span::styled(
-                    format!(" Filter: {}", app.search_query),
-                    Style::default().fg(theme::accent_teal()),
-                ),
-                Span::styled(" (Esc to clear)", theme::muted_style()),
-            ]
-        };
-        let bar = compact_bar(area.width, lead, &settings);
-        frame.render_widget(Paragraph::new(bar), area);
-        return;
-    }
-
-    let title = format!(" Search ({search_key})  •  {} ", settings.join("  •  "));
-    let block = Block::default()
-        .title(title)
-        .title_style(if app.search_active {
-            Style::default()
-                .fg(theme::accent_yellow())
-                .add_modifier(Modifier::BOLD)
-        } else {
-            theme::muted_style()
-        })
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(app.search_active));
-
-    let text = if app.search_active {
-        Line::from(vec![
-            Span::styled(" / ", Style::default().fg(theme::accent_yellow())),
+    let accent = Style::default().fg(theme::accent_yellow());
+    let lead = if app.search_active {
+        let mut lead = vec![
+            Span::styled(format!(" {search_key} "), accent),
             Span::styled(
                 format!("{}▌", app.search_query),
                 Style::default().fg(theme::text_primary()),
             ),
-        ])
+        ];
+        if app.search_query.is_empty() {
+            lead.push(Span::styled(
+                " name, tag:prod, user:root, host:192.168, ts:on",
+                theme::muted_style(),
+            ));
+        }
+        lead
     } else if app.search_query.is_empty() {
-        Line::from(Span::styled(
-            " Press '/' to search (supports tag:prod, user:root, host:192.168, ts:on)...",
-            theme::muted_style(),
-        ))
+        vec![
+            Span::styled(format!(" {search_key}"), theme::key_badge_style()),
+            Span::styled(" Search", theme::muted_style()),
+        ]
     } else {
-        Line::from(vec![
-            Span::styled(" Filter: ", Style::default().fg(theme::accent_teal())),
+        vec![
             Span::styled(
-                &app.search_query,
-                Style::default().fg(theme::text_primary()),
+                format!(" Filter: {}", app.search_query),
+                Style::default().fg(theme::accent_teal()),
             ),
-            Span::styled("   (Esc to clear)", theme::muted_style()),
-        ])
+            Span::styled(" (Esc to clear)", theme::muted_style()),
+        ]
     };
-
-    frame.render_widget(Paragraph::new(text).block(block), area);
+    let bar = one_line_bar(area.width, lead, &settings);
+    frame.render_widget(Paragraph::new(bar), area);
 }
 
 const HIGHLIGHT: &str = "▸ ";
@@ -232,11 +195,7 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
         } else {
             format!(" Hosts (0 / {}) ", app.hosts.len())
         };
-        let block = Block::default()
-            .title(title)
-            .title_style(theme::title_style())
-            .borders(Borders::ALL)
-            .border_style(theme::border_style(true));
+        let block = theme::panel(true).title(title);
         let lines = if app.hosts.is_empty() {
             vec![
                 Line::raw(""),
@@ -292,13 +251,17 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
                     Span::styled(" to clear active filters.", theme::muted_style()),
                 ]));
             } else if app.hide_git_hosts() {
+                let key = kb.label_for(ActionId::HostToggleGit);
+                let (key, then) = if key.is_empty() {
+                    let palette = kb.label_for(ActionId::CommandPalette);
+                    (palette, " and type \"git hosts\" to show hidden Git hosts.")
+                } else {
+                    (key, " to show hidden Git hosts.")
+                };
                 out.push(Line::from(vec![
                     Span::styled("  Press ", theme::muted_style()),
-                    Span::styled(
-                        kb.label_for(ActionId::HostToggleGit),
-                        theme::key_badge_style(),
-                    ),
-                    Span::styled(" to show hidden Git hosts.", theme::muted_style()),
+                    Span::styled(key, theme::key_badge_style()),
+                    Span::styled(then, theme::muted_style()),
                 ]));
             }
             out
@@ -503,10 +466,10 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
         } else {
             host.alias.as_str()
         };
-        let (protected, name_color) = if app.is_protected_host(host) {
-            (PROTECTED, theme::accent_red())
+        let protected = if app.is_protected_host(host) {
+            PROTECTED
         } else {
-            ("", theme::text_primary())
+            ""
         };
         let room = alias_width.saturating_sub(
             width(tree_prefix) + width(ts_prefix) + width(protected) + width(&tunnels),
@@ -521,16 +484,17 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
                 Style::default().fg(theme::accent_teal()),
             ));
         }
-        let name_style = Style::default().fg(name_color);
         if !protected.is_empty() {
             alias_spans.push(Span::styled(
                 protected,
-                name_style.add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::accent_yellow())
+                    .add_modifier(Modifier::BOLD),
             ));
         }
         alias_spans.push(Span::styled(
             truncate_middle(display_name, room).into_owned(),
-            name_style,
+            Style::default().fg(theme::text_primary()),
         ));
         if !tunnels.is_empty() {
             alias_spans.push(Span::styled(
@@ -639,7 +603,7 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
     };
     let hidden_git = app.hidden_git_host_count();
     let git_badge = if hidden_git > 0 {
-        format!(" • Git:-{hidden_git} [H]")
+        format!(" • {hidden_git} Git hidden")
     } else {
         String::new()
     };
@@ -650,13 +614,7 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
     );
     let table = Table::new(rows, columns.constraints())
         .header(header)
-        .block(
-            Block::default()
-                .title(count_title)
-                .title_style(theme::title_style())
-                .borders(Borders::ALL)
-                .border_style(theme::border_style(!app.search_active)),
-        )
+        .block(theme::panel(!app.search_active).title(count_title))
         .row_highlight_style(theme::selected_row_style(true))
         .highlight_symbol(HIGHLIGHT);
 
@@ -688,11 +646,7 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
 fn render_host_details(frame: &mut Frame, area: Rect, app: &App) -> (usize, usize) {
     let kb = &app.settings.keybindings;
     let Some(host) = app.selected_host() else {
-        let block = Block::default()
-            .title(" Inspector ")
-            .title_style(theme::title_style())
-            .borders(Borders::ALL)
-            .border_style(theme::border_style(false));
+        let block = theme::panel(false).title(" Inspector ");
         let empty = if app.hosts.is_empty() {
             vec![
                 Line::raw(""),
@@ -773,7 +727,7 @@ fn render_host_details(frame: &mut Frame, area: Rect, app: &App) -> (usize, usiz
         lines.push(kv(
             "Guard",
             "⚠ PROTECTED (prod guard active)".to_string(),
-            theme::accent_red(),
+            theme::accent_yellow(),
         ));
     }
     if let Some(dir) = &host.landing_dir {
@@ -990,32 +944,11 @@ fn render_host_details(frame: &mut Frame, area: Rect, app: &App) -> (usize, usiz
     let src_label = if host.is_tailscale_discovered() {
         format!("tailscale (press '{edit_key}' to save to ~/.ssh/config)")
     } else {
-        host.source_file.display().to_string()
+        // Whole on the next line rather than cut on this one.
+        let room = (area.width as usize).saturating_sub(2);
+        truncate_middle(&from_home(&host.source_file), room).into_owned()
     };
     lines.push(kv("Source", src_label, theme::text_muted()));
-
-    lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!(" {}", kb.label_for(ActionId::HostConnect)),
-            theme::key_badge_style(),
-        ),
-        Span::styled(" SSH  ", theme::muted_style()),
-        Span::styled(kb.label_for(ActionId::HostAttach), theme::key_badge_style()),
-        Span::styled(" Attach  ", theme::muted_style()),
-        Span::styled(kb.label_for(ActionId::HostSftp), theme::key_badge_style()),
-        Span::styled(" Files  ", theme::muted_style()),
-        Span::styled(
-            kb.label_for(ActionId::HostTelemetry),
-            theme::key_badge_style(),
-        ),
-        Span::styled(" Stats  ", theme::muted_style()),
-        Span::styled(
-            kb.label_for(ActionId::HostCopyKey),
-            theme::key_badge_style(),
-        ),
-        Span::styled(" Key", theme::muted_style()),
-    ]));
 
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
@@ -1034,11 +967,7 @@ fn render_host_details(frame: &mut Frame, area: Rect, app: &App) -> (usize, usiz
     } else {
         " Inspector ".to_string()
     };
-    let block = Block::default()
-        .title(title)
-        .title_style(theme::title_style())
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(false));
+    let block = theme::panel(false).title(title);
 
     frame.render_widget(
         Paragraph::new(lines)

@@ -790,6 +790,7 @@ pub enum DeleteAction {
     Tunnel {
         entry: TunnelEntry,
     },
+    AllTunnels,
     Snippet {
         index: usize,
         name: String,
@@ -1026,8 +1027,38 @@ pub struct TargetSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct PaletteItem {
-    pub spec: &'static ActionSpec,
+    pub command: PaletteCommand,
+    /// What the line says, with the host or file it is about.
+    pub label: String,
+    /// Other words that find it.
+    pub keywords: String,
     pub availability: ActionAvailability,
+}
+
+#[derive(Debug, Clone)]
+pub enum PaletteCommand {
+    Action(&'static ActionSpec),
+    /// Open a host by its alias, whichever one is selected in Hosts.
+    Ssh(String),
+    Files(String),
+}
+
+impl PaletteItem {
+    pub fn category(&self) -> &'static str {
+        match &self.command {
+            PaletteCommand::Action(spec) => spec.category,
+            PaletteCommand::Ssh(_) | PaletteCommand::Files(_) => "Hosts",
+        }
+    }
+}
+
+/// The window of keys.
+#[derive(Debug, Clone, Default)]
+pub struct HelpState {
+    pub scroll: usize,
+    pub query: String,
+    /// The query is being typed: letters are not commands.
+    pub typing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1039,9 +1070,8 @@ pub struct PaletteState {
     pub warning: Option<String>,
     pub restore_search_active: bool,
     pub restore_sftp_filter_active: bool,
-    /// Pre-evaluated actions captured once when opening the palette, paired with their
-    /// search haystack so typing and redraws never re-evaluate all 87 actions per keystroke.
-    pub evaluated: Vec<(PaletteItem, String)>,
+    /// Every line, evaluated once when the palette opens: typing never does it again.
+    pub evaluated: Vec<PaletteItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -1543,7 +1573,7 @@ impl GitTowerState {
 
 pub enum Modal {
     None,
-    Help(usize),
+    Help(HelpState),
     Palette(PaletteState),
     Settings(SettingsModalState),
     Bookmarks(BookmarksModalState),

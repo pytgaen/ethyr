@@ -44,10 +44,10 @@ Press `G` in `[2] Files` to open the 5-tab Control Tower:
    everything back without ethyr: `git stash apply refs/ethyr/checkpoints/<name>`.
 5. **`[5] Dirty` (AI Review):** review modified/untracked files with
    `⚠ SENSITIVE` alerts for secrets/env/key patterns, stage or revert changes,
-   and panelize dirty files (`p`) into the active file pane.
+   and show the dirty files (`p`) in the active file pane.
 
 !!! note "100% local — no LLM or network telemetry"
-    ethyr's **AI Review** and Staging context-export shortcuts (`@`, `A`, `g`)
+    ethyr's **AI Review** and basket context-export shortcuts (`@`, `A`, `g`)
     are completely local: they only inspect files you select and copy formatted
     Markdown/diff context to your clipboard. ethyr never calls an AI API or
     sends code over the network.
@@ -58,12 +58,12 @@ Press `b` inside the Control Tower to compare arbitrary refs (`tag..tag`,
 `main..branch`, `checkpoint..HEAD`) and open changed files in the built-in diff
 viewer (`F`).
 
-## Multi-folder Staging Area (`t` / `Ctrl+T`)
+## Basket (`t` / `Ctrl+T`)
 
-Stage files across multiple directories (`t` adds/toggles the current file,
-`Ctrl+T` opens the Staging modal) to export context cleanly:
+Collect files across directories (`t` adds or removes the current file, `Ctrl+T`
+opens the basket) to export context cleanly. It is not the staging area of Git:
 
 - `@`: copy `@path` references to clipboard.
 - `A`: copy a Markdown code bundle with estimated token count (computed off the
   UI thread with strict per-file size limits).
-- `g`: copy `git diff HEAD` for staged paths.
+- `g`: copy `git diff HEAD` for the files of the basket.

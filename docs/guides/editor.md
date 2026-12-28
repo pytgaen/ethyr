@@ -23,7 +23,7 @@ Press `E` in `[2] Files` whenever you prefer your external `$VISUAL` / `$EDITOR`
 - **Search & replace:** `Ctrl+F` find, `Ctrl+H` replace, match counter `[i/N]`,
   case sensitivity (`Alt+C`), whole word (`Alt+W`), next/previous occurrence
   (`F3` / `Shift+F3`, `Shift+Enter` / `Alt+P`), and replace all (`Ctrl+A`).
-  Press `F1` for an inline shortcut summary. Unicode case-folding is mapped
+  Press `F1` to list all the keys. Unicode case-folding is mapped
   accurately back to original character indices.
 - **Editing comfort:** delta-based 100-level undo/redo (`Ctrl+Z` / `Ctrl+Y`),
   toggle line comment (`Ctrl+/`), word wrap (`Alt+Z`), bracketed paste, mouse

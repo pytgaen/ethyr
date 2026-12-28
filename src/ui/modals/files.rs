@@ -1,9 +1,6 @@
 use super::*;
 
-pub(super) fn render_file_preview_modal(frame: &mut Frame, preview: &FilePreviewState) {
-    let full = frame.area();
-    let height = full.height.saturating_sub(4).max(10);
-    let area = centered_rect(88, height, full);
+pub(super) fn render_file_preview_modal(frame: &mut Frame, area: Rect, preview: &FilePreviewState) {
     frame.render_widget(Clear, area);
 
     let scope = if preview.is_remote { "Remote" } else { "Local" };
@@ -39,10 +36,9 @@ pub(super) fn render_file_preview_modal(frame: &mut Frame, preview: &FilePreview
     } else {
         theme::border_active()
     };
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -138,14 +134,6 @@ pub(super) fn render_file_preview_modal(frame: &mut Frame, preview: &FilePreview
                 Style::default().fg(theme::text_primary()),
             ),
             Span::styled(match_info, Style::default().fg(theme::accent_teal())),
-            Span::styled(
-                if preview.search_active {
-                    "   Enter apply  F3/⇧F3 next/prev  Esc clear"
-                } else {
-                    "   n/N · F3/⇧F3 next/prev  Esc clear"
-                },
-                theme::muted_style(),
-            ),
         ]);
         frame.render_widget(
             Paragraph::new(bar).style(Style::default().bg(theme::bg_highlight())),
@@ -158,47 +146,15 @@ pub(super) fn render_file_preview_modal(frame: &mut Frame, preview: &FilePreview
     } else {
         chunks[1]
     };
-    let footer = Line::from(vec![
-        Span::styled(
-            format!(" {}/{total_lines}  ", start + 1),
-            Style::default().fg(theme::accent_teal()),
-        ),
-        Span::styled("/", theme::key_badge_style()),
-        Span::styled(" find  ", theme::muted_style()),
-        Span::styled("h", theme::key_badge_style()),
-        Span::styled(
-            if preview.hex_mode {
-                " text  "
-            } else {
-                " hex  "
-            },
-            theme::muted_style(),
-        ),
-        Span::styled("f", theme::key_badge_style()),
-        Span::styled(
-            if preview.follow {
-                " stop-follow  "
-            } else {
-                " follow  "
-            },
-            theme::muted_style(),
-        ),
-        Span::styled("g/G", theme::key_badge_style()),
-        Span::styled(" top/end  ", theme::muted_style()),
-        Span::styled("e/F4", theme::key_badge_style()),
-        Span::styled(" edit  ", theme::muted_style()),
-        Span::styled("E", theme::key_badge_style()),
-        Span::styled(" $ED  ", theme::muted_style()),
-        Span::styled("Esc/q", theme::key_badge_style()),
-        Span::styled(" close", theme::muted_style()),
-    ]);
+    let position = Span::styled(
+        format!("{}/{total_lines}  ", start + 1),
+        Style::default().fg(theme::accent_teal()),
+    );
+    let footer = window_keys::preview(preview).line(Some(position), footer_chunk.width);
     frame.render_widget(Paragraph::new(footer), footer_chunk);
 }
 
-pub(super) fn render_file_diff_modal(frame: &mut Frame, diff: &FileDiffState) {
-    let full = frame.area();
-    let height = full.height.saturating_sub(3).max(12);
-    let area = centered_rect(94, height, full);
+pub(super) fn render_file_diff_modal(frame: &mut Frame, area: Rect, diff: &FileDiffState) {
     frame.render_widget(Clear, area);
 
     let effective_sbs = diff.side_by_side && area.width >= 100;
@@ -225,10 +181,9 @@ pub(super) fn render_file_diff_modal(frame: &mut Frame, diff: &FileDiffState) {
         truncate_middle(&diff.right_label, 28),
     );
 
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -358,26 +313,15 @@ pub(super) fn render_file_diff_modal(frame: &mut Frame, diff: &FileDiffState) {
     frame.render_widget(Paragraph::new(rendered), chunks[0]);
 
     let hunks = diff.hunk_starts().len();
-    let footer = Line::from(vec![
-        Span::styled(
-            format!(
-                " Row {}/{total_rows}  ({hunks} hunk{})  ",
-                start + 1,
-                if hunks == 1 { "" } else { "s" }
-            ),
-            Style::default().fg(theme::accent_teal()),
+    let position = Span::styled(
+        format!(
+            "Row {}/{total_rows}  ({hunks} hunk{})  ",
+            start + 1,
+            if hunks == 1 { "" } else { "s" }
         ),
-        Span::styled("j/k", theme::key_badge_style()),
-        Span::styled(" scroll  ", theme::muted_style()),
-        Span::styled("n/N", theme::key_badge_style()),
-        Span::styled(" hunk  ", theme::muted_style()),
-        Span::styled("s", theme::key_badge_style()),
-        Span::styled(" side-by-side  ", theme::muted_style()),
-        Span::styled("c", theme::key_badge_style()),
-        Span::styled(" context  ", theme::muted_style()),
-        Span::styled("Esc/q", theme::key_badge_style()),
-        Span::styled(" close", theme::muted_style()),
-    ]);
+        Style::default().fg(theme::accent_teal()),
+    );
+    let footer = window_keys::diff().line(Some(position), chunks[1].width);
     frame.render_widget(Paragraph::new(footer), chunks[1]);
 }
 
@@ -389,11 +333,10 @@ pub(super) fn render_find_modal(frame: &mut Frame, state: &FindModalState) {
     frame.render_widget(Clear, area);
 
     let scope = if state.is_remote { "Remote" } else { "Local" };
-    let title = format!(" Find / Panelize ({scope}) ");
-    let block = Block::default()
+    let title = format!(" Find Files ({scope}) ");
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_teal()))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -493,22 +436,13 @@ pub(super) fn render_find_modal(frame: &mut Frame, state: &FindModalState) {
     } else {
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
-            " Results open directly in the active pane (Esc exits panelized view).",
+            " Results replace the active pane until you press Esc there.",
             theme::muted_style(),
         )));
     }
 
     lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
-        Span::styled(" Tab/↑↓", theme::key_badge_style()),
-        Span::styled(" field  ", theme::muted_style()),
-        Span::styled("Space", theme::key_badge_style()),
-        Span::styled(" toggle  ", theme::muted_style()),
-        Span::styled("Enter", theme::key_badge_style()),
-        Span::styled(" search  ", theme::muted_style()),
-        Span::styled("Esc", theme::key_badge_style()),
-        Span::styled(" cancel", theme::muted_style()),
-    ]));
+    lines.push(window_keys::find().line(None, inner.width));
 
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -529,10 +463,9 @@ pub(super) fn render_pane_host_picker_modal(
         SftpPane::Remote => "Right Pane",
     };
     let title = format!(" Connect Host on {pane_name} ");
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_teal()))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -608,14 +541,7 @@ pub(super) fn render_pane_host_picker_modal(
     }
     frame.render_widget(Paragraph::new(rows), chunks[1]);
 
-    let footer = Line::from(vec![
-        Span::styled(" ↑↓", theme::key_badge_style()),
-        Span::styled(" select  ", theme::muted_style()),
-        Span::styled("Enter", theme::key_badge_style()),
-        Span::styled(" connect  ", theme::muted_style()),
-        Span::styled("Esc", theme::key_badge_style()),
-        Span::styled(" cancel", theme::muted_style()),
-    ]);
+    let footer = window_keys::host_picker().line(None, chunks[2].width);
     frame.render_widget(Paragraph::new(footer), chunks[2]);
     ModalListRect {
         list_area: chunks[1],
@@ -656,15 +582,14 @@ pub(super) fn render_staging_modal(
         .unwrap_or_default();
     let total_bytes: u64 = items.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
     let title = format!(
-        " Staging Area — {} item(s) ({scope_label}, {}){dest_hint} ",
+        " Basket — {} item(s) ({scope_label}, {}){dest_hint} ",
         items.len(),
         format_size(total_bytes)
     );
 
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_yellow()))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -680,7 +605,7 @@ pub(super) fn render_staging_modal(
         let empty = vec![
             Line::raw(""),
             Line::from(Span::styled(
-                format!("  No {scope_label} items staged yet."),
+                format!("  The basket has no {scope_label} item yet."),
                 theme::muted_style(),
             )),
             Line::from(vec![
@@ -759,35 +684,8 @@ pub(super) fn render_staging_modal(
         frame.render_widget(Paragraph::new(lines), chunks[0]);
     }
 
-    let mut footer_spans = vec![
-        Span::styled(" c", theme::key_badge_style()),
-        Span::styled(" Copy  ", theme::muted_style()),
-        Span::styled("m", theme::key_badge_style()),
-        Span::styled(" Move  ", theme::muted_style()),
-        Span::styled("!", theme::key_badge_style()),
-        Span::styled(" Action  ", theme::muted_style()),
-        Span::styled("Y", theme::key_badge_style()),
-        Span::styled(" Paths  ", theme::muted_style()),
-        Span::styled("@", theme::key_badge_style()),
-        Span::styled(" @refs  ", theme::muted_style()),
-        Span::styled("A", theme::key_badge_style()),
-        Span::styled(" AI ctx  ", theme::muted_style()),
-        Span::styled("g", theme::key_badge_style()),
-        Span::styled(" git diff  ", theme::muted_style()),
-        Span::styled("d", theme::key_badge_style()),
-        Span::styled(" Unstage  ", theme::muted_style()),
-        Span::styled("D", theme::key_badge_style()),
-        Span::styled(" Del  ", theme::muted_style()),
-        Span::styled("X", theme::key_badge_style()),
-        Span::styled(" Clear  ", theme::muted_style()),
-    ];
-    if app.sftp.has_remote() {
-        footer_spans.push(Span::styled("Tab", theme::key_badge_style()));
-        footer_spans.push(Span::styled(" L/R  ", theme::muted_style()));
-    }
-    footer_spans.push(Span::styled("Esc", theme::key_badge_style()));
-    footer_spans.push(Span::styled(" Close", theme::muted_style()));
-    frame.render_widget(Paragraph::new(Line::from(footer_spans)), chunks[1]);
+    let keys = window_keys::basket(app.sftp.has_remote()).line(None, chunks[1].width);
+    frame.render_widget(Paragraph::new(keys), chunks[1]);
     ModalListRect {
         list_area: chunks[0],
         row_map,
@@ -804,10 +702,9 @@ pub(super) fn render_copy_options_modal(
     let area = centered_rect(pct_x, height, full);
     frame.render_widget(Clear, area);
 
-    let block = Block::default()
+    let block = theme::window()
         .title(format!(" Copy Options ({}) ", state.direction.arrow()))
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_teal()))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -921,10 +818,9 @@ pub(super) fn render_sync_confirm_modal(
     } else {
         format!(" Rsync Directory Sync ({}) ", job.host_alias)
     };
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_teal()))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -1007,7 +903,7 @@ pub(super) fn render_sync_confirm_modal(
             choice(
                 job.keep_newer,
                 'u',
-                "Keep the files that are newer at the destination",
+                "Keep files that are newer at the destination",
                 Style::default().fg(theme::accent_green()),
             ),
             Some(KeyCode::Char('u')),

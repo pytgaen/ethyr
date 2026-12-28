@@ -2,13 +2,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::actions::ActionId;
 use crate::app::{App, BookmarkFormState, BookmarksModalState, ModalListRect};
 use crate::ui::modals::centered_rect;
 use crate::ui::text::{truncate_end, truncate_middle, width};
-use crate::ui::theme;
+use crate::ui::{theme, window_keys};
 
 pub fn render_bookmarks_modal(
     frame: &mut Frame,
@@ -27,10 +27,9 @@ pub fn render_bookmarks_modal(
         " Local Directory Bookmarks ".to_string()
     };
 
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -163,27 +162,7 @@ pub fn render_bookmarks_modal(
             "─".repeat(chunks[2].width as usize),
             Style::default().fg(theme::border_inactive()),
         )),
-        Line::from(vec![
-            Span::styled(" Enter", theme::key_badge_style()),
-            Span::styled(" Open  ", theme::muted_style()),
-            Span::styled("Ctrl+A", theme::key_badge_style()),
-            Span::styled(" Add  ", theme::muted_style()),
-            Span::styled("Ctrl+E", theme::key_badge_style()),
-            Span::styled(" Edit  ", theme::muted_style()),
-            Span::styled("Ctrl+D", theme::key_badge_style()),
-            Span::styled(" Del  ", theme::muted_style()),
-            Span::styled("Ctrl+U", theme::key_badge_style()),
-            Span::styled(" Reset  ", theme::muted_style()),
-            Span::styled("Esc", theme::key_badge_style()),
-            Span::styled(
-                if state.query.is_empty() {
-                    " Close"
-                } else {
-                    " Clear"
-                },
-                theme::muted_style(),
-            ),
-        ]),
+        window_keys::bookmarks(!state.query.is_empty()).line(None, chunks[2].width),
     ];
     frame.render_widget(Paragraph::new(footer), chunks[2]);
     ModalListRect {
@@ -203,10 +182,9 @@ pub fn render_bookmark_form(frame: &mut Frame, form: &BookmarkFormState) {
     } else {
         " Add Bookmark "
     };
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -273,16 +251,7 @@ pub fn render_bookmark_form(frame: &mut Frame, form: &BookmarkFormState) {
                 .add_modifier(Modifier::BOLD),
         )));
     } else {
-        lines.push(Line::from(vec![
-            Span::styled("  Tab/↑↓", theme::key_badge_style()),
-            Span::styled(" field  ", theme::muted_style()),
-            Span::styled("←/→", theme::key_badge_style()),
-            Span::styled(" scope  ", theme::muted_style()),
-            Span::styled("Enter", theme::key_badge_style()),
-            Span::styled(" save  ", theme::muted_style()),
-            Span::styled("Esc", theme::key_badge_style()),
-            Span::styled(" cancel", theme::muted_style()),
-        ]));
+        lines.push(window_keys::bookmark_form().line(None, inner.width));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);

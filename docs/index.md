@@ -19,7 +19,7 @@ no database, and no remote agent to install on your servers.
 
     Non-destructive `~/.ssh/config` editing (`Include`, comments, and original
     encoding preserved), Tailscale discovery with LAN/Tailscale routing,
-    async ping, live telemetry, `exec(2)` zero-resident handoff, and safe
+    async ping, live telemetry, any host in reach from `Ctrl+P`, and safe
     `known_hosts` diagnostics.
 
     [:octicons-arrow-right-24: Hosts guide](guides/hosts.md)
@@ -30,8 +30,7 @@ no database, and no remote agent to install on your servers.
 
     Full-width local explorer, on-demand local dual-pane (`p`), automatic
     local ↔ remote SFTP dual-pane (`f`), rsync sync & watch (`y`), recursive
-    search/panelization (`f`), preview/hex/follow (`v`), and whale spotting
-    (`w`).
+    search (`f`), preview/hex/follow (`Enter`), and disk usage (`w`).
 
     [:octicons-arrow-right-24: Files & SFTP guide](guides/files-sftp.md)
 
@@ -45,13 +44,13 @@ no database, and no remote agent to install on your servers.
 
     [:octicons-arrow-right-24: Mini-Editor guide](guides/editor.md)
 
--   **Git Control Tower & Staging**
+-   **Git Control Tower & Basket**
 
     ---
 
     Works locally and over SSH: Git Radar badges, 5-tab Control Tower (`Graph`,
     `Branches`, `Worktrees`, `Tags/Checkpoints`, `Dirty` AI Review), free
-    `Base..Target` diff comparison, and multi-folder AI context staging.
+    `Base..Target` diff comparison, and a basket of files to export as AI context.
 
     [:octicons-arrow-right-24: Git Tower guide](guides/git-tower.md)
 

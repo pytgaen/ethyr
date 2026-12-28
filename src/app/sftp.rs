@@ -410,6 +410,20 @@ impl App {
         self.connect_sftp_internal(pane, host, initial_path, None, true);
     }
 
+    /// Try again the connection that `pane` says has failed.
+    pub(super) fn retry_connection(&mut self, pane: SftpPane) {
+        let Some(failure) = self.sftp.pane_failure(pane).cloned() else {
+            return;
+        };
+        let alias = self.sftp.pane_remote_alias(pane).unwrap_or_default();
+        let Some(host) = self.host_by_alias(alias).cloned() else {
+            let gone = format!("Host '{alias}' is no longer in the inventory");
+            self.set_error(gone);
+            return;
+        };
+        self.connect_sftp_on_pane(pane, &host, failure.initial_path);
+    }
+
     pub fn toggle_remote_dual_pane(&mut self) {
         if self.sftp.has_left_remote() {
             self.disconnect_pane_to_local(SftpPane::Local);
@@ -435,6 +449,7 @@ impl App {
             dir,
             connect_gen: next_gen,
             connecting: false,
+            failure: None,
         });
         self.sftp.local_entries = entries;
         self.sftp.local_filter.clear();
@@ -479,7 +494,8 @@ impl App {
                 }
             }
             SftpPane::Remote => {
-                if self.sftp.remote_client.take().is_some() || self.sftp.connecting {
+                let failed = self.sftp.remote_failure.take().is_some();
+                if self.sftp.remote_client.take().is_some() || self.sftp.connecting || failed {
                     self.sftp.connect_gen = self.sftp.connect_gen.wrapping_add(1);
                     self.sftp.connecting = false;
                     let alias = self.sftp.remote_alias.take().unwrap_or_default();
@@ -516,6 +532,7 @@ impl App {
                         self.sftp.remote_client = left.client;
                         self.sftp.remote_dir = left.dir;
                         self.sftp.connecting = left.connecting;
+                        self.sftp.remote_failure = left.failure;
                         self.sftp.connect_gen = left.connect_gen;
                         self.sftp.remote_entries = std::mem::take(&mut self.sftp.local_entries);
                         self.sftp.remote_marked = std::mem::take(&mut self.sftp.local_marked);
@@ -548,7 +565,11 @@ impl App {
                             ));
                         } else {
                             self.sftp.busy_label = None;
-                            self.set_info(format!("Disconnected SFTP session ({alias})"));
+                            self.set_info(if failed {
+                                format!("Closed the pane of {alias}")
+                            } else {
+                                format!("Disconnected SFTP session ({alias})")
+                            });
                         }
                     }
                 }
@@ -671,6 +692,7 @@ impl App {
                     dir: String::new(),
                     connect_gen: next_gen,
                     connecting: true,
+                    failure: None,
                 });
                 self.sftp.local_entries.clear();
                 self.sftp.local_marked.clear();
@@ -711,6 +733,7 @@ impl App {
                 self.sftp.remote_dir.clear();
                 self.sftp.connect_gen = self.sftp.connect_gen.wrapping_add(1);
                 self.sftp.connecting = true;
+                self.sftp.remote_failure = None;
                 self.sftp.connect_gen
             }
         };
@@ -1529,10 +1552,10 @@ impl App {
             self.sftp.sort = SftpSort::SizeDesc;
             self.sftp.apply_sort();
             self.trigger_dir_size_internal(true);
-            self.set_info("Whale Spotting ON (Usage bars + Size ↓ — Ctrl+X cancels du)");
+            self.set_info("Disk usage ON (largest first — Ctrl+X stops counting)");
         } else {
             self.sftp.apply_sort();
-            self.set_info("Whale Spotting OFF");
+            self.set_info("Disk usage OFF");
         }
     }
 
@@ -1593,12 +1616,18 @@ impl App {
             self.sftp.local_staged.len()
         };
         let suffix = switched_host_note.as_deref().unwrap_or("");
+        let open = self
+            .settings
+            .keybindings
+            .label_for(ActionId::FilesOpenStaging);
         if added > 0 {
             self.set_success(format!(
-                "Staged {added} item(s) ({total} total — Ctrl+T to open Staging Area){suffix}"
+                "Added {added} item(s) to the basket ({total} total — {open} to open it){suffix}"
             ));
         } else if removed > 0 {
-            self.set_info(format!("Unstaged {removed} item(s) ({total} remaining)"));
+            self.set_info(format!(
+                "Removed {removed} item(s) from the basket ({total} left)"
+            ));
         }
     }
 
@@ -1703,11 +1732,11 @@ impl App {
             self.sftp.local_staged.clone()
         };
         if items.is_empty() {
-            self.set_info("Staging Area is empty");
+            self.set_info("The basket is empty");
             return;
         }
         if from_remote && !self.sftp.has_remote() {
-            self.set_error("Connect SFTP to transfer staged remote items");
+            self.set_error("Connect SFTP to transfer the remote items of the basket");
             return;
         }
         let Some(state) = self.prepare_transfer_for_items(op, from_remote, items) else {
@@ -1731,13 +1760,13 @@ impl App {
             self.sftp.local_staged.clone()
         };
         if targets.is_empty() {
-            self.set_info("Staging Area is empty");
+            self.set_info("The basket is empty");
             return;
         }
         if !from_remote {
             self.modal = Modal::Confirm {
-                title: "Delete Staged Local Items".to_string(),
-                message: deletion_question("staged local", &targets),
+                title: "Delete Local Items of the Basket".to_string(),
+                message: deletion_question("local", &targets),
                 guard: ConfirmGuard::YOnly,
                 action: DeleteAction::LocalEntries {
                     entries: targets
@@ -1771,13 +1800,13 @@ impl App {
                     let cid = self.sftp.pane_remote_client(pane).map(|c| c.id);
                     (pane, alias, cid)
                 };
-            let question = deletion_question("staged remote", &targets);
+            let question = deletion_question("remote", &targets);
             let protected = self.is_protected_alias(&alias);
             self.modal = Modal::Confirm {
                 title: if protected {
-                    "⚠ Protected Host — Delete Staged Remote".to_string()
+                    "⚠ Protected Host — Delete Items of the Basket".to_string()
                 } else {
-                    "Delete Staged Remote Items".to_string()
+                    "Delete Remote Items of the Basket".to_string()
                 },
                 message: if protected {
                     format!("⚠ '{alias}' is a protected host.\n{question}")
@@ -1879,7 +1908,7 @@ impl App {
             self.sftp.local_staged.clone()
         };
         if items.is_empty() {
-            self.set_info("Staging Area is empty");
+            self.set_info("The basket is empty");
             return;
         }
         let first = &items[0];

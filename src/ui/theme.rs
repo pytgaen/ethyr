@@ -2,7 +2,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use clap::ValueEnum;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::merge::MergeStrategy;
+use ratatui::widgets::{Block, BorderType};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -330,6 +334,37 @@ pub fn border_style(active: bool) -> Style {
         Style::default().fg(border_active())
     } else {
         Style::default().fg(border_inactive())
+    }
+}
+
+/// The frame of a window.
+pub fn window() -> Block<'static> {
+    Block::bordered().border_type(BorderType::Rounded)
+}
+
+/// The frame of a part of the screen. Neighbours overlap by one cell, to share their line: see
+/// [`light_up`].
+pub fn panel(active: bool) -> Block<'static> {
+    let title = if active { title_style() } else { muted_style() };
+    window()
+        .merge_borders(MergeStrategy::Fuzzy)
+        .title_style(title)
+        .border_style(border_style(active))
+}
+
+/// Gives the active panel the color of the lines that it shares, whichever was drawn last.
+pub fn light_up(buffer: &mut Buffer, panel: Rect) {
+    let inside = panel.inner(Margin::new(1, 1));
+    let style = border_style(true).remove_modifier(Modifier::DIM);
+    for position in panel.intersection(buffer.area).positions() {
+        let cell = &mut buffer[position];
+        // Not the titles of the neighbours.
+        let is_line = cell
+            .symbol()
+            .starts_with(|c| ('\u{2500}'..='\u{257F}').contains(&c));
+        if is_line && !inside.contains(position) {
+            cell.set_style(style);
+        }
     }
 }
 

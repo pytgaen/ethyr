@@ -205,6 +205,14 @@ impl fmt::Display for KeyBindingConflict {
     }
 }
 
+/// Actions that were given another default key after v0.2. A configuration written before may use
+/// that key for something else: it stays valid, and the action is left without a key.
+const MOVED_DEFAULTS: [ActionId; 3] = [
+    ActionId::FilesNewFile,
+    ActionId::HostGroupToggle,
+    ActionId::HostEditRawConfig,
+];
+
 #[derive(Debug, Clone)]
 pub struct KeyBindingMap {
     action_to_key: HashMap<ActionId, KeyCombo>,
@@ -261,6 +269,19 @@ impl KeyBindingMap {
                         key_name
                     ));
                 }
+            }
+        }
+
+        for id in MOVED_DEFAULTS {
+            let scope = |id: ActionId| all_actions().iter().find(|a| a.id == id).map(|a| a.scope);
+            let taken = overridden.iter().any(|&other| {
+                action_to_key.get(&other) == action_to_key.get(&id)
+                    && scope(other)
+                        .zip(scope(id))
+                        .is_some_and(|(a, b)| scopes_overlap(a, b))
+            });
+            if taken && !overridden.contains(&id) {
+                action_to_key.remove(&id);
             }
         }
 
@@ -380,7 +401,6 @@ pub fn fixed_keys_for_scope(scope: ActionScope) -> &'static [(&'static str, &'st
             ("end", "last"),
             ("pgup", "page up"),
             ("pgdn", "page down"),
-            ("space", "mark host"),
             ("s", "connect SSH alias"),
             ("t", "open Tunnels tab"),
             ("f4", "edit host"),
@@ -400,7 +420,7 @@ pub fn fixed_keys_for_scope(scope: ActionScope) -> &'static [(&'static str, &'st
             ("pgup", "page up"),
             ("pgdn", "page down"),
             ("tab", "switch pane"),
-            ("enter", "open directory"),
+            ("enter", "open directory, preview file"),
             ("backspace", "parent directory"),
             ("space", "mark entry"),
             ("u", "transfer alias"),
@@ -523,6 +543,89 @@ mod tests {
         );
         assert_eq!(map.lookup(ActionScope::Tunnels, r_evt), None);
         assert_eq!(map.lookup(ActionScope::Snippets, r_evt), None);
+    }
+
+    #[test]
+    fn a_configuration_written_before_a_key_moved_stays_valid() {
+        let bind = |scope, action: &str, key: &str| ((scope, action.to_string()), key.to_string());
+        let config = [
+            bind(ActionScope::Hosts, "ping_all", "E"),
+            bind(ActionScope::Files, "rename", "a"),
+            // The key it had until v0.2.
+            bind(ActionScope::Files, "new_file", "n"),
+        ];
+        let map = KeyBindingMap::with_overrides(&HashMap::from(config)).unwrap();
+        assert_eq!(map.label_for(ActionId::HostPingAll), "E");
+        assert_eq!(map.label_for(ActionId::HostEditRawConfig), "");
+        assert_eq!(map.label_for(ActionId::FilesRename), "a");
+        assert_eq!(map.label_for(ActionId::FilesNewFile), "n");
+        assert_eq!(map.label_for(ActionId::HostGroupToggle), "O");
+
+        // `n` can be given to something else.
+        let config = [bind(ActionScope::Files, "rename", "n")];
+        let map = KeyBindingMap::with_overrides(&HashMap::from(config)).unwrap();
+        let n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(
+            map.lookup(ActionScope::Files, n),
+            Some(ActionId::FilesRename)
+        );
+    }
+
+    /// The letters that people learn in one tab and try in another.
+    #[test]
+    fn letters_shared_by_tabs_mean_the_same_thing() {
+        let map = KeyBindingMap::default();
+        let key = |id| map.label_for(id);
+        for (letter, actions) in [
+            (
+                "a",
+                vec![
+                    ActionId::HostAdd,
+                    ActionId::FilesNewFile,
+                    ActionId::TunnelNew,
+                    ActionId::SnippetAdd,
+                ],
+            ),
+            (
+                "e",
+                vec![
+                    ActionId::HostEdit,
+                    ActionId::FilesMiniEdit,
+                    ActionId::SnippetEdit,
+                ],
+            ),
+            (
+                "E",
+                vec![ActionId::HostEditRawConfig, ActionId::FilesExternalEdit],
+            ),
+            (
+                "d",
+                vec![
+                    ActionId::HostDelete,
+                    ActionId::FilesDelete,
+                    ActionId::TunnelDelete,
+                    ActionId::SnippetDelete,
+                ],
+            ),
+            ("o", vec![ActionId::HostSort, ActionId::FilesSort]),
+            ("/", vec![ActionId::HostSearch, ActionId::FilesFilter]),
+            ("A", vec![ActionId::HostAttach, ActionId::FilesAttach]),
+            ("|", vec![ActionId::HostTmuxSplit, ActionId::FilesSplit]),
+        ] {
+            for action in actions {
+                assert_eq!(key(action), letter, "{action:?}");
+            }
+        }
+        // These belong to one tab only.
+        for (letter, owner) in [
+            ("G", ActionId::FilesGitTower),
+            ("C", ActionId::FilesTransferOptions),
+            ("H", ActionId::FilesConnectPane),
+            ("S", ActionId::HostSessions),
+        ] {
+            let owners = all_actions().iter().filter(|spec| key(spec.id) == letter);
+            assert_eq!(owners.map(|spec| spec.id).collect::<Vec<_>>(), [owner]);
+        }
     }
 
     #[test]

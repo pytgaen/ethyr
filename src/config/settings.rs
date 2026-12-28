@@ -843,8 +843,8 @@ pub fn all_setting_descriptors() -> Vec<SettingDescriptor> {
             category: "SSH",
             key: "ssh.return_to_tui".into(),
             label: "Return After SSH".into(),
-            description: "Come back to ethyr when an SSH or tmux session ends (always done while tunnels run).",
-            default_display: "false".into(),
+            description: "Come back to ethyr when an SSH or tmux session ends. When off, ethyr quits to make room for the session, unless tunnels run.",
+            default_display: "true".into(),
             possible_values: "true | false",
             kind: SettingKind::Bool,
         },
@@ -1482,7 +1482,7 @@ pub fn resolve_effective(
 
     let return_to_tui = match cfg.raw.ssh.return_to_tui {
         Some(b) => Sourced::new(b, SettingSource::ConfigToml),
-        None => Sourced::new(false, SettingSource::Default),
+        None => Sourced::new(true, SettingSource::Default),
     };
 
     let default_session = match cfg.raw.ssh.default_session.clone() {

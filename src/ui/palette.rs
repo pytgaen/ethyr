@@ -2,10 +2,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::actions::ActionAvailability;
-use crate::app::{App, ModalListRect, PaletteState};
+use crate::app::{App, ModalListRect, PaletteCommand, PaletteState};
 use crate::ui::modals::centered_rect;
 use crate::ui::text::{truncate_end, width};
 use crate::ui::theme;
@@ -23,10 +23,9 @@ pub fn render_palette(frame: &mut Frame, app: &App, state: &PaletteState) -> Mod
         " Command Palette ".to_string()
     };
 
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -58,6 +57,14 @@ pub fn render_palette(frame: &mut Frame, app: &App, state: &PaletteState) -> Mod
                 format!("{}▌", state.query),
                 Style::default().fg(theme::text_primary()),
             ),
+            Span::styled(
+                if state.query.is_empty() {
+                    " an action, or the name of a host"
+                } else {
+                    ""
+                },
+                theme::muted_style(),
+            ),
         ]),
         Line::from(Span::styled(
             "─".repeat(chunks[0].width as usize),
@@ -80,7 +87,7 @@ pub fn render_palette(frame: &mut Frame, app: &App, state: &PaletteState) -> Mod
     let mut row_map: Vec<Option<usize>> = Vec::with_capacity(list_height);
     if items.is_empty() {
         rows.push(Line::from(Span::styled(
-            "   No matching actions",
+            "   No action or host has this name",
             theme::muted_style(),
         )));
     } else {
@@ -88,25 +95,21 @@ pub fn render_palette(frame: &mut Frame, app: &App, state: &PaletteState) -> Mod
         for (idx, item) in items.iter().enumerate().skip(scroll).take(list_height) {
             row_map.push(Some(idx));
             let is_sel = idx == selected;
-            let key_label = app.settings.keybindings.label_for(item.spec.id);
+            let key_label = match &item.command {
+                PaletteCommand::Action(spec) => app.settings.keybindings.label_for(spec.id),
+                PaletteCommand::Ssh(_) | PaletteCommand::Files(_) => String::new(),
+            };
             let available = item.availability.is_available();
 
-            let (label_text, sub_note) = match &item.availability {
-                ActionAvailability::Available { dynamic_label } => (
-                    dynamic_label
-                        .as_deref()
-                        .unwrap_or(item.spec.label)
-                        .to_string(),
-                    None,
-                ),
-                ActionAvailability::Unavailable { reason } => {
-                    (item.spec.label.to_string(), Some(reason.as_str()))
-                }
+            let label_text = &item.label;
+            let sub_note = match &item.availability {
+                ActionAvailability::Available { .. } => None,
+                ActionAvailability::Unavailable { reason } => Some(reason.as_str()),
             };
 
             let marker = if is_sel { " ▸ " } else { "   " };
             let key_col = format!(" {key_label} ");
-            let cat_tag = format!("[{}] ", item.spec.category);
+            let cat_tag = format!("[{}] ", item.category());
 
             let reserved = width(marker) + width(&key_col) + 1;
             let max_left = total_w.saturating_sub(reserved);

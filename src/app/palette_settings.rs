@@ -83,7 +83,7 @@ impl App {
                     ));
                 }
             },
-            ActionId::Help => self.modal = Modal::Help(0),
+            ActionId::Help => self.modal = Modal::Help(HelpState::default()),
             ActionId::Quit => {
                 self.quit_unless_busy();
                 if self.should_quit && self.settings.confirm_quit.value {
@@ -797,6 +797,9 @@ impl App {
                 });
             }
             ActionId::FilesToggleDualPane => {
+                if self.sftp.remote_failure.is_some() {
+                    self.disconnect_pane_to_local(SftpPane::Remote);
+                }
                 if self.sftp.has_remote() {
                     self.toggle_remote_dual_pane();
                 } else if self.sftp.local_dual_pane {
@@ -991,7 +994,12 @@ impl App {
                 }
             }
             ActionId::FilesRefresh => {
-                if self.sftp.connection_lost() {
+                let failed = [SftpPane::Remote, SftpPane::Local]
+                    .into_iter()
+                    .find(|pane| self.sftp.pane_failure(*pane).is_some());
+                if let Some(pane) = failed {
+                    self.retry_connection(pane);
+                } else if self.sftp.connection_lost() {
                     let alias = self.sftp.remote_alias.clone().unwrap_or_default();
                     let Some(host) = self.host_by_alias(&alias).cloned() else {
                         self.set_error(format!("Host '{alias}' is no longer in the inventory"));
@@ -1065,8 +1073,21 @@ impl App {
                 }
             }
             ActionId::TunnelStopAll => {
-                self.tunnels.stop_all();
-                self.set_info("Stopped all active tunnels");
+                let running = self.tunnels.active_labels();
+                if running.is_empty() {
+                    self.set_info("No tunnel is running");
+                } else {
+                    self.modal = Modal::Confirm {
+                        title: "Stop All Tunnels".to_string(),
+                        message: format!(
+                            "Stop {} running tunnel(s)?\n{}",
+                            running.len(),
+                            name_list(running.iter().map(String::as_str), 4)
+                        ),
+                        guard: ConfirmGuard::YOnly,
+                        action: DeleteAction::AllTunnels,
+                    };
+                }
             }
 
             // Snippets
@@ -1568,24 +1589,26 @@ impl App {
         self.search_active = false;
         self.sftp.filter_active = false;
 
-        let evaluated: Vec<(PaletteItem, String)> = all_actions()
+        let mut evaluated: Vec<PaletteItem> = all_actions()
             .iter()
             .filter(|spec| spec.id != ActionId::CommandPalette)
             .map(|spec| {
                 let availability = evaluate_availability(spec, self);
-                let label_for_search = match &availability {
+                let label = match &availability {
                     ActionAvailability::Available {
-                        dynamic_label: Some(lbl),
-                    } => lbl.as_str(),
-                    _ => spec.label,
+                        dynamic_label: Some(label),
+                    } => label.clone(),
+                    _ => spec.label.to_string(),
                 };
-                let haystack = format!(
-                    "{} {} {} {}",
-                    label_for_search, spec.label, spec.keywords, spec.category
-                );
-                (PaletteItem { spec, availability }, haystack)
+                PaletteItem {
+                    command: PaletteCommand::Action(spec),
+                    label,
+                    keywords: format!("{} {} {}", spec.label, spec.keywords, spec.category),
+                    availability,
+                }
             })
             .collect();
+        evaluated.extend(self.palette_hosts());
 
         self.modal = Modal::Palette(PaletteState {
             query: String::new(),
@@ -1599,50 +1622,120 @@ impl App {
         });
     }
 
-    pub fn palette_filtered_items(&self, state: &PaletteState) -> Vec<PaletteItem> {
-        let q = state.query.trim();
-        let matcher = SkimMatcherV2::default();
-        let current_scope = ActionScope::from_tab(self.active_tab);
+    /// Two lines per host, so that any of them is within reach from every tab.
+    fn palette_hosts(&self) -> impl Iterator<Item = PaletteItem> + '_ {
+        let hide_git = self.hide_git_hosts();
+        self.hosts
+            .iter()
+            .filter(move |host| !hide_git || !host.is_git_host())
+            .flat_map(|host| {
+                let alias = &host.alias;
+                let note = if self.is_protected_alias(alias) {
+                    " (⚠ protected)"
+                } else {
+                    ""
+                };
+                let line = |command, label: String| PaletteItem {
+                    command,
+                    label: label + note,
+                    keywords: format!("{} {}", host.effective_host(), host.tags.join(" ")),
+                    availability: ActionAvailability::available(),
+                };
+                [
+                    line(
+                        PaletteCommand::Ssh(alias.clone()),
+                        format!("Connect to {alias} (SSH)"),
+                    ),
+                    line(
+                        PaletteCommand::Files(alias.clone()),
+                        format!("Open files on {alias} (SFTP)"),
+                    ),
+                ]
+            })
+    }
 
-        let mut scored: Vec<(i64, usize, PaletteItem)> = state
+    pub fn palette_filtered_items(&self, state: &PaletteState) -> Vec<PaletteItem> {
+        let query = state.query.trim();
+        let current_scope = ActionScope::from_tab(self.active_tab);
+        // The current tab, then what works everywhere, then the other tabs.
+        let nearness = |item: &PaletteItem| match &item.command {
+            PaletteCommand::Action(spec) if spec.scope == current_scope => 2,
+            PaletteCommand::Action(spec) if spec.scope == ActionScope::Global => 1,
+            _ => 0,
+        };
+        let recent = |item: &PaletteItem| {
+            let PaletteCommand::Action(spec) = &item.command else {
+                return 0;
+            };
+            let used = &self.recent_palette_actions;
+            let position = used.iter().position(|&id| id == spec.id);
+            position.map_or(0, |position| used.len() - position)
+        };
+
+        if query.is_empty() {
+            let mut items: Vec<&PaletteItem> = state
+                .evaluated
+                .iter()
+                .filter(|item| matches!(item.command, PaletteCommand::Action(_)))
+                .collect();
+            items.sort_by_key(|item| {
+                Reverse((
+                    recent(item),
+                    nearness(item),
+                    item.availability.is_available(),
+                ))
+            });
+            return items.into_iter().cloned().collect();
+        }
+
+        let mut found: Vec<_> = state
             .evaluated
             .iter()
-            .enumerate()
-            .filter_map(|(orig_idx, (item, haystack))| {
-                let spec = item.spec;
-                let available = item.availability.is_available();
-                if q.is_empty() {
-                    let recent_bonus = self
-                        .recent_palette_actions
-                        .iter()
-                        .position(|&id| id == spec.id)
-                        .map(|pos| 100_000 - (pos as i64 * 1000))
-                        .unwrap_or(0);
-                    let scope_bonus = if spec.scope == current_scope {
-                        500
-                    } else if spec.scope == ActionScope::Global {
-                        250
-                    } else {
-                        0
-                    };
-                    let avail_bonus = if available { 100 } else { 0 };
-                    Some((
-                        recent_bonus + scope_bonus + avail_bonus,
-                        orig_idx,
-                        item.clone(),
-                    ))
-                } else {
-                    matcher.fuzzy_match(haystack, q).map(|score| {
-                        let scope_bonus = if spec.scope == current_scope { 40 } else { 0 };
-                        let avail_bonus = if available { 20 } else { -20 };
-                        (score + scope_bonus + avail_bonus, orig_idx, item.clone())
-                    })
+            .filter_map(|item| {
+                let mut quality = match_words(query, &item.label, &item.keywords)?;
+                let mut near = nearness(item);
+                if let PaletteCommand::Ssh(alias) | PaletteCommand::Files(alias) = &item.command {
+                    // "ssh" alone is about the actions, not about every host.
+                    if !query
+                        .split_whitespace()
+                        .any(|word| match_words(word, alias, &item.keywords).is_some())
+                    {
+                        return None;
+                    }
+                    quality = quality.not_opening();
+                    // Only a name was typed: reaching that host comes before "Ping web-1".
+                    if match_words(query, alias, "").is_some_and(|found| found.is_in_label()) {
+                        near = 3;
+                    }
                 }
+                let rank = (
+                    quality,
+                    near,
+                    has_whole_word(query, &item.label),
+                    item.availability.is_available(),
+                    recent(item),
+                    Reverse(item.label.chars().count()),
+                );
+                Some((rank, item))
             })
             .collect();
+        if !found.is_empty() {
+            found.sort_by(|(a, _), (b, _)| b.cmp(a));
+            return found.into_iter().map(|(_, item)| item.clone()).collect();
+        }
 
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        scored.into_iter().map(|(_, _, item)| item).collect()
+        // Nothing has these words: a typo, or initials.
+        let matcher = SkimMatcherV2::default();
+        let mut close: Vec<_> = state
+            .evaluated
+            .iter()
+            .filter_map(|item| {
+                let score = matcher.fuzzy_match(&item.label, query)?;
+                Some(((score, nearness(item)), item))
+            })
+            .collect();
+        close.sort_by(|(a, _), (b, _)| b.cmp(a));
+        close.into_iter().map(|(_, item)| item.clone()).collect()
     }
 
     pub(super) fn handle_palette_key(&mut self, state: &mut PaletteState, key: KeyEvent) {
@@ -1730,10 +1823,27 @@ impl App {
                     self.modal = Modal::Palette(state.clone());
                     return;
                 }
+                let spec = match &chosen.command {
+                    PaletteCommand::Action(spec) => *spec,
+                    PaletteCommand::Ssh(alias) | PaletteCommand::Files(alias) => {
+                        let Some(host) = self.host_by_alias(alias).cloned() else {
+                            self.set_error(format!(
+                                "Host '{alias}' is no longer in your inventory"
+                            ));
+                            return;
+                        };
+                        if matches!(chosen.command, PaletteCommand::Ssh(_)) {
+                            self.launch_ssh_for_host(&host);
+                        } else {
+                            self.connect_sftp(&host);
+                        }
+                        return;
+                    }
+                };
                 // Guard against target drift during background refresh (Spec §2)
                 let now_snap = self.current_target_snapshot();
                 let target_sensitive =
-                    matches!(chosen.spec.scope, ActionScope::Hosts | ActionScope::Files);
+                    matches!(spec.scope, ActionScope::Hosts | ActionScope::Files);
                 let host_drifted = state.snapshot.host_alias != now_snap.host_alias;
                 let remote_drifted = state.snapshot.remote_alias != now_snap.remote_alias;
                 if target_sensitive && (host_drifted || remote_drifted) {
@@ -1750,7 +1860,7 @@ impl App {
                     return;
                 }
 
-                let action_id = chosen.spec.id;
+                let action_id = spec.id;
                 self.recent_palette_actions.retain(|&id| id != action_id);
                 self.recent_palette_actions.insert(0, action_id);
                 self.recent_palette_actions.truncate(12);

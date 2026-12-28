@@ -10,7 +10,7 @@ and optional Tailscale daemon — no proprietary inventory database to maintain.
 - Read-only `Include` directives are parsed transparently.
 - Edits (`a` add, `e` edit, `d` delete) are written atomically with mode `0600`
   and create a timestamped backup under `~/.ssh/.ethyr-backups/` (`0700`).
-- Use `C` to open raw `~/.ssh/config` in your editor.
+- Use `E` to open raw `~/.ssh/config` in your editor.
 
 ### Special host comment annotations
 
@@ -24,7 +24,7 @@ Host web-1
 
 - `# tags:` enables instant tag filtering (`g` or `/tag:prod`), protected-host
   guards (`prod`, `production`, `critical`), and `ethyr run --tag prod`.
-  Protected hosts show a red `⚠` in the list.
+  Protected hosts show a yellow `⚠` in the list.
 - `# dir:` sets the default remote startup directory for `Enter`/`ethyr ssh`,
   `f`/`ethyr file open`, and new `tmux` sessions (`A`/`ethyr session attach`)
   while preserving existing sessions and `RemoteCommand`.
@@ -46,14 +46,16 @@ host (`R`):
 
 - **Filter (`/`):** supports `tag:`, `user:`, `host:`, `ts:on|off|yes|no`.
 - **Organize:** pin favorites (`*`), sort by alias/recent/latency (`o`), cycle
-  grouping (`G`: `logical` via `<name>--<suffix>`, `hostname`, `auto`, or flat
-  `none`), hide Git forges (`H`), fold the Inspector (`I`).
+  grouping (`O`: `logical` via `<name>--<suffix>`, `hostname`, `auto`, or flat
+  `none`), hide Git forges (`Ctrl+P`, then "git hosts"), fold the Inspector (`I`).
 - **Diagnostics:** async ping (`p` single, `P` all bounded to 24 concurrent
   probes), live host telemetry (`i`), SSH key copy (`c`), and CLI audit
   (`ethyr host validate`).
-- **Zero-resident handoff:** `Enter`/`s` and `A`/`S` hand off the terminal via
-  `exec(2)` so ethyr exits cleanly unless tunnels or background transfers are
-  active (or `ssh.return_to_tui = true`).
+- **SSH and tmux sessions:** `Enter`/`s` and `A`/`S` give the terminal to
+  OpenSSH, then ethyr comes back where you left it, also when the connection
+  failed. With `ssh.return_to_tui = false`, ethyr hands off via `exec(2)`
+  instead and leaves memory, unless tunnels or background transfers are active.
+  `ethyr ssh` always hands off.
 
 ## Safe `known_hosts` mismatch diagnostics
 

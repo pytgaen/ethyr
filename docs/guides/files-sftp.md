@@ -18,8 +18,10 @@ state.
     switch a pane back to `[Local filesystem]`.
   - Press `x` to disconnect the active remote pane or `F5` to reconnect to the
     same remote directory.
-- **Staging Area (`t` / `Ctrl+T`):** collects files across directories; the
-  active basket follows you when you switch panes and displays its exact
+  - When a host cannot be reached, its pane says why: `Enter` tries again, `Esc`
+    closes the pane.
+- **Basket (`t` / `Ctrl+T`):** collects files across directories; it follows you
+  when you switch panes and displays its exact
   destination (`→ Dest`) in `Ctrl+T` across single-pane local, local ↔ local,
   local ↔ remote, and remote ↔ remote modes.
 - **Narrow terminals (`< 80` cols):** displays one pane at a time (`Tab`
@@ -51,7 +53,7 @@ connections, so each of these commands opens its own.
 - **Path jump (`g`):** pre-selected path for fast erase, `Right` to extend,
   `Tab` for local completion.
 - **Marks & selection:** `Space` toggle mark, `+` glob select, `-` unmark,
-  `*` invert marks, `Ctrl+A` select all.
+  `*` mark all or invert marks, `Esc` clear them.
 - **Commander utilities:** equalize panes (`=`), swap local panes (`Ctrl+U`),
   copy full path (`Y`), bookmarks (`b` / `Ctrl+B`), shell `cd` on quit
   (`Alt+Enter`, when started with `ety`).
@@ -59,24 +61,24 @@ connections, so each of these commands opens its own.
   or ad-hoc `!cmd` with single-pass shell-quoted placeholders (`{path}`,
   `{name}`, `{stem}`, `{dir}`, `{other_dir}`, `{files}`).
 
-## Preview, diff, find & whale spotting
+## Preview, diff, find & disk usage
 
-- **Preview (`v`):** syntax-highlighted text viewer with inline search (`/` +
+- **Preview (`Enter` or `v` on a file):** syntax-highlighted text viewer with inline search (`/` +
   `n`/`N`), text/hex toggle (`h`), and live `tail -f` follow (`f`) on both local
   and remote SFTP files.
 - **Content diff (`F`):** unified or side-by-side (`s`), compact/full context
   (`c`), and hunk navigation (`n`/`N`). Works between dual-pane files or against
   Git `HEAD`.
-- **Recursive find / panelization (`f`):** filter by filename glob and/or
+- **Recursive find (`f`):** search by filename glob and/or
   content grep locally or over SSH; results populate the active pane (`Enter`
-  jumps to parent directory, `Esc` exits panelization).
-- **Disk usage (`S`) & Whale Spotting (`w`):** async `du` folder sizes
-  (cancellable with `Ctrl+X`) with proportional usage bars sorted by size.
+  jumps to parent directory, `Esc` goes back to the directory).
+- **Disk usage (`w`):** measures the folders in the background (`du`, cancellable
+  with `Ctrl+X`), adds proportional bars and puts the largest first.
 
 ## Transfers & Rsync sync / watch
 
 - **Copy / Move:** `c`/`u` quick copy, `C` copy with permission/timestamp
-  options, `m` move, `n` new file, `N` new directory, `R` rename, `d` delete,
+  options, `m` move, `a` new file, `N` new directory, `r` rename, `d` delete,
   `M` `chmod`. Overwrite confirmation is always enforced on protected hosts.
   - Small files are copied up to 8 at a time over the same connection, fewer on
     a slow link, so that you can keep browsing. Big files go one by one.

@@ -1,7 +1,26 @@
 use super::*;
 
+impl HelpState {
+    fn wheel(&mut self, kind: MouseEventKind, last: usize) {
+        match kind {
+            MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_sub(3),
+            MouseEventKind::ScrollDown => self.scroll = (self.scroll + 3).min(last),
+            _ => {}
+        }
+    }
+}
+
 impl App {
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if mouse.kind != MouseEventKind::Moved {
+            self.drop_status_already_read();
+        }
+        let before = (self.active_tab, self.status_changes);
+        self.dispatch_mouse(mouse);
+        self.drop_status_of_other_tab(before);
+    }
+
+    fn dispatch_mouse(&mut self, mouse: MouseEvent) {
         let col = mouse.column;
         let row = mouse.row;
 
@@ -80,6 +99,10 @@ impl App {
     }
 
     pub(super) fn handle_modal_mouse(&mut self, mouse: MouseEvent) {
+        if let Some(help) = &mut self.window_help {
+            help.wheel(mouse.kind, self.ui_rects.help_max_scroll);
+            return;
+        }
         let modal = std::mem::replace(&mut self.modal, Modal::None);
         match modal {
             Modal::FilePreview(mut preview) => {
@@ -129,15 +152,9 @@ impl App {
                 }
                 self.modal = Modal::CopyKey(state);
             }
-            Modal::Help(mut scroll) => {
-                match mouse.kind {
-                    MouseEventKind::ScrollUp => scroll = scroll.saturating_sub(3),
-                    MouseEventKind::ScrollDown => {
-                        scroll = (scroll + 3).min(self.ui_rects.help_max_scroll);
-                    }
-                    _ => {}
-                }
-                self.modal = Modal::Help(scroll);
+            Modal::Help(mut help) => {
+                help.wheel(mouse.kind, self.ui_rects.help_max_scroll);
+                self.modal = Modal::Help(help);
             }
             Modal::SyncRun => {
                 let code = match mouse.kind {
@@ -696,11 +713,10 @@ impl App {
                         let idx = self.ui_rects.sftp_local_offset + rel_row;
                         if idx < self.sftp.visible_local_entries().len() {
                             self.sftp.local_selected = idx;
-                            if is_double
-                                && let Some(entry) = self.sftp.selected_local().cloned()
-                                && entry.is_dir
-                            {
-                                if self.sftp.has_left_remote() {
+                            if is_double && let Some(entry) = self.sftp.selected_local().cloned() {
+                                if !entry.is_dir {
+                                    self.execute_action(ActionId::FilesPreview);
+                                } else if self.sftp.has_left_remote() {
                                     self.load_remote_dir_on(SftpPane::Local, entry.path);
                                 } else {
                                     let dir = PathBuf::from(&entry.path);
@@ -718,11 +734,10 @@ impl App {
                         let idx = self.ui_rects.sftp_remote_offset + rel_row;
                         if idx < self.sftp.visible_remote_entries().len() {
                             self.sftp.remote_selected = idx;
-                            if is_double
-                                && let Some(entry) = self.sftp.selected_remote().cloned()
-                                && entry.is_dir
-                            {
-                                if self.sftp.is_local_dual_pane() {
+                            if is_double && let Some(entry) = self.sftp.selected_remote().cloned() {
+                                if !entry.is_dir {
+                                    self.execute_action(ActionId::FilesPreview);
+                                } else if self.sftp.is_local_dual_pane() {
                                     let dir = PathBuf::from(&entry.path);
                                     self.open_local_dir(SftpPane::Remote, dir);
                                 } else {

@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 
 use crate::actions::ActionId;
 use crate::app::App;
@@ -19,11 +19,7 @@ pub fn render_tunnels(frame: &mut Frame, area: Rect, app: &mut App) {
         entries.len()
     );
 
-    let block = Block::default()
-        .title(title)
-        .title_style(theme::title_style())
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(true));
+    let block = theme::panel(true).title(title);
 
     if entries.is_empty() {
         let kb = &app.settings.keybindings;

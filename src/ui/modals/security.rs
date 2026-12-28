@@ -58,14 +58,13 @@ pub(super) fn render_confirm_modal(
     let area = centered_box(width, height, frame.area());
     frame.render_widget(Clear, area);
 
-    let block = Block::default()
+    let block = theme::window()
         .title(format!(" {title} "))
         .title_style(
             Style::default()
                 .fg(theme::accent_red())
                 .add_modifier(Modifier::BOLD),
         )
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_red()))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -96,13 +95,14 @@ pub(super) fn render_input_modal(frame: &mut Frame, state: &InputModalState) {
     } else {
         54
     };
-    let area = centered_rect(width_pct, 8, frame.area());
+    let screen = frame.area();
+    // Wide enough for the keys and for a path, even in a small terminal.
+    let area = centered_box((screen.width * width_pct / 100).max(60), 8, screen);
     frame.render_widget(Clear, area);
 
-    let block = Block::default()
+    let block = theme::window()
         .title(format!(" {} ", state.title))
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -140,26 +140,24 @@ pub(super) fn render_input_modal(frame: &mut Frame, state: &InputModalState) {
         ])
     };
 
-    let mut hints = Vec::new();
-    if state.selected_all && !state.value.is_empty() {
-        hints.push(Span::styled("Type/Bksp", theme::key_badge_style()));
-        hints.push(Span::styled(" clear  ", theme::muted_style()));
-        hints.push(Span::styled("→/End", theme::key_badge_style()));
-        hints.push(Span::styled(" edit  ", theme::muted_style()));
-    } else {
-        hints.push(Span::styled("←/→", theme::key_badge_style()));
-        hints.push(Span::styled(" move  ", theme::muted_style()));
-        hints.push(Span::styled("Ctrl+U", theme::key_badge_style()));
-        hints.push(Span::styled(" clear  ", theme::muted_style()));
-    }
+    let mut keys = vec![("Enter", " ok  "), ("Esc", " cancel  ")];
     if is_local_goto {
-        hints.push(Span::styled("Tab", theme::key_badge_style()));
-        hints.push(Span::styled(" complete  ", theme::muted_style()));
+        keys.push(("Tab", " complete  "));
     }
-    hints.push(Span::styled("Enter", theme::key_badge_style()));
-    hints.push(Span::styled(" ok  ", theme::muted_style()));
-    hints.push(Span::styled("Esc", theme::key_badge_style()));
-    hints.push(Span::styled(" cancel", theme::muted_style()));
+    if state.selected_all && !state.value.is_empty() {
+        keys.extend([("Type/Bksp", " clear  "), ("→/End", " edit")]);
+    } else {
+        keys.extend([("Ctrl+U", " clear  "), ("←/→", " move")]);
+    }
+    let hints: Vec<Span> = keys
+        .into_iter()
+        .flat_map(|(key, what)| {
+            [
+                Span::styled(key, theme::key_badge_style()),
+                Span::styled(what, theme::muted_style()),
+            ]
+        })
+        .collect();
 
     let lines = vec![
         Line::from(Span::styled(state.prompt.as_str(), theme::muted_style())),
@@ -201,14 +199,13 @@ pub(super) fn render_overwrite_guard_modal(frame: &mut Frame, state: &OverwriteG
         " Destination Already Exists "
     };
 
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(
             Style::default()
                 .fg(border_color)
                 .add_modifier(Modifier::BOLD),
         )
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -287,14 +284,13 @@ pub(super) fn render_interactive_auth_modal(frame: &mut Frame, state: &Interacti
     let area = centered_rect(pct_x, 12, frame.area());
     frame.render_widget(Clear, area);
 
-    let block = Block::default()
+    let block = theme::window()
         .title(if state.unknown_key {
             format!(" First Connection — {} ", state.alias)
         } else {
             format!(" Interactive SFTP Auth — {} ", state.alias)
         })
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_yellow()))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -357,10 +353,9 @@ pub(super) fn render_tailscale_auth_modal(frame: &mut Frame, state: &TailscaleAu
         TailscaleAuthStatus::RequestingUrl => theme::accent_yellow(),
     };
 
-    let block = Block::default()
+    let block = theme::window()
         .title(format!(" ◈ Tailscale SSH Re-auth — {} ", state.alias))
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -453,14 +448,13 @@ pub(super) fn render_host_key_diag_modal(frame: &mut Frame, state: &HostKeyDiagM
     let area = centered_rect(pct_x, 19, frame.area());
     frame.render_widget(Clear, area);
 
-    let block = Block::default()
+    let block = theme::window()
         .title(format!(" ⚠ HOST KEY CHANGED — {} ", state.diagnostic.alias))
         .title_style(
             Style::default()
                 .fg(theme::accent_red())
                 .add_modifier(Modifier::BOLD),
         )
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_red()))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);

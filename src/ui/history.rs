@@ -3,13 +3,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::app::{App, HistoryModalState, ModalListRect};
 use crate::config::history::ConnectionKind;
 use crate::ui::modals::centered_rect;
 use crate::ui::text::{truncate_end, truncate_middle, width};
-use crate::ui::theme;
+use crate::ui::{theme, window_keys};
 
 pub fn render_history_modal(
     frame: &mut Frame,
@@ -31,10 +31,9 @@ pub fn render_history_modal(
         )
     };
 
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(theme::border_style(true))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -210,27 +209,7 @@ pub fn render_history_modal(
             Span::styled(" cancel", theme::muted_style()),
         ])
     } else {
-        Line::from(vec![
-            Span::styled(" Enter", theme::key_badge_style()),
-            Span::styled(" Reconnect  ", theme::muted_style()),
-            Span::styled("Ctrl+F", theme::key_badge_style()),
-            Span::styled(" SFTP  ", theme::muted_style()),
-            Span::styled("Ctrl+D", theme::key_badge_style()),
-            Span::styled(" Del  ", theme::muted_style()),
-            Span::styled("Ctrl+X", theme::key_badge_style()),
-            Span::styled(" Clear  ", theme::muted_style()),
-            Span::styled("Ctrl+U", theme::key_badge_style()),
-            Span::styled(" Reset  ", theme::muted_style()),
-            Span::styled("Esc", theme::key_badge_style()),
-            Span::styled(
-                if state.query.is_empty() {
-                    " Close"
-                } else {
-                    " Clear"
-                },
-                theme::muted_style(),
-            ),
-        ])
+        window_keys::history(!state.query.is_empty()).line(None, chunks[2].width)
     };
 
     let footer = vec![

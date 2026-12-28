@@ -1270,12 +1270,6 @@ impl MiniEditor {
                 }
                 return self.request_close();
             }
-            KeyCode::F(1) => {
-                self.status_hint = Some(
-                    "Ctrl+S Save • Ctrl+F/H Find/Repl • F3/⇧F3 Next/Prev • F4/⇧F4 JSON • F8 Diag • Alt+Z Wrap"
-                        .to_string(),
-                );
-            }
             KeyCode::F(3) if shift => {
                 let q = self.last_search.clone();
                 if q.is_empty() {

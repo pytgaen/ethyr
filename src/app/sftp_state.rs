@@ -7,6 +7,13 @@ use super::*;
 
 pub const MAX_DIR_SIZE_CACHE: usize = 2_048;
 
+/// Why a pane has no connection, and what to ask for again.
+#[derive(Debug, Clone)]
+pub struct ConnectFailure {
+    pub message: String,
+    pub initial_path: Option<String>,
+}
+
 /// Remote SFTP session bound to the left pane (`SftpPane::Local`) when viewing
 /// Remote A ↔ Remote A or Remote A ↔ Remote B dual-pane mode.
 #[derive(Clone)]
@@ -17,6 +24,7 @@ pub struct LeftRemoteState {
     pub dir: String,
     pub connect_gen: u64,
     pub connecting: bool,
+    pub failure: Option<ConnectFailure>,
 }
 
 pub struct SftpState {
@@ -70,6 +78,8 @@ pub struct SftpState {
     /// `SftpConnected` responses from an earlier slow connection cannot overwrite the active one.
     pub connect_gen: u64,
     pub connecting: bool,
+    /// The connection of the right pane that did not work: the pane stays, to say why.
+    pub remote_failure: Option<ConnectFailure>,
     /// The user acted in the Files tab since the connection started: leave the focus alone.
     pub used_while_connecting: bool,
     pub busy_label: Option<String>,
@@ -142,6 +152,7 @@ impl SftpState {
             remote_selected: 0,
             connect_gen: 0,
             connecting: false,
+            remote_failure: None,
             used_while_connecting: false,
             busy_label: None,
             transfer: None,
@@ -280,7 +291,14 @@ impl SftpState {
     }
 
     pub fn has_right_remote(&self) -> bool {
-        self.remote_client.is_some() || self.connecting
+        self.remote_client.is_some() || self.connecting || self.remote_failure.is_some()
+    }
+
+    pub fn pane_failure(&self, pane: SftpPane) -> Option<&ConnectFailure> {
+        match pane {
+            SftpPane::Local => self.left_remote.as_ref()?.failure.as_ref(),
+            SftpPane::Remote => self.remote_failure.as_ref(),
+        }
     }
 
     pub fn has_remote(&self) -> bool {

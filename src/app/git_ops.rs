@@ -504,7 +504,7 @@ impl App {
         diff: &GitRefDiffSummary,
     ) {
         if diff.files.is_empty() {
-            self.set_info("No changed files to panelize");
+            self.set_info("No changed files to show");
             return;
         }
         let root = repo_root.trim_end_matches('/');
@@ -548,7 +548,7 @@ impl App {
             }
         }
         self.set_success(format!(
-            "Panelized {count} changed file(s) from {}",
+            "Showing {count} changed file(s) from {}",
             diff.label
         ));
     }
@@ -635,7 +635,7 @@ impl App {
 
     pub(super) fn panelize_git_dirty(&mut self, pane: SftpPane, radar: &GitRadar) {
         if radar.dirty_files.is_empty() {
-            self.set_info("Working tree is clean — nothing to panelize");
+            self.set_info("Working tree is clean — no file to show");
             return;
         }
         let entries: Vec<FileEntry> = radar
@@ -675,6 +675,8 @@ impl App {
                 self.sftp.remote_selected = 0;
             }
         }
-        self.set_success(format!("Panelized {count} Git-dirty file(s)"));
+        self.set_success(format!(
+            "Showing {count} file(s) changed since the last commit"
+        ));
     }
 }

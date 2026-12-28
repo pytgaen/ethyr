@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::window_keys;
 
 fn sanitize_single_line_paste(raw: &str) -> String {
     let trimmed = raw.trim_end_matches(['\r', '\n']);
@@ -53,6 +54,13 @@ impl App {
         }
         self.note_use_while_connecting();
         let single_line = sanitize_single_line_paste(raw);
+        if let Some(help) = &mut self.window_help {
+            if help.typing {
+                help.query.push_str(&single_line);
+                help.scroll = 0;
+            }
+            return;
+        }
         match &mut self.modal {
             Modal::MiniEditor(ed) => {
                 ed.handle_paste(raw);
@@ -93,6 +101,10 @@ impl App {
                     state.query.content_query.push_str(&single_line);
                     state.error = None;
                 }
+            }
+            Modal::Help(help) if help.typing => {
+                help.query.push_str(&single_line);
+                help.scroll = 0;
             }
             Modal::Palette(p) => {
                 p.query.push_str(&single_line);
@@ -160,6 +172,21 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.drop_status_already_read();
+        let before = (self.active_tab, self.status_changes);
+        self.dispatch_key(key);
+        self.drop_status_of_other_tab(before);
+    }
+
+    /// A message is about the tab it appeared in: leaving the tab clears it, unless it came with
+    /// the change of tab.
+    pub(super) fn drop_status_of_other_tab(&mut self, before: (ActiveTab, u64)) {
+        if self.active_tab != before.0 && self.status_changes == before.1 {
+            self.set_info("");
+        }
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent) {
         self.note_use_while_connecting();
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && key.code == KeyCode::Char('c')
@@ -180,8 +207,18 @@ impl App {
             return;
         }
 
-        if !matches!(self.modal, Modal::None) {
-            self.handle_modal_key(key);
+        if matches!(self.modal, Modal::None) {
+            self.window_help = None;
+        } else {
+            if let Some(help) = &mut self.window_help {
+                if help.closed_by(key, self.ui_rects.help_max_scroll) {
+                    self.window_help = None;
+                }
+            } else if self.asks_for_window_keys(key) {
+                self.window_help = Some(HelpState::default());
+            } else {
+                self.handle_modal_key(key);
+            }
             return;
         }
 
@@ -235,6 +272,15 @@ impl App {
             ActiveTab::Tunnels => self.handle_tunnels_key(key),
             ActiveTab::Snippets => self.handle_snippets_key(key),
         }
+    }
+
+    /// `?`, or `F1` where a `?` is text.
+    fn asks_for_window_keys(&self, key: KeyEvent) -> bool {
+        window_keys::of(&self.modal, self).is_some_and(|window| match key.code {
+            KeyCode::F(1) => key.modifiers.is_empty(),
+            KeyCode::Char('?') => !window.typing,
+            _ => false,
+        })
     }
 
     pub(super) fn handle_search_key(&mut self, key: KeyEvent) {
@@ -367,9 +413,6 @@ impl App {
                     self.set_info("Cleared marked hosts");
                 }
             }
-            KeyCode::Char(' ') => {
-                self.execute_action(ActionId::HostMark);
-            }
             KeyCode::Char('s') => {
                 self.execute_action(ActionId::HostConnect);
             }
@@ -393,8 +436,20 @@ impl App {
         if !dual_pane {
             self.sftp.active_pane = SftpPane::Local;
         }
+        let pane = self.sftp.active_pane;
+        if self.sftp.pane_failure(pane).is_some() {
+            match key.code {
+                KeyCode::Enter => return self.retry_connection(pane),
+                KeyCode::Esc => return self.disconnect_pane_to_local(pane),
+                _ => {}
+            }
+        }
 
         match key.code {
+            // The key of "New file" until v0.2, next to `N`. Not a fixed key: it can be bound.
+            KeyCode::Char('n') if key.modifiers.is_empty() => {
+                self.execute_action(ActionId::FilesNewFile);
+            }
             KeyCode::Tab => {
                 if dual_pane {
                     self.sftp.active_pane = match self.sftp.active_pane {
@@ -532,6 +587,8 @@ impl App {
                             self.sftp.local_panelized = None;
                             self.load_remote_dir_on(SftpPane::Local, parent.clone());
                             self.set_info(format!("Jumped to remote {parent}"));
+                        } else {
+                            self.execute_action(ActionId::FilesPreview);
                         }
                     }
                 }
@@ -558,6 +615,8 @@ impl App {
                                 }
                                 self.set_info(format!("Jumped to {}", parent.display()));
                             }
+                        } else {
+                            self.execute_action(ActionId::FilesPreview);
                         }
                     }
                 }
@@ -584,6 +643,8 @@ impl App {
                                 }
                                 self.set_info(format!("Jumped to {}", parent.display()));
                             }
+                        } else {
+                            self.execute_action(ActionId::FilesPreview);
                         }
                     }
                 }
@@ -597,6 +658,8 @@ impl App {
                             self.sftp.remote_panelized = None;
                             self.load_remote_dir(parent.clone());
                             self.set_info(format!("Jumped to remote {parent}"));
+                        } else {
+                            self.execute_action(ActionId::FilesPreview);
                         }
                     }
                 }
@@ -661,15 +724,23 @@ impl App {
                             SftpPane::Remote => self.sftp.remote_marked.clear(),
                         }
                         self.set_info("Cleared selection");
-                    } else if self.standalone_files {
-                        self.quit_unless_busy();
                     } else {
-                        self.active_tab = ActiveTab::Hosts;
+                        self.say_nothing_to_close();
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    /// `Esc` closes and cancels, and stops there: the same keys do other things in other tabs.
+    fn say_nothing_to_close(&mut self) {
+        let keys = &self.settings.keybindings;
+        let (hosts, quit) = (
+            keys.label_for(ActionId::TabHosts),
+            keys.label_for(ActionId::Quit),
+        );
+        self.set_info(format!("Nothing to close — {hosts}: Hosts, {quit}: quit"));
     }
 
     pub(super) fn handle_tunnels_key(&mut self, key: KeyEvent) {
@@ -702,9 +773,7 @@ impl App {
             KeyCode::Char(' ') => {
                 self.execute_action(ActionId::TunnelToggle);
             }
-            KeyCode::Esc => {
-                self.active_tab = ActiveTab::Hosts;
-            }
+            KeyCode::Esc => self.say_nothing_to_close(),
             _ => {}
         }
     }
@@ -755,9 +824,7 @@ impl App {
             KeyCode::F(4) if key.modifiers == KeyModifiers::NONE => {
                 self.execute_action(ActionId::SnippetEdit);
             }
-            KeyCode::Esc => {
-                self.active_tab = ActiveTab::Hosts;
-            }
+            KeyCode::Esc => self.say_nothing_to_close(),
             _ => {}
         }
     }

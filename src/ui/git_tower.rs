@@ -2,13 +2,12 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::app::{GitTowerFocus, GitTowerState, GitTowerTab};
 use crate::git::{GitBranchInfo, GitFileBadge, compact_rel_age};
-use crate::ui::modals::centered_rect;
 use crate::ui::text::{truncate_end, truncate_middle, width};
-use crate::ui::theme;
+use crate::ui::{theme, window_keys};
 
 /// Hit-test geometry produced when rendering the Git Control Tower modal.
 #[derive(Debug, Default, Clone)]
@@ -255,12 +254,10 @@ fn divergence_cell(b: &GitBranchInfo) -> Cell<'static> {
 /// `available` leaves out the status line: it says how the actions of this window went.
 pub fn render_git_tower_modal(
     frame: &mut Frame,
-    available: Rect,
+    area: Rect,
     state: &GitTowerState,
 ) -> GitTowerLayoutRect {
     let mut layout = GitTowerLayoutRect::default();
-    let pct_x = if available.width < 80 { 98 } else { 95 };
-    let area = centered_rect(pct_x, available.height, available);
     frame.render_widget(Clear, area);
 
     let r = &state.radar;
@@ -282,40 +279,39 @@ pub fn render_git_tower_modal(
         r.branch_count,
         r.tag_count,
     );
-    let block = Block::default()
-        .title(truncate_middle(&title, area.width.saturating_sub(2) as usize).into_owned())
-        .title_style(theme::title_style())
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme::accent_mauve()))
-        .style(Style::default().bg(theme::bg_surface()));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme::bg_surface())),
+        area,
+    );
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(10),
             Constraint::Length(1),
         ])
-        .split(inner);
+        .split(area);
+    let title = truncate_middle(&title, area.width as usize).into_owned();
+    frame.render_widget(Paragraph::new(title).style(theme::title_style()), chunks[0]);
 
-    let (tabs, filter_pill) = render_tab_and_filter_bar(frame, chunks[0], state, wt_count);
+    let (tabs, filter_pill) = render_tab_and_filter_bar(frame, chunks[1], state, wt_count);
     layout.tabs = tabs;
     layout.filter_pill = filter_pill;
 
     if state.tab == GitTowerTab::Dirty {
-        layout.top_pane = chunks[1];
+        layout.top_pane = chunks[2];
         layout.top_has_header = true;
-        layout.top_offset = render_dirty_table(frame, chunks[1], state);
+        layout.top_offset = render_dirty_table(frame, chunks[2], state);
     } else {
         // Full-width Top / Bottom split (tig / keifu style):
         // Top = 58% full width for Graph / Branches / Worktrees / Tags
         // Bottom = 42% split into Left (Commit Details or Divergence Mini-Graph) + Right (Changed Files)
         let vertical = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-            .split(chunks[1]);
+            .constraints([Constraint::Fill(58), Constraint::Fill(42)])
+            .spacing(-1)
+            .split(chunks[2]);
 
         layout.top_pane = vertical[0];
         layout.top_has_header = state.tab != GitTowerTab::Graph;
@@ -323,15 +319,21 @@ pub fn render_git_tower_modal(
 
         let bottom = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+            .constraints([Constraint::Fill(48), Constraint::Fill(52)])
+            .spacing(-1)
             .split(vertical[1]);
 
         render_bottom_context_pane(frame, bottom[0], state);
         layout.files_table = bottom[1];
         layout.files_offset = render_changed_files_table(frame, bottom[1], state);
+        let focused = match state.focus {
+            GitTowerFocus::Left => vertical[0],
+            GitTowerFocus::Files => bottom[1],
+        };
+        theme::light_up(frame.buffer_mut(), focused);
     }
 
-    render_footer(frame, chunks[2], state);
+    render_footer(frame, chunks[3], state);
     layout
 }
 
@@ -493,15 +495,7 @@ fn render_graph_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) -> us
     } else {
         "current branch — 'a': all branches"
     };
-    let block = Block::default()
-        .title(format!(" Commit Graph ({scope}) "))
-        .title_style(if focused {
-            theme::title_style()
-        } else {
-            theme::muted_style()
-        })
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(focused));
+    let block = theme::panel(focused).title(format!(" Commit Graph ({scope}) "));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -663,15 +657,8 @@ fn render_graph_pane(frame: &mut Frame, area: Rect, state: &GitTowerState) -> us
 
 fn render_branches_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> usize {
     let focused = state.focus == GitTowerFocus::Left;
-    let block = Block::default()
-        .title(" Branches (Tree & Divergence vs HEAD — n: new • c: checkout • d: del) ")
-        .title_style(if focused {
-            theme::title_style()
-        } else {
-            theme::muted_style()
-        })
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(focused));
+    let block = theme::panel(focused)
+        .title(" Branches (Tree & Divergence vs HEAD — n: new • c: checkout • d: del) ");
 
     let vis = state.visible_branch_indices();
     if vis.is_empty() {
@@ -809,15 +796,8 @@ fn render_branches_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -
 
 fn render_worktrees_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> usize {
     let focused = state.focus == GitTowerFocus::Left;
-    let block = Block::default()
-        .title(" Worktrees (Enter: jump • =: dual-pane diff • d: remove) ")
-        .title_style(if focused {
-            theme::title_style()
-        } else {
-            theme::muted_style()
-        })
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(focused));
+    let block =
+        theme::panel(focused).title(" Worktrees (Enter: jump • =: dual-pane diff • d: remove) ");
 
     let vis = state.visible_worktree_indices();
     if vis.is_empty() {
@@ -905,15 +885,8 @@ fn render_worktrees_table(frame: &mut Frame, area: Rect, state: &GitTowerState) 
 
 fn render_tags_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> usize {
     let focused = state.focus == GitTowerFocus::Left;
-    let block = Block::default()
-        .title(" Tags & Checkpoints [CP] (K: new checkpoint • R: restore file • d: del CP) ")
-        .title_style(if focused {
-            theme::title_style()
-        } else {
-            theme::muted_style()
-        })
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(focused));
+    let block = theme::panel(focused)
+        .title(" Tags & Checkpoints [CP] (K: new checkpoint • R: restore file • d: del CP) ");
 
     let vis = state.visible_tag_indices();
     if vis.is_empty() {
@@ -1013,11 +986,7 @@ fn render_bottom_context_pane(frame: &mut Frame, area: Rect, state: &GitTowerSta
     let d = &state.ref_diff;
 
     if let Some(meta) = &d.commit_meta {
-        let block = Block::default()
-            .title(format!(" Commit Details ({}) ", meta.sha))
-            .title_style(theme::muted_style())
-            .borders(Borders::ALL)
-            .border_style(theme::border_style(false));
+        let block = theme::panel(false).title(format!(" Commit Details ({}) ", meta.sha));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -1072,11 +1041,8 @@ fn render_bottom_context_pane(frame: &mut Frame, area: Rect, state: &GitTowerSta
     } else {
         format!(" Mini-Graph: {} ", d.label)
     };
-    let block = Block::default()
-        .title(truncate_middle(&title, area.width.saturating_sub(2) as usize).into_owned())
-        .title_style(theme::muted_style())
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(false));
+    let block = theme::panel(false)
+        .title(truncate_middle(&title, area.width.saturating_sub(2) as usize).into_owned());
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1192,20 +1158,14 @@ fn render_changed_files_table(frame: &mut Frame, area: Rect, state: &GitTowerSta
         " Changed Files (Tab to focus • F diff) ".to_string()
     } else {
         format!(
-            " Compare: {} ({} files — Tab/F diff) ",
+            " Compare: {} ({} file{} — Tab/F diff) ",
             d.label,
-            d.files.len()
+            d.files.len(),
+            if d.files.len() == 1 { "" } else { "s" }
         )
     };
-    let block = Block::default()
-        .title(truncate_middle(&title, area.width.saturating_sub(2) as usize).into_owned())
-        .title_style(if focused {
-            theme::title_style()
-        } else {
-            theme::muted_style()
-        })
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(focused));
+    let block = theme::panel(focused)
+        .title(truncate_middle(&title, area.width.saturating_sub(2) as usize).into_owned());
 
     if let Some(err) = &d.error {
         frame.render_widget(
@@ -1301,11 +1261,8 @@ fn render_changed_files_table(frame: &mut Frame, area: Rect, state: &GitTowerSta
 }
 
 fn render_dirty_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> usize {
-    let block = Block::default()
-        .title(" Working Tree — AI Review (Enter/F: diff HEAD • e: edit • s: stage • u: revert • p: panelize) ")
-        .title_style(theme::title_style())
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(true));
+    let block = theme::panel(true)
+        .title(" Working Tree — AI Review (Enter/F: diff HEAD • e: edit • s: stage • u: revert • p: show in Files) ");
 
     let vis = state.visible_dirty_indices();
     if vis.is_empty() {
@@ -1402,112 +1359,6 @@ fn render_dirty_table(frame: &mut Frame, area: Rect, state: &GitTowerState) -> u
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &GitTowerState) {
-    let footer = if state.filter_active {
-        Line::from(vec![
-            Span::styled(" Type", theme::key_badge_style()),
-            Span::styled(" filter  ", theme::muted_style()),
-            Span::styled("Enter", theme::key_badge_style()),
-            Span::styled(" lock filter  ", theme::muted_style()),
-            Span::styled("Ctrl+U", theme::key_badge_style()),
-            Span::styled(" clear  ", theme::muted_style()),
-            Span::styled("Esc", theme::key_badge_style()),
-            Span::styled(" exit filter", theme::muted_style()),
-        ])
-    } else {
-        match state.tab {
-            GitTowerTab::Graph => Line::from(vec![
-                Span::styled(" 1-5", theme::key_badge_style()),
-                Span::styled(" tabs  ", theme::muted_style()),
-                Span::styled("/", theme::key_badge_style()),
-                Span::styled(" filter  ", theme::muted_style()),
-                Span::styled("f", theme::key_badge_style()),
-                Span::styled(" fetch  ", theme::muted_style()),
-                Span::styled("P", theme::key_badge_style()),
-                Span::styled(" pull ff  ", theme::muted_style()),
-                Span::styled("F5", theme::key_badge_style()),
-                Span::styled(" refresh  ", theme::muted_style()),
-                Span::styled("F", theme::key_badge_style()),
-                Span::styled(" diff  ", theme::muted_style()),
-                Span::styled("b/B", theme::key_badge_style()),
-                Span::styled(" base  ", theme::muted_style()),
-                Span::styled("K", theme::key_badge_style()),
-                Span::styled(" cp  ", theme::muted_style()),
-                Span::styled("Esc", theme::key_badge_style()),
-                Span::styled(" close", theme::muted_style()),
-            ]),
-            GitTowerTab::Branches => Line::from(vec![
-                Span::styled(" 1-5", theme::key_badge_style()),
-                Span::styled(" tabs  ", theme::muted_style()),
-                Span::styled("c", theme::key_badge_style()),
-                Span::styled(" switch  ", theme::muted_style()),
-                Span::styled("f", theme::key_badge_style()),
-                Span::styled(" fetch  ", theme::muted_style()),
-                Span::styled("P", theme::key_badge_style()),
-                Span::styled(" pull ff  ", theme::muted_style()),
-                Span::styled("n", theme::key_badge_style()),
-                Span::styled(" new  ", theme::muted_style()),
-                Span::styled("d", theme::key_badge_style()),
-                Span::styled(" del  ", theme::muted_style()),
-                Span::styled("F5", theme::key_badge_style()),
-                Span::styled(" refresh  ", theme::muted_style()),
-                Span::styled("F", theme::key_badge_style()),
-                Span::styled(" diff  ", theme::muted_style()),
-                Span::styled("Esc", theme::key_badge_style()),
-                Span::styled(" close", theme::muted_style()),
-            ]),
-            GitTowerTab::Worktrees => Line::from(vec![
-                Span::styled(" 1-5", theme::key_badge_style()),
-                Span::styled(" tabs  ", theme::muted_style()),
-                Span::styled("Enter", theme::key_badge_style()),
-                Span::styled(" jump  ", theme::muted_style()),
-                Span::styled("=", theme::key_badge_style()),
-                Span::styled(" dual-pane  ", theme::muted_style()),
-                Span::styled("d", theme::key_badge_style()),
-                Span::styled(" remove  ", theme::muted_style()),
-                Span::styled("f/P", theme::key_badge_style()),
-                Span::styled(" fetch/pull  ", theme::muted_style()),
-                Span::styled("F5", theme::key_badge_style()),
-                Span::styled(" refresh  ", theme::muted_style()),
-                Span::styled("Esc", theme::key_badge_style()),
-                Span::styled(" close", theme::muted_style()),
-            ]),
-            GitTowerTab::Tags => Line::from(vec![
-                Span::styled(" 1-5", theme::key_badge_style()),
-                Span::styled(" tabs  ", theme::muted_style()),
-                Span::styled("/", theme::key_badge_style()),
-                Span::styled(" filter  ", theme::muted_style()),
-                Span::styled("K", theme::key_badge_style()),
-                Span::styled(" +cp  ", theme::muted_style()),
-                Span::styled("R", theme::key_badge_style()),
-                Span::styled(" restore  ", theme::muted_style()),
-                Span::styled("d", theme::key_badge_style()),
-                Span::styled(" del cp  ", theme::muted_style()),
-                Span::styled("f", theme::key_badge_style()),
-                Span::styled(" fetch  ", theme::muted_style()),
-                Span::styled("F5", theme::key_badge_style()),
-                Span::styled(" refresh  ", theme::muted_style()),
-                Span::styled("Esc", theme::key_badge_style()),
-                Span::styled(" close", theme::muted_style()),
-            ]),
-            GitTowerTab::Dirty => Line::from(vec![
-                Span::styled(" 1-5", theme::key_badge_style()),
-                Span::styled(" tabs  ", theme::muted_style()),
-                Span::styled("Enter/F", theme::key_badge_style()),
-                Span::styled(" diff  ", theme::muted_style()),
-                Span::styled("e", theme::key_badge_style()),
-                Span::styled(" edit  ", theme::muted_style()),
-                Span::styled("s/Space", theme::key_badge_style()),
-                Span::styled(" stage  ", theme::muted_style()),
-                Span::styled("u", theme::key_badge_style()),
-                Span::styled(" revert  ", theme::muted_style()),
-                Span::styled("f/P", theme::key_badge_style()),
-                Span::styled(" fetch/pull  ", theme::muted_style()),
-                Span::styled("F5", theme::key_badge_style()),
-                Span::styled(" refresh  ", theme::muted_style()),
-                Span::styled("Esc", theme::key_badge_style()),
-                Span::styled(" close", theme::muted_style()),
-            ]),
-        }
-    };
-    frame.render_widget(Paragraph::new(footer), area);
+    let keys = window_keys::git(state).line(None, area.width);
+    frame.render_widget(Paragraph::new(keys), area);
 }

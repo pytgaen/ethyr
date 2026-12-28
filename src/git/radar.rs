@@ -52,7 +52,7 @@ pub struct GitDirtyFile {
     pub sensitive: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GitRadar {
     pub repo_root: String,
     /// Directory the state was read from, relative to `repo_root`.

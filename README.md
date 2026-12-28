@@ -28,13 +28,13 @@ and Tailscale.** One Rust executable, zero remote agent, zero background daemon.
 - **Native `~/.ssh/config` & Tailscale.** Reads and edits `~/.ssh/config`
   non-destructively (comments, unknown directives, `Include`, `Host *`, and
   original encoding preserved), merges Tailscale peers with configurable
-  LAN/Tailscale routing, and hands off SSH/tmux via `exec(2)` with zero
-  resident memory.
+  LAN/Tailscale routing, and gives the terminal to your own OpenSSH and tmux
+  (`ethyr ssh` hands off via `exec(2)`, with zero resident memory).
 - **Adaptive dual-pane files & SFTP.** Full-width local explorer when
   disconnected, on-demand local ↔ local dual-pane (`p`), automatic local ↔
   remote SFTP dual-pane (`f`), rsync sync & watch (`y`), interactive
-  ControlMaster authentication, recursive search/panelization, preview/hex/follow,
-  and whale spotting.
+  ControlMaster authentication, recursive search, preview/hex/follow, and disk
+  usage.
 - **Built-in pure-Rust mini-editor.** Syntax highlighting for 16+ formats, live
   JSON/TOML/YAML/SSH diagnostics (`Alt+E`), JSON pretty/minify formatting,
   bracket matching, Unicode-safe search/replace, delta undo/redo, and atomic
@@ -42,7 +42,7 @@ and Tailscale.** One Rust executable, zero remote agent, zero background daemon.
 - **Git Control Tower (local & over SSH).** Git Radar badges on files, 5-tab
   Control Tower (`Graph`, `Branches`, `Worktrees`, `Tags/Checkpoints`, `Dirty`
   AI Review with `⚠ SENSITIVE` alerts), free `Base..Target` diff comparison,
-  and multi-folder staging for AI context export.
+  and a basket of files from any directory for AI context export.
 - **Tunnels, tmux clusters & unified snippets.** Isolated OpenSSH port
   forwards, synchronized multi-host `tmux` clusters, and one `~/.config/ethyr/snippets.json`
   catalog for parallel host commands and single-pass shell-quoted file actions.
@@ -118,9 +118,9 @@ available local tools (`ssh`, `rsync`, `git`, `tmux`, `tailscale`).
 ethyr file open .
 ```
 
-Press `p` for local dual-pane, `v` to preview (`/` search, `h` hex, `f` follow),
+Press `p` for local dual-pane, `Enter` to preview a file (`/` search, `h` hex, `f` follow),
 `e` to edit in the built-in mini-editor, `G` to open the Git Control Tower,
-`T` to cycle themes (dark, `Catppuccin Latte` light, 16-color `ANSI`), or `,`
+`F8` to cycle themes (dark, `Catppuccin Latte` light, 16-color `ANSI`), or `,`
 to open Settings & Keybindings.
 
 ### 3. Manage SSH/Tailscale hosts & remote files
@@ -152,11 +152,11 @@ ethyr setup shell powershell | Out-String | Invoke-Expression
 
 | Goal | TUI / CLI | What you get |
 | --- | --- | --- |
-| Connect & manage hosts | `[1] Hosts`, `ethyr ssh`, `ethyr host ls` | Non-destructive `~/.ssh/config` + Tailscale routing, `# tags:` / `# dir:`, ping, telemetry, `exec(2)` handoff |
+| Connect & manage hosts | `[1] Hosts`, `ethyr ssh`, `ethyr host ls` | Non-destructive `~/.ssh/config` + Tailscale routing, `# tags:` / `# dir:`, ping, telemetry, every host in `Ctrl+P` |
 | Audit SSH fleet | `ethyr host validate`, `ethyr doctor` | Connectivity, `known_hosts` fingerprint diagnostics, auth & local toolchain checks (`--json`) |
-| Browse & transfer files | `[2] Files`, `ethyr file open` | Adaptive single/dual-pane local & SFTP, rsync sync & watch, bookmarks, recursive find, whale spotting |
+| Browse & transfer files | `[2] Files`, `ethyr file open` | Adaptive single/dual-pane local & SFTP, rsync sync & watch, bookmarks, recursive find, disk usage |
 | Edit & diff files | `e` / `F`, `ethyr file edit` | Built-in pure-Rust editor with 16+ syntax highlighters, live JSON/TOML/YAML/SSH lint, unified/side-by-side diff |
-| Control Git repos | `G` / `t` in `[2] Files` | Local & remote-SSH Git Radar, 5-tab Control Tower (`Graph`, `Branches`, `Worktrees`, `Tags/CP`, `Dirty`), AI staging |
+| Control Git repos | `G` / `t` in `[2] Files` | Local & remote-SSH Git Radar, 5-tab Control Tower (`Graph`, `Branches`, `Worktrees`, `Tags/CP`, `Dirty`), basket for AI context |
 | Forward ports & tmux | `[3] Tunnels`, `ethyr session` | Isolated OpenSSH `Local`/`Remote`/`Dynamic` forwards, remote `tmux` attach & synchronized clusters |
 | Run parallel commands | `[4] Snippets`, `!`, `ethyr run` | Unified Host/File snippets, bounded parallel execution, protected-host guards |
 | Customize everything | `,` / `Ctrl+P`, `ethyr setup config` | Interactive Settings & Keybindings (only non-default overrides written), 7 themes, `NO_COLOR` |

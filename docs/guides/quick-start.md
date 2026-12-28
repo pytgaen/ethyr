@@ -23,11 +23,11 @@ Inside `[2] Files`:
 
 - Navigate with arrows / `j`/`k` / `Enter` / `Backspace` (or mouse clicks).
 - Press `p` to toggle a **local ↔ local dual-pane** view (`Tab` switches pane).
-- Press `v` to preview a file (`/` inline search, `h` hex view, `f` follow).
+- Press `Enter` or `v` to preview a file (`/` inline search, `h` hex view, `f` follow).
 - Press `e` to edit any file in the built-in **mini-editor** (`Ctrl+S` save,
   `Ctrl+F` search, `Alt+E` jump to syntax error, `Esc` exit).
 - Press `G` inside a Git repository to open the **Git Control Tower**.
-- Press `T` to cycle themes (including `Catppuccin Latte` light theme and
+- Press `F8` to cycle themes (including `Catppuccin Latte` light theme and
   16-color `ANSI`), or `,` to open **Settings & Keybindings**.
 
 ## 3. Connect to SSH & Tailscale hosts
@@ -44,12 +44,13 @@ Tailscale peers without duplicates. See `examples/ssh-config` and
 `# dir:`, and `# pinned:` comments.
 
 - Press `/` to filter (`tag:prod`, `user:deploy`, `host:10.`, `ts:on`).
-- Press `Enter` to connect via native `exec(2)` (ethyr leaves memory cleanly).
+- Press `Enter` to connect with your own OpenSSH; ethyr comes back when the
+  session ends (`ssh.return_to_tui = false` to leave it instead).
 - Press `f` to open a **dual-pane local ↔ remote SFTP** session on that host.
 - Press `a` to add a host to `~/.ssh/config` without disturbing comments or
   existing directives.
-- Press `Ctrl+P` at any time to open the **Command Palette**, or `?` for
-  context-sensitive help.
+- Press `Ctrl+P` at any time to open the **Command Palette** and type an action
+  or the name of a host, or `?` for the keys of the current tab.
 
 ## 4. Scriptable CLI shortcuts
 

@@ -280,7 +280,12 @@ impl App {
                             matches!(r.status, SnippetExecStatus::Done { exit_code: 0, .. })
                         })
                         .count();
-                    self.set_success(format!("Snippet finished: {ok_count}/{total} succeeded"));
+                    let summary = format!("Snippet finished: {ok_count}/{total} succeeded");
+                    if ok_count == total {
+                        self.set_success(summary);
+                    } else {
+                        self.set_error(summary);
+                    }
                 }
             }
             AppEvent::FileActionFinished {
@@ -434,6 +439,7 @@ impl App {
                                     dir: start_dir.clone(),
                                     connect_gen: current_gen,
                                     connecting: false,
+                                    failure: None,
                                 });
                                 self.sftp.local_entries = entries;
                                 self.sftp.local_filter.clear();
@@ -491,11 +497,20 @@ impl App {
                         }
                     }
                     Err(err) => {
-                        if pane == SftpPane::Local
-                            && self.sftp.pane_remote_client(SftpPane::Local).is_none()
-                        {
-                            self.sftp.left_remote = None;
-                            let _ = self.sftp.refresh_local();
+                        let failure = Some(ConnectFailure {
+                            message: err.trim().to_string(),
+                            initial_path: initial_path.clone(),
+                        });
+                        match pane {
+                            SftpPane::Local => {
+                                if let Some(left) = self.sftp.left_remote.as_mut() {
+                                    left.failure = failure;
+                                }
+                            }
+                            SftpPane::Remote => self.sftp.remote_failure = failure,
+                        }
+                        if !self.sftp.used_while_connecting {
+                            self.sftp.active_pane = pane;
                         }
                         // Nobody is asked in batch mode: OpenSSH can only show the fingerprint of a
                         // new host in a terminal.
@@ -568,7 +583,8 @@ impl App {
                                 )
                             });
                         } else {
-                            self.set_error(err);
+                            // The pane has the reason.
+                            self.set_error(format!("No SFTP connection to '{alias}'"));
                         }
                     }
                 }

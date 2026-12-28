@@ -32,8 +32,8 @@ host_key_policy = "inherit"
 # lan-first | ts-first | config | tailscale
 route = "lan-first"
 default_session = "main"
-# false: hand off via exec(2) on Unix (zero resident RAM); true: return to TUI after exit
-return_to_tui = false
+# true: come back to ethyr after the session; false: hand off via exec(2) on Unix (zero resident RAM)
+return_to_tui = true
 
 [tailscale]
 enabled = true

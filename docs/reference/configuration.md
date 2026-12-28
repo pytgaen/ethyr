@@ -47,7 +47,7 @@ show_inspector = true           # toggle live with 'I'
 host_key_policy = "inherit"     # inherit (~/.ssh/config decides) | accept-new | ask
 route = "lan-first"             # lan-first | ts-first | config | tailscale
 default_session = "main"
-return_to_tui = false           # true: return to TUI after SSH/tmux exits
+return_to_tui = true            # false: leave ethyr when SSH/tmux starts (exec(2) on Unix)
 
 [sftp]
 confirm_overwrite = true

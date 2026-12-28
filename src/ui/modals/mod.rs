@@ -13,7 +13,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 
 use crate::app::{
     ActionOutputState, App, Button, ConfirmGuard, CopyKeyModalState, CopyOptionsState,
@@ -28,7 +28,7 @@ use crate::sftp::sync::{RsyncJob, SyncDirection};
 use crate::ssh::snippets::{SnippetExecStatus, SnippetKind, expand_file_command};
 use crate::ui::editor_view::highlight_line_spans;
 use crate::ui::text::{truncate_end, truncate_middle, width, wrapped_rows};
-use crate::ui::{bookmarks, help, history, palette, settings, sync, theme};
+use crate::ui::{bookmarks, help, history, palette, settings, sync, theme, window_keys};
 
 pub fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     let vertical = Layout::default()
@@ -92,12 +92,19 @@ pub fn render_key_bar(
 }
 
 /// Returns clickable dialog buttons and any visible selectable list geometry.
-pub fn render_modal(frame: &mut Frame, app: &App, modal: &Modal) -> (Vec<Button>, ModalListRect) {
+///
+/// `above_footer` is for the large windows, which leave the messages and the keys visible.
+pub fn render_modal(
+    frame: &mut Frame,
+    above_footer: Rect,
+    app: &App,
+    modal: &Modal,
+) -> (Vec<Button>, ModalListRect) {
     let mut list = ModalListRect::default();
     let buttons = match modal {
         Modal::None => Vec::new(),
-        Modal::Help(scroll) => {
-            help::render_help_modal(frame, *scroll, app);
+        Modal::Help(state) => {
+            help::render_help_modal(frame, state, app);
             Vec::new()
         }
         Modal::Palette(state) => {
@@ -145,11 +152,11 @@ pub fn render_modal(frame: &mut Frame, app: &App, modal: &Modal) -> (Vec<Button>
             Vec::new()
         }
         Modal::FilePreview(preview) => {
-            render_file_preview_modal(frame, preview);
+            render_file_preview_modal(frame, above_footer, preview);
             Vec::new()
         }
         Modal::FileDiff(diff) => {
-            render_file_diff_modal(frame, diff);
+            render_file_diff_modal(frame, above_footer, diff);
             Vec::new()
         }
         Modal::Find(state) => {

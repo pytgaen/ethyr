@@ -2,21 +2,18 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::actions::ActionId;
 use crate::app::{App, SnippetFocus};
 use crate::ssh::snippets::{SnippetExecStatus, SnippetKind};
 use crate::ui::text::{truncate_end, truncate_middle, width};
-use crate::ui::{compact_bar, is_compact, theme};
+use crate::ui::{one_line_bar, theme};
 
 pub fn render_snippets(frame: &mut Frame, area: Rect, app: &mut App) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(if is_compact(frame) { 1 } else { 3 }),
-            Constraint::Min(6),
-        ])
+        .constraints([Constraint::Length(1), Constraint::Min(6)])
         .split(area);
 
     app.ui_rects.snippets_scope_bar = outer[0];
@@ -25,19 +22,29 @@ pub fn render_snippets(frame: &mut Frame, area: Rect, app: &mut App) {
     let split = if outer[1].width < 80 {
         Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .constraints([Constraint::Fill(45), Constraint::Fill(55)])
+            .spacing(-1)
             .split(outer[1])
     } else {
         Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .constraints([Constraint::Fill(38), Constraint::Fill(62)])
+            .spacing(-1)
             .split(outer[1])
     };
 
     app.ui_rects.snippets_list = split[0];
     app.ui_rects.snippets_output = split[1];
     render_snippet_list(frame, split[0], app);
-    render_snippet_output(frame, split[1], app);
+    let details: [Rect; 2] = Layout::vertical([Constraint::Length(6), Constraint::Min(6)])
+        .spacing(-1)
+        .areas(split[1]);
+    render_snippet_output(frame, details, app);
+    let active = match app.snippet_focus {
+        SnippetFocus::List => split[0],
+        SnippetFocus::Output => details[1],
+    };
+    theme::light_up(frame.buffer_mut(), active);
 }
 
 fn render_target_bar(frame: &mut Frame, area: Rect, app: &App) {
@@ -64,35 +71,16 @@ fn render_target_bar(frame: &mut Frame, area: Rect, app: &App) {
         .keybindings
         .label_for(ActionId::SnippetCycleScope);
 
-    if is_compact(frame) {
-        let lead = vec![
-            Span::styled(format!(" {scope_key}"), theme::key_badge_style()),
-            Span::styled(" Targets: ", theme::muted_style()),
-            Span::styled(scope, scope_style),
-        ];
-        let used = Line::from(lead.clone()).width() + 2;
-        let room = (area.width as usize).saturating_sub(used);
-        let names = truncate_end(&names_preview, room).into_owned();
-        frame.render_widget(
-            Paragraph::new(compact_bar(area.width, lead, &[names])),
-            area,
-        );
-        return;
-    }
-
-    let block = Block::default()
-        .title(format!(" Multi-Host Target Scope [{scope_key} to cycle] "))
-        .title_style(theme::muted_style())
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(false));
-
-    let line = Line::from(vec![
+    let lead = vec![
+        Span::styled(format!(" {scope_key}"), theme::key_badge_style()),
+        Span::styled(" Targets: ", theme::muted_style()),
         Span::styled(scope, scope_style),
-        Span::raw("  "),
-        Span::styled(names_preview, Style::default().fg(theme::accent_teal())),
-    ]);
-
-    frame.render_widget(Paragraph::new(line).block(block), area);
+    ];
+    let used = Line::from(lead.clone()).width() + 2;
+    let room = (area.width as usize).saturating_sub(used);
+    let names = truncate_end(&names_preview, room).into_owned();
+    let bar = one_line_bar(area.width, lead, &[names]);
+    frame.render_widget(Paragraph::new(bar), area);
 }
 
 fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -102,18 +90,10 @@ fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
     let kb = &app.settings.keybindings;
     let filter_key = kb.label_for(ActionId::SnippetFilterKind);
     let add_key = kb.label_for(ActionId::SnippetAdd);
-    let block = Block::default()
-        .title(format!(
-            " Snippets & Actions ({}) [{filter_key}: {filter_tag}] ",
-            visible.len()
-        ))
-        .title_style(if active {
-            theme::title_style()
-        } else {
-            theme::muted_style()
-        })
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(active));
+    let block = theme::panel(active).title(format!(
+        " Snippets & Actions ({}) [{filter_key}: {filter_tag}] ",
+        visible.len()
+    ));
 
     if visible.is_empty() {
         let p = Paragraph::new(vec![
@@ -197,18 +177,9 @@ fn render_snippet_list(frame: &mut Frame, area: Rect, app: &mut App) {
     app.ui_rects.snippets_list_offset = state.offset();
 }
 
-fn render_snippet_output(frame: &mut Frame, area: Rect, app: &App) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(6), Constraint::Min(6)])
-        .split(area);
-
+fn render_snippet_output(frame: &mut Frame, chunks: [Rect; 2], app: &App) {
     // Selected snippet details
-    let detail_block = Block::default()
-        .title(" Command ")
-        .title_style(theme::muted_style())
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(false));
+    let detail_block = theme::panel(false).title(" Command ");
 
     let kb = &app.settings.keybindings;
     let run_key = kb.label_for(ActionId::SnippetRun);
@@ -242,9 +213,9 @@ fn render_snippet_output(frame: &mut Frame, area: Rect, app: &App) {
             ]),
             Line::from(Span::styled(
                 if s.description.is_empty() {
-                    " (no description)"
+                    " (no description)".to_string()
                 } else {
-                    s.description.as_str()
+                    format!(" {}", s.description)
                 },
                 theme::muted_style(),
             )),
@@ -283,28 +254,25 @@ fn render_snippet_output(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         " Execution Output ".to_string()
     };
-    let out_block = Block::default()
-        .title(out_title)
-        .title_style(if out_active {
-            theme::title_style()
-        } else {
-            theme::muted_style()
-        })
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(out_active));
+    let out_block = theme::panel(out_active).title(out_title);
 
     if app.snippet_results.is_empty() {
         let p = Paragraph::new(vec![
             Line::raw(""),
             Line::from(Span::styled(
-                format!("  Press {run_key} to run the selected snippet across your target host(s)."),
+                format!(
+                    "  Press {run_key} to run the selected snippet across your target host(s)."
+                ),
                 theme::muted_style(),
             )),
             Line::from(Span::styled(
-                format!("  Tip: Mark multiple hosts with Space in [1] Hosts or filter by tag with '{host_tag_key}'."),
+                format!(
+                    "  Several hosts: mark them in [1] Hosts, or filter by tag ({host_tag_key})."
+                ),
                 theme::muted_style(),
             )),
         ])
+        .wrap(Wrap { trim: false })
         .block(out_block);
         frame.render_widget(p, chunks[1]);
         return;

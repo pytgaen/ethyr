@@ -1,5 +1,37 @@
 use super::*;
 
+impl HelpState {
+    /// Whether `key` closes the list; any other key scrolls or searches.
+    pub(super) fn closed_by(&mut self, key: KeyEvent, last: usize) -> bool {
+        let page = 15;
+        match key.code {
+            KeyCode::Esc if self.typing || !self.query.is_empty() => *self = Self::default(),
+            KeyCode::Down => self.scroll += 1,
+            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::PageDown => self.scroll += page,
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page),
+            KeyCode::Home => self.scroll = 0,
+            KeyCode::End => self.scroll = last,
+            KeyCode::Enter if self.typing => self.typing = false,
+            KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter => return true,
+            _ if self.typing => {
+                edit_typed_text(&mut self.query, key);
+                self.scroll = 0;
+            }
+            KeyCode::Char('/') => self.typing = true,
+            KeyCode::Char('?' | 'q') => return true,
+            KeyCode::Char('j') => self.scroll += 1,
+            KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Char(' ') => self.scroll += page,
+            KeyCode::Char('g') => self.scroll = 0,
+            KeyCode::Char('G') => self.scroll = last,
+            _ => {}
+        }
+        self.scroll = self.scroll.min(last);
+        false
+    }
+}
+
 impl App {
     /// Files of the basket and the directory to name them from: the repository, or the pane without
     /// one. Both are as Git knows them, with symbolic links resolved.
@@ -132,31 +164,17 @@ impl App {
                     self.modal = Modal::HostKeyDiag(state);
                 }
             },
-            Modal::Help(scroll) => {
+            Modal::Help(mut help) => {
                 if self.settings.keybindings.lookup_global(key) == Some(ActionId::CommandPalette)
                     || (key.code == KeyCode::F(7) && key.modifiers == KeyModifiers::NONE)
                 {
                     self.open_command_palette();
                     return;
                 }
-                let last = self.ui_rects.help_max_scroll;
-                let scroll = match key.code {
-                    KeyCode::Esc
-                    | KeyCode::Char('?')
-                    | KeyCode::F(1)
-                    | KeyCode::Enter
-                    | KeyCode::Char('q') => {
-                        return;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => scroll + 1,
-                    KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
-                    KeyCode::PageDown | KeyCode::Char(' ') => scroll + 15,
-                    KeyCode::PageUp => scroll.saturating_sub(15),
-                    KeyCode::Home | KeyCode::Char('g') => 0,
-                    KeyCode::End | KeyCode::Char('G') => last,
-                    _ => scroll,
-                };
-                self.modal = Modal::Help(scroll.min(last));
+                if help.closed_by(key, self.ui_rects.help_max_scroll) {
+                    return;
+                }
+                self.modal = Modal::Help(help);
             }
             Modal::MiniEditor(mut editor) => {
                 let page_h = (self.ui_rects.editor.text_area.height as usize).max(12);
@@ -209,7 +227,7 @@ impl App {
                 (KeyCode::Tab, _) | (KeyCode::Char('s' | 'S'), None) => {
                     self.transfer_new_items_only(state);
                 }
-                (KeyCode::Char('o' | 'O' | 'y' | 'Y'), None) => {
+                (KeyCode::Char('o' | 'O'), None) => {
                     self.execute_transfer(state.direction, state.op, state.items, state.preserve);
                 }
                 (KeyCode::Enter, Some(alias)) if state.typed.trim() == alias => {
@@ -272,12 +290,6 @@ impl App {
                             }
                         }
                         KeyCode::Char('q') | KeyCode::Char('v') => {}
-                        KeyCode::F(1) => {
-                            self.set_info(
-                                "Preview: / find • F3/Shift+F3 next/prev • h hex • f follow • F4/e edit • Shift+F4/E $ED • Esc close",
-                            );
-                            self.modal = Modal::FilePreview(preview);
-                        }
                         KeyCode::Char('/') => {
                             preview.search_active = true;
                             self.modal = Modal::FilePreview(preview);
@@ -721,7 +733,7 @@ impl App {
                             self.sftp.local_staged.clear();
                         }
                         state.selected = 0;
-                        self.set_info("Cleared Staging Area");
+                        self.set_info("Basket emptied");
                         self.modal = Modal::Staging(state);
                     }
                     KeyCode::Char('Y') => {
@@ -734,7 +746,7 @@ impl App {
                             let paths: Vec<&str> = items.iter().map(|e| e.path.as_str()).collect();
                             crate::editor::write_system_clipboard(&paths.join("\n"));
                             self.set_success(format!(
-                                "Copied {} staged path(s) to clipboard",
+                                "Copied {} path(s) from the basket to clipboard",
                                 paths.len()
                             ));
                         }
@@ -755,7 +767,7 @@ impl App {
                     KeyCode::Char('A') => {
                         if state.is_remote {
                             self.set_info(
-                                "AI Markdown bundle works on local staged files (use '@' for remote @refs)",
+                                "AI Markdown bundle works on local files of the basket (use '@' for remote @refs)",
                             );
                         } else if !self.sftp.local_staged.is_empty() {
                             let (base, paths) = self.basket_paths(false);
@@ -771,7 +783,7 @@ impl App {
                                                 512 * 1024,
                                             );
                                         if inc == 0 {
-                                            Err("No readable text files in Staging Area (skipped dirs/binaries)".to_string())
+                                            Err("No readable text files in the basket (skipped dirs/binaries)".to_string())
                                         } else {
                                             let tok = git::format_token_estimate(bundle.len());
                                             let skip_note = if skipped > 0 {
@@ -794,7 +806,7 @@ impl App {
                                     git::build_local_ai_context_bundle(&paths, &base, 512 * 1024);
                                 if inc == 0 {
                                     self.set_error(
-                                        "No readable text files in Staging Area (skipped dirs/binaries)",
+                                        "No readable text files in the basket (skipped dirs/binaries)",
                                     );
                                 } else {
                                     let tok = git::format_token_estimate(bundle.len());
@@ -815,7 +827,7 @@ impl App {
                     KeyCode::Char('g') => {
                         if state.is_remote {
                             self.set_info(
-                                "Git diff context copy is available on local staged files",
+                                "Git diff context copy works on local files of the basket",
                             );
                         } else if self
                             .sftp
@@ -830,7 +842,7 @@ impl App {
                             let (repo_root, paths) = self.basket_paths(false);
                             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                                 let tx = self.event_tx.clone();
-                                self.set_info("Collecting git diff for staged items...");
+                                self.set_info("Collecting git diff for the basket...");
                                 rt.spawn(async move {
                                     let count = paths.len();
                                     let res = tokio::task::spawn_blocking(move || {
@@ -840,7 +852,7 @@ impl App {
                                                     git::format_token_estimate(diff_md.len());
                                                 (
                                                     diff_md,
-                                                    format!("Copied git diff for {count} staged item(s) ({tok})"),
+                                                    format!("Copied git diff for {count} item(s) of the basket ({tok})"),
                                                 )
                                             },
                                         )
@@ -855,7 +867,7 @@ impl App {
                                         let tok = git::format_token_estimate(diff_md.len());
                                         crate::editor::write_system_clipboard(&diff_md);
                                         self.set_success(format!(
-                                            "Copied git diff for {} staged item(s) ({tok})",
+                                            "Copied git diff for {} item(s) of the basket ({tok})",
                                             paths.len()
                                         ));
                                     }

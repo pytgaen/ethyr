@@ -4,10 +4,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Cell, Gauge, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::actions::ActionId;
-use crate::app::{App, SftpPane};
+use crate::app::{App, ConnectFailure, SftpPane};
 use crate::git::{GitFileBadge, GitRadar};
 use crate::sftp::sync::{DiffStatus, PaneDiffSummary};
 use crate::sftp::sync_run::SyncState;
@@ -15,15 +15,15 @@ use crate::sftp::{
     FileEntry, FileTotal, TransferOp, TransferProgress, TransferSize, effective_entry_size,
     format_size,
 };
-use crate::ui::text::{column_widths, truncate_middle, width};
-use crate::ui::{compact_bar, is_compact, theme};
+use crate::ui::text::{column_widths, from_home, truncate_middle, width};
+use crate::ui::{one_line_bar, theme};
 
 pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
     let has_progress = app.sftp.transfer.is_some()
         || long_sync_copy(app).is_some()
         || app.sftp.busy_label.is_some();
     let constraints = [
-        Constraint::Length(if is_compact(frame) { 1 } else { 3 }),
+        Constraint::Length(1),
         Constraint::Min(6),
         Constraint::Length(if has_progress { 3 } else { 1 }),
     ];
@@ -115,7 +115,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 .iter()
                 .map(|e| effective_entry_size(e, &app.sftp.local_dir_sizes))
                 .sum();
-            format!(" [WHALE • {}]", format_size(total))
+            format!(" [USAGE • {}]", format_size(total))
         } else {
             String::new()
         };
@@ -126,7 +126,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 .iter()
                 .map(|e| effective_entry_size(e, &app.sftp.remote_dir_sizes))
                 .sum();
-            format!(" [WHALE • {}]", format_size(total))
+            format!(" [USAGE • {}]", format_size(total))
         } else {
             String::new()
         };
@@ -159,7 +159,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     " Local (Right): "
                 },
-                &app.sftp.right_local_dir.display().to_string(),
+                &from_home(&app.sftp.right_local_dir),
                 &remote_badge_full,
                 pane_width,
             )
@@ -183,36 +183,46 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                     &remote_badge_full,
                     pane_width,
                 ),
-                Some(alias) => format!(" Remote ({alias}): disconnected "),
+                Some(alias) => format!(" Remote ({alias}): not connected "),
                 None => " Remote: not connected ".to_string(),
             }
         };
-        let local_empty_hint: Option<String> = if local_entries.is_empty() {
+        let local_empty_hint: Option<Paragraph> = if let Some(left) = &app.sftp.left_remote
+            && let Some(failure) = &left.failure
+        {
+            Some(connect_failure(failure, Some(&left.alias)))
+        } else if local_entries.is_empty() {
             if !app.sftp.local_filter.trim().is_empty() {
-                Some(format!(
+                Some(hint(&format!(
                     "No files match filter '{}' — press Esc to clear.",
                     app.sftp.local_filter.trim()
-                ))
+                )))
             } else if app.sftp.local_panelized.is_some() {
-                Some("Find returned 0 matches — press Esc or Bksp to exit Find view.".to_string())
+                Some(hint(
+                    "Find returned 0 matches — press Esc or Bksp to exit Find view.",
+                ))
             } else {
-                Some("Directory is empty.".to_string())
+                Some(hint("Directory is empty."))
             }
         } else {
             None
         };
-        let remote_empty_hint: Option<String> = if app.sftp.connecting {
-            Some("Connecting via `ssh -T <host> -s sftp`...".to_string())
+        let remote_empty_hint: Option<Paragraph> = if let Some(failure) = &app.sftp.remote_failure {
+            Some(connect_failure(failure, app.sftp.remote_alias.as_deref()))
+        } else if app.sftp.connecting {
+            Some(hint("Connecting via `ssh -T <host> -s sftp`..."))
         } else if remote_entries.is_empty() {
             if !app.sftp.remote_filter.trim().is_empty() {
-                Some(format!(
+                Some(hint(&format!(
                     "No files match filter '{}' — press Esc to clear.",
                     app.sftp.remote_filter.trim()
-                ))
+                )))
             } else if app.sftp.remote_panelized.is_some() {
-                Some("Find returned 0 matches — press Esc or Bksp to exit Find view.".to_string())
+                Some(hint(
+                    "Find returned 0 matches — press Esc or Bksp to exit Find view.",
+                ))
             } else if app.sftp.remote_client.is_some() || local_dual {
-                Some("Directory is empty.".to_string())
+                Some(hint("Directory is empty."))
             } else {
                 None
             }
@@ -243,6 +253,8 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         };
                         if left.connecting {
                             format!(" Remote ({}): connecting... ", left.alias)
+                        } else if left.failure.is_some() {
+                            format!(" Remote ({}): not connected ", left.alias)
                         } else {
                             pane_title(
                                 &format!(" Remote ({}{prod_badge}) [Tab→Right]: ", left.alias),
@@ -258,7 +270,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                             } else {
                                 " Local [Tab→Remote]: "
                             },
-                            &app.sftp.local_dir.display().to_string(),
+                            &from_home(&app.sftp.local_dir),
                             &local_badge_full,
                             chunks[1].width,
                         )
@@ -278,7 +290,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         app.sftp.local_selected,
                         app.ui_rects.sftp_local_offset,
                         true,
-                        local_empty_hint.as_deref(),
+                        local_empty_hint,
                     );
                     app.ui_rects.sftp_remote_offset = 0;
                 }
@@ -300,7 +312,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         app.sftp.remote_selected,
                         app.ui_rects.sftp_remote_offset,
                         true,
-                        remote_empty_hint.as_deref(),
+                        remote_empty_hint,
                     );
                     app.ui_rects.sftp_local_offset = 0;
                 }
@@ -308,7 +320,8 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             let panes = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .constraints([Constraint::Fill(50), Constraint::Fill(50)])
+                .spacing(-1)
                 .split(chunks[1]);
 
             app.ui_rects.sftp_local = panes[0];
@@ -333,6 +346,8 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 };
                 if left.connecting {
                     format!(" Remote ({}): connecting... ", left.alias)
+                } else if left.failure.is_some() {
+                    format!(" Remote ({}): not connected ", left.alias)
                 } else {
                     pane_title(
                         &format!(" Remote ({}{prod_badge}): ", left.alias),
@@ -348,7 +363,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                     } else {
                         " Local: "
                     },
-                    &app.sftp.local_dir.display().to_string(),
+                    &from_home(&app.sftp.local_dir),
                     &local_badge_full,
                     panes[0].width,
                 )
@@ -368,7 +383,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 app.sftp.local_selected,
                 app.ui_rects.sftp_local_offset,
                 app.sftp.active_pane == SftpPane::Local,
-                local_empty_hint.as_deref(),
+                local_empty_hint,
             );
 
             let remote_offset = render_pane(
@@ -386,11 +401,16 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 app.sftp.remote_selected,
                 app.ui_rects.sftp_remote_offset,
                 app.sftp.active_pane == SftpPane::Remote,
-                remote_empty_hint.as_deref(),
+                remote_empty_hint,
             );
 
             app.ui_rects.sftp_local_offset = local_offset;
             app.ui_rects.sftp_remote_offset = remote_offset;
+            let active = match app.sftp.active_pane {
+                SftpPane::Local => panes[0],
+                SftpPane::Remote => panes[1],
+            };
+            theme::light_up(frame.buffer_mut(), active);
         }
     } else {
         // Standalone local explorer mode: use 100% width when no remote host is connected.
@@ -405,7 +425,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 .iter()
                 .map(|e| effective_entry_size(e, &app.sftp.local_dir_sizes))
                 .sum();
-            format!(" [WHALE • {}]", format_size(total))
+            format!(" [USAGE • {}]", format_size(total))
         } else {
             String::new()
         };
@@ -421,21 +441,23 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             pane_title(
                 " Local Files: ",
-                &app.sftp.local_dir.display().to_string(),
+                &from_home(&app.sftp.local_dir),
                 &badge_full,
                 chunks[1].width,
             )
         };
-        let standalone_empty_hint: Option<String> = if local_entries.is_empty() {
+        let standalone_empty_hint: Option<Paragraph> = if local_entries.is_empty() {
             if !app.sftp.local_filter.trim().is_empty() {
-                Some(format!(
+                Some(hint(&format!(
                     "No files match filter '{}' — press Esc to clear.",
                     app.sftp.local_filter.trim()
-                ))
+                )))
             } else if app.sftp.local_panelized.is_some() {
-                Some("Find returned 0 matches — press Esc or Bksp to exit Find view.".to_string())
+                Some(hint(
+                    "Find returned 0 matches — press Esc or Bksp to exit Find view.",
+                ))
             } else {
-                Some("Directory is empty.".to_string())
+                Some(hint("Directory is empty."))
             }
         } else {
             None
@@ -455,7 +477,7 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
             app.sftp.local_selected,
             app.ui_rects.sftp_local_offset,
             true,
-            standalone_empty_hint.as_deref(),
+            standalone_empty_hint,
         );
         app.ui_rects.sftp_local_offset = local_offset;
     }
@@ -465,6 +487,32 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         render_selected_entry_bar(frame, chunks[2], app);
     }
+}
+
+/// Said in a pane that has no file to show.
+fn hint(text: &str) -> Paragraph<'static> {
+    let text = Span::styled(format!("  {text}"), theme::muted_style());
+    Paragraph::new(vec![Line::raw(""), Line::from(text)]).wrap(Wrap { trim: false })
+}
+
+/// Said in the pane of a host that could not be reached.
+fn connect_failure(failure: &ConnectFailure, alias: Option<&str>) -> Paragraph<'static> {
+    let error = Style::default()
+        .fg(theme::accent_red())
+        .add_modifier(Modifier::BOLD);
+    let text = Style::default().fg(theme::text_primary());
+    let title = format!("✗ No connection to {}", alias.unwrap_or("this host"));
+    let mut lines = vec![Line::from(Span::styled(title, error)), Line::raw("")];
+    let reason = failure.message.lines().map(str::trim_end);
+    lines.extend(reason.map(|line| Line::from(Span::styled(line.to_string(), text))));
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::styled("Enter", theme::key_badge_style()),
+        Span::styled(" try again   ", theme::muted_style()),
+        Span::styled("Esc", theme::key_badge_style()),
+        Span::styled(" close this pane", theme::muted_style()),
+    ]));
+    Paragraph::new(lines).wrap(Wrap { trim: false })
 }
 
 /// Title of a pane, its path shortened in the middle: the end is where the user is.
@@ -536,134 +584,53 @@ fn render_sftp_toolbar(
         settings.insert(
             0,
             format!(
-                "★ Staged [{}]: {staged_total}",
+                "★ Basket [{}]: {staged_total}",
                 k(ActionId::FilesOpenStaging)
             ),
         );
     }
     let active_query = app.sftp.active_filter();
 
-    if is_compact(frame) {
-        let lead = if app.sftp.filter_active {
-            vec![
-                Span::styled(" / ", Style::default().fg(theme::accent_yellow())),
-                Span::styled(
-                    format!("{active_query}▌"),
-                    Style::default().fg(theme::text_primary()),
-                ),
-            ]
-        } else if active_query.is_empty() {
-            vec![
-                Span::styled(" /", theme::key_badge_style()),
-                Span::styled(format!(" Filter {pane_name}"), theme::muted_style()),
-            ]
-        } else {
-            vec![
-                Span::styled(
-                    format!(" {pane_name} filter: {active_query}"),
-                    Style::default().fg(theme::accent_teal()),
-                ),
-                Span::styled(" (Esc to clear)", theme::muted_style()),
-            ]
-        };
-        let bar = compact_bar(area.width, lead, &settings);
-        frame.render_widget(Paragraph::new(bar), area);
-        return;
-    }
-
-    let title = format!(" Filter {pane_name} (/)  •  {} ", settings.join("  •  "));
-
-    let block = Block::default()
-        .title(title)
-        .title_style(if app.sftp.filter_active {
-            Style::default()
-                .fg(theme::accent_yellow())
-                .add_modifier(Modifier::BOLD)
-        } else if diff.is_some() {
-            Style::default()
-                .fg(theme::accent_teal())
-                .add_modifier(Modifier::BOLD)
-        } else {
-            theme::muted_style()
-        })
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(app.sftp.filter_active));
-
-    let line = if app.sftp.filter_active {
-        Line::from(vec![
+    let lead = if app.sftp.filter_active {
+        vec![
             Span::styled(" / ", Style::default().fg(theme::accent_yellow())),
             Span::styled(
                 format!("{active_query}▌"),
                 Style::default().fg(theme::text_primary()),
             ),
-        ])
-    } else if !active_query.is_empty() {
-        Line::from(vec![
+        ]
+    } else if active_query.is_empty() {
+        vec![
             Span::styled(
-                format!(" {pane_name} filter: "),
+                format!(" {}", k(ActionId::FilesFilter)),
+                theme::key_badge_style(),
+            ),
+            Span::styled(format!(" Filter {pane_name}"), theme::muted_style()),
+        ]
+    } else {
+        vec![
+            Span::styled(
+                format!(" {pane_name} filter: {active_query}"),
                 Style::default().fg(theme::accent_teal()),
             ),
-            Span::styled(active_query, Style::default().fg(theme::text_primary())),
-            Span::styled("   (Esc to clear)", theme::muted_style()),
-        ])
-    } else if dual_pane {
-        let mut spans = vec![
-            Span::styled(
-                format!(" {}", k(ActionId::OpenBookmarks)),
-                theme::key_badge_style(),
-            ),
-            Span::styled(" bookmarks  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesPreview), theme::key_badge_style()),
-            Span::styled(" preview  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesMiniEdit), theme::key_badge_style()),
-            Span::styled(" edit  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesExternalEdit), theme::key_badge_style()),
-            Span::styled(" $EDITOR  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesChmod), theme::key_badge_style()),
-            Span::styled(" chmod  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesToggleDiff), theme::key_badge_style()),
-            Span::styled(" diff  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesRsyncSync), theme::key_badge_style()),
-            Span::styled(" rsync", theme::muted_style()),
-        ];
-        if local_dual {
-            spans.push(Span::styled("  ", theme::muted_style()));
-            spans.push(Span::styled(
-                k(ActionId::FilesToggleDualPane),
-                theme::key_badge_style(),
-            ));
-            spans.push(Span::styled(" 1-pane", theme::muted_style()));
-        }
-        Line::from(spans)
-    } else {
-        Line::from(vec![
-            Span::styled(
-                format!(" {}", k(ActionId::OpenBookmarks)),
-                theme::key_badge_style(),
-            ),
-            Span::styled(" bookmarks  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesPreview), theme::key_badge_style()),
-            Span::styled(" preview  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesMiniEdit), theme::key_badge_style()),
-            Span::styled(" edit  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesExternalEdit), theme::key_badge_style()),
-            Span::styled(" $EDITOR  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesNewFile), theme::key_badge_style()),
-            Span::styled(" file  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesMkdir), theme::key_badge_style()),
-            Span::styled(" dir  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesRename), theme::key_badge_style()),
-            Span::styled(" rename  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesDelete), theme::key_badge_style()),
-            Span::styled(" del  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesGotoPath), theme::key_badge_style()),
-            Span::styled(" cd  ", theme::muted_style()),
-            Span::styled(k(ActionId::FilesToggleDualPane), theme::key_badge_style()),
-            Span::styled(" dual", theme::muted_style()),
-        ])
+            Span::styled(" (Esc to clear)", theme::muted_style()),
+        ]
     };
+    let bar = one_line_bar(area.width, lead, &settings);
+    frame.render_widget(Paragraph::new(bar), area);
+}
 
-    frame.render_widget(Paragraph::new(line).block(block), area);
+/// The longest size: `1023.9 KB`.
+const SIZE_WIDTH: u16 = 9;
+
+/// Digits line up, away from what follows as long as there is room.
+fn size_cell(text: &str) -> Cell<'static> {
+    let gap = if width(text) < SIZE_WIDTH as usize {
+        " "
+    } else {
+        ""
+    };
+    Cell::from(Line::from(format!("{text}{gap}")).right_aligned())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -682,25 +649,12 @@ fn render_pane(
     selected: usize,
     prev_offset: usize,
     active: bool,
-    empty_hint: Option<&str>,
+    instead: Option<Paragraph>,
 ) -> usize {
-    let block = Block::default()
-        .title(title)
-        .title_style(if active {
-            theme::title_style()
-        } else {
-            theme::muted_style()
-        })
-        .borders(Borders::ALL)
-        .border_style(theme::border_style(active));
+    let block = theme::panel(active).title(title);
 
-    if let Some(hint) = empty_hint {
-        let p = Paragraph::new(vec![
-            Line::raw(""),
-            Line::from(Span::styled(format!("  {hint}"), theme::muted_style())),
-        ])
-        .block(block);
-        frame.render_widget(p, area);
+    if let Some(text) = instead {
+        frame.render_widget(text.block(block), area);
         return 0;
     }
 
@@ -724,8 +678,8 @@ fn render_pane(
         widths.push(Constraint::Length(14));
     }
     if show_size {
-        header_cells.push(Cell::from("Size"));
-        widths.push(Constraint::Length(9));
+        header_cells.push(size_cell("Size"));
+        widths.push(Constraint::Length(SIZE_WIDTH));
     }
     if show_perms {
         header_cells.push(Cell::from("Perms"));
@@ -895,7 +849,7 @@ fn render_pane(
                         pct
                     );
                     let bar_color = if pct >= 50 {
-                        theme::accent_red()
+                        theme::accent_mauve()
                     } else if pct >= 20 {
                         theme::accent_yellow()
                     } else {
@@ -906,7 +860,7 @@ fn render_pane(
                 cells.push(usage_cell);
             }
             if show_size {
-                cells.push(Cell::from(size_str).style(size_style));
+                cells.push(size_cell(&size_str).style(size_style));
             }
             if show_perms {
                 cells.push(Cell::from(e.permissions.clone()).style(theme::muted_style()));
@@ -991,11 +945,10 @@ fn render_gauge(
     });
     let gauge = Gauge::default()
         .block(
-            Block::default()
+            theme::window()
                 .title(title)
                 .title(Line::from(current).right_aligned())
                 .title_style(theme::title_style())
-                .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme::accent_teal())),
         )
         .gauge_style(
@@ -1022,9 +975,8 @@ fn render_transfer_bar(frame: &mut Frame, area: Rect, app: &App) {
         let title = format!(" Sync ({sync_key} shows it, {cancel_key} stops it) ");
         render_gauge(frame, area, &title, &prog, TransferOp::Copy);
     } else if let Some(busy) = &app.sftp.busy_label {
-        let block = Block::default()
+        let block = theme::window()
             .title(" File Activity ")
-            .borders(Borders::ALL)
             .border_style(Style::default().fg(theme::accent_yellow()));
         let p = Paragraph::new(Span::styled(
             format!(" ⟳ {busy}"),

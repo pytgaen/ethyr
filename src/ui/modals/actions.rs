@@ -24,10 +24,9 @@ pub(super) fn render_file_action_picker_modal(
         state.ctx.primary_name.clone()
     };
     let title = format!(" Run Action / Snippet ({scope} — {target_label}) ");
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent_mauve()))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -189,18 +188,7 @@ pub(super) fn render_file_action_picker_modal(
     ]);
     frame.render_widget(Paragraph::new(preview_line), chunks[2]);
 
-    let footer = Line::from(vec![
-        Span::styled(" Enter", theme::key_badge_style()),
-        Span::styled(" run  ", theme::muted_style()),
-        Span::styled("Ctrl+R", theme::key_badge_style()),
-        Span::styled(" run ad-hoc  ", theme::muted_style()),
-        Span::styled("Tab", theme::key_badge_style()),
-        Span::styled(" ext filter  ", theme::muted_style()),
-        Span::styled("Ctrl+N", theme::key_badge_style()),
-        Span::styled(" new action  ", theme::muted_style()),
-        Span::styled("Esc", theme::key_badge_style()),
-        Span::styled(" cancel", theme::muted_style()),
-    ]);
+    let footer = window_keys::file_actions().line(None, chunks[3].width);
     frame.render_widget(Paragraph::new(footer), chunks[3]);
 }
 
@@ -236,10 +224,9 @@ pub(super) fn render_action_output_modal(frame: &mut Frame, state: &ActionOutput
         " Action Output ({}): {}{status_badge} ",
         state.scope_label, state.name
     );
-    let block = Block::default()
+    let block = theme::window()
         .title(title)
         .title_style(theme::title_style())
-        .borders(Borders::ALL)
         .border_style(Style::default().fg(border_col))
         .style(Style::default().bg(theme::bg_surface()));
     let inner = block.inner(area);
@@ -286,17 +273,10 @@ pub(super) fn render_action_output_modal(frame: &mut Frame, state: &ActionOutput
         .collect();
     frame.render_widget(Paragraph::new(rendered), chunks[1]);
 
-    let footer = Line::from(vec![
-        Span::styled(
-            format!(" Line {}/{}  ", start + 1, all_lines.len().max(1)),
-            Style::default().fg(theme::accent_teal()),
-        ),
-        Span::styled("j/k", theme::key_badge_style()),
-        Span::styled(" scroll  ", theme::muted_style()),
-        Span::styled("Y", theme::key_badge_style()),
-        Span::styled(" copy output  ", theme::muted_style()),
-        Span::styled("Esc/q", theme::key_badge_style()),
-        Span::styled(" close", theme::muted_style()),
-    ]);
+    let position = Span::styled(
+        format!("Line {}/{}  ", start + 1, all_lines.len().max(1)),
+        Style::default().fg(theme::accent_teal()),
+    );
+    let footer = window_keys::action_output().line(Some(position), chunks[2].width);
     frame.render_widget(Paragraph::new(footer), chunks[2]);
 }
