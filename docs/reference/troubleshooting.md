@@ -26,6 +26,22 @@ offer an interactive OpenSSH login in a private `0700` socket directory on
 Linux and macOS. On Windows, OpenSSH does not support ControlMaster sockets —
 load your key in the Windows `ssh-agent` (`ssh-add`) instead.
 
+## "It needs an answer to…" or "cannot be asked here"
+
+`ssh` and Git cannot ask for anything while the interface is on the screen: a
+password for a jump host (`ProxyJump`), the passphrase of a key, or whether to
+trust a new host key. They stop at the first question, and ethyr shows it.
+
+- **Passphrase of a key:** load the key once with `ssh-add`.
+- **Password or 2FA of a jump host:** open Files on the host and accept the
+  interactive login, or connect with `Enter`. A key avoids the question.
+- **`git fetch` and `git pull` in the Control Tower:** when a window for
+  passwords is set up (`SSH_ASKPASS`, on a graphical desktop), Git uses it.
+  Otherwise, run the command in a terminal.
+
+This needs OpenSSH 8.4 or later. On Windows, `ssh` can still write its question
+over the interface.
+
 ## Unknown host key on the first connection
 
 ethyr follows `StrictHostKeyChecking` from your `~/.ssh/config`, which is `ask`

@@ -596,7 +596,7 @@ async fn dispatch_session(app: &mut App, action: SessionAction) -> anyhow::Resul
                         .map(|u| format!(" as '{u}'"))
                         .unwrap_or_default();
                     app.set_info(format!(
-                        "{n} hosts matched '{host_query}'{user_note} — press 'A' to attach or 'S' for remote sessions"
+                        "{n} hosts matched '{host_query}'{user_note} — press 'a' to attach or 'S' for remote sessions"
                     ));
                     Ok(CliOutcome::LaunchTui)
                 }

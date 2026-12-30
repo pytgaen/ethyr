@@ -205,12 +205,13 @@ impl fmt::Display for KeyBindingConflict {
     }
 }
 
-/// Actions that were given another default key after v0.2. A configuration written before may use
+/// Actions that were given their default key after v0.2. A configuration written before may use
 /// that key for something else: it stays valid, and the action is left without a key.
-const MOVED_DEFAULTS: [ActionId; 3] = [
+const MOVED_DEFAULTS: [ActionId; 4] = [
+    ActionId::HostAttach,
+    ActionId::HostManage,
     ActionId::FilesNewFile,
     ActionId::HostGroupToggle,
-    ActionId::HostEditRawConfig,
 ];
 
 #[derive(Debug, Clone)]
@@ -561,6 +562,22 @@ mod tests {
         assert_eq!(map.label_for(ActionId::FilesNewFile), "n");
         assert_eq!(map.label_for(ActionId::HostGroupToggle), "O");
 
+        // The keys of v0.2.0, and those that some actions have now.
+        for (action, key) in [
+            ("attach", "A"),
+            ("add", "a"),
+            ("delete", "d"),
+            ("edit_ssh_config", "E"),
+            ("ping", "h"),
+        ] {
+            let config = [bind(ActionScope::Hosts, action, key)];
+            let map = KeyBindingMap::with_overrides(&HashMap::from(config)).unwrap();
+            let pressed = KeyCombo::parse(key).unwrap();
+            let pressed = KeyEvent::new(pressed.code, pressed.modifiers);
+            let found = map.lookup(ActionScope::Hosts, pressed).unwrap();
+            assert_eq!(found.config_key(), action);
+        }
+
         // `n` can be given to something else.
         let config = [bind(ActionScope::Files, "rename", "n")];
         let map = KeyBindingMap::with_overrides(&HashMap::from(config)).unwrap();
@@ -580,7 +597,6 @@ mod tests {
             (
                 "a",
                 vec![
-                    ActionId::HostAdd,
                     ActionId::FilesNewFile,
                     ActionId::TunnelNew,
                     ActionId::SnippetAdd,
@@ -595,13 +611,8 @@ mod tests {
                 ],
             ),
             (
-                "E",
-                vec![ActionId::HostEditRawConfig, ActionId::FilesExternalEdit],
-            ),
-            (
                 "d",
                 vec![
-                    ActionId::HostDelete,
                     ActionId::FilesDelete,
                     ActionId::TunnelDelete,
                     ActionId::SnippetDelete,
@@ -609,7 +620,6 @@ mod tests {
             ),
             ("o", vec![ActionId::HostSort, ActionId::FilesSort]),
             ("/", vec![ActionId::HostSearch, ActionId::FilesFilter]),
-            ("A", vec![ActionId::HostAttach, ActionId::FilesAttach]),
             ("|", vec![ActionId::HostTmuxSplit, ActionId::FilesSplit]),
         ] {
             for action in actions {
@@ -622,6 +632,8 @@ mod tests {
             ("C", ActionId::FilesTransferOptions),
             ("H", ActionId::FilesConnectPane),
             ("S", ActionId::HostSessions),
+            ("E", ActionId::FilesExternalEdit),
+            ("h", ActionId::HostManage),
         ] {
             let owners = all_actions().iter().filter(|spec| key(spec.id) == letter);
             assert_eq!(owners.map(|spec| spec.id).collect::<Vec<_>>(), [owner]);

@@ -231,7 +231,7 @@ impl App {
 
         let status_text = if hosts.is_empty() {
             format!(
-                "No hosts in {} — press 'a' to add one",
+                "No hosts in {} — press 'h', then 'n' to add one",
                 from_home(&config_path)
             )
         } else {
@@ -1877,6 +1877,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn attach_is_a_plain_key_and_the_config_is_changed_in_its_window() {
+        let dir = tempfile::tempdir().unwrap();
+        for (key, modifiers) in [('a', KeyModifiers::NONE), ('A', KeyModifiers::SHIFT)] {
+            let mut app = two_hosts(dir.path());
+            app.handle_key(KeyEvent::new(KeyCode::Char(key), modifiers));
+            assert!(
+                matches!(&app.pending_suspend, Some(PendingSuspend::RemoteTmuxAttach { alias, .. }) if alias == "api-prod")
+            );
+        }
+
+        let mut app = two_hosts(dir.path());
+        press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(app.modal, Modal::None), "only in the window");
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(&app.modal, Modal::HostForm(form) if form.original_alias.is_some()));
+        press(&mut app, KeyCode::Esc);
+
+        let choose = |app: &mut App, keys: &[KeyCode]| {
+            app.modal = Modal::None;
+            press(app, KeyCode::Char('h'));
+            assert!(matches!(app.modal, Modal::HostManage(_)));
+            keys.iter().for_each(|key| press(app, *key));
+        };
+        choose(&mut app, &[KeyCode::Char('n')]);
+        assert!(matches!(&app.modal, Modal::HostForm(form) if form.original_alias.is_none()));
+        choose(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        assert!(matches!(&app.modal, Modal::HostForm(form) if form.original_alias.is_some()));
+        choose(&mut app, &[KeyCode::Char('o')]);
+        assert!(matches!(app.modal, Modal::MiniEditor(_)));
+        choose(&mut app, &[KeyCode::Esc]);
+        assert!(matches!(app.modal, Modal::None));
+
+        // The host that the window shows, even when the selection has moved behind it.
+        choose(&mut app, &[]);
+        app.host_selected = 1;
+        press(&mut app, KeyCode::Char('d'));
+        assert!(
+            matches!(&app.modal, Modal::Confirm { action: DeleteAction::Host { alias }, .. } if alias == "api-prod")
+        );
+        choose(&mut app, &[]);
+        app.search_query = "staging".into();
+        press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(app.modal, Modal::None), "{}", app.status.text);
+
+        // Nothing to edit or delete yet, but a first host to add.
+        let mut app = App::new(Some(dir.path().join("none"))).unwrap();
+        choose(&mut app, &[KeyCode::Char('d')]);
+        assert!(matches!(app.modal, Modal::HostManage(_)));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(app.modal, Modal::HostForm(_)));
+    }
+
     #[tokio::test]
     async fn a_host_that_cannot_be_reached_keeps_its_pane() {
         let dir = tempfile::tempdir().unwrap();
@@ -2228,18 +2281,18 @@ mod tests {
         let mut app = App::new(Some(PathBuf::from("/tmp/ethyr-test-remap-ssh"))).unwrap();
         let validated = crate::config::settings::parse_and_validate_str(
             Path::new("/tmp/ethyr-test-remap.toml"),
-            "[keybindings.hosts]\nadd = \"z\"\n",
+            "[keybindings.hosts]\nmanage = \"z\"\n",
         )
         .unwrap();
         app.apply_validated_config(&validated);
 
-        // Old default 'a' must NOT open HostForm anymore.
-        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        // Old default 'h' must NOT open the window anymore.
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
         assert!(matches!(app.modal, Modal::None));
 
-        // New custom binding 'z' opens HostForm.
+        // New custom binding 'z' opens it.
         app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
-        assert!(matches!(app.modal, Modal::HostForm(_)));
+        assert!(matches!(app.modal, Modal::HostManage(_)));
     }
 
     #[test]

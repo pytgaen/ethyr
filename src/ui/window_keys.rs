@@ -122,6 +122,7 @@ pub fn of(modal: &Modal, app: &App) -> Option<WindowKeys> {
         }
         Modal::FileActionPicker(_) => file_actions(),
         Modal::ActionOutput(_) => action_output(),
+        Modal::HostManage(_) => host_manage(),
         Modal::RemoteTmux(_) => tmux(),
         Modal::CopyKey(_) => copy_key(),
         Modal::PaneHostPicker(_) => host_picker(),
@@ -549,6 +550,22 @@ pub fn tmux() -> WindowKeys {
     )
 }
 
+/// The letters are on the lines of the window.
+pub fn host_manage() -> WindowKeys {
+    WindowKeys::new(
+        "Manage hosts",
+        key("Esc", "close", "Close (same as q)"),
+        vec![
+            key("Enter", "choose", "Do what the selected line says"),
+            listed("n", "Add a host to ~/.ssh/config"),
+            listed("e", "Edit the host, or save it there"),
+            listed("d", "Delete the host, after a question"),
+            listed("o", "Edit ~/.ssh/config itself"),
+            MOVE,
+        ],
+    )
+}
+
 pub fn copy_key() -> WindowKeys {
     WindowKeys::new(
         "Copy an SSH key",
@@ -687,6 +704,7 @@ mod tests {
             open(app, ActiveTab::Sftp, action);
         }
         open(app, ActiveTab::Hosts, ActionId::History);
+        open(app, ActiveTab::Hosts, ActionId::HostManage);
         open(app, ActiveTab::Hosts, ActionId::HostAdd);
         open(app, ActiveTab::Tunnels, ActionId::TunnelNew);
         open(app, ActiveTab::Snippets, ActionId::SnippetAdd);

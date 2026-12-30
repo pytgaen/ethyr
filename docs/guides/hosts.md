@@ -8,9 +8,10 @@ and optional Tailscale daemon — no proprietary inventory database to maintain.
 - Comments, unknown OpenSSH directives, `Host *` blocks, and original file
   encoding (UTF-8 or Latin-1) are preserved.
 - Read-only `Include` directives are parsed transparently.
-- Edits (`a` add, `e` edit, `d` delete) are written atomically with mode `0600`
-  and create a timestamped backup under `~/.ssh/.ethyr-backups/` (`0700`).
-- Use `E` to open raw `~/.ssh/config` in your editor.
+- `e` edits the selected host. `h` opens a small window to add (`n`), edit (`e`)
+  or delete (`d`) a host, or to open `~/.ssh/config` itself (`o`).
+- Edits are written atomically with mode `0600` and create a timestamped backup
+  under `~/.ssh/.ethyr-backups/` (`0700`).
 
 ### Special host comment annotations
 
@@ -26,7 +27,7 @@ Host web-1
   guards (`prod`, `production`, `critical`), and `ethyr run --tag prod`.
   Protected hosts show a yellow `⚠` in the list.
 - `# dir:` sets the default remote startup directory for `Enter`/`ethyr ssh`,
-  `f`/`ethyr file open`, and new `tmux` sessions (`A`/`ethyr session attach`)
+  `f`/`ethyr file open`, and new `tmux` sessions (`a`/`ethyr session attach`)
   while preserving existing sessions and `RemoteCommand`.
 
 ## Tailscale discovery & smart routing
@@ -51,7 +52,7 @@ host (`R`):
 - **Diagnostics:** async ping (`p` single, `P` all bounded to 24 concurrent
   probes), live host telemetry (`i`), SSH key copy (`c`), and CLI audit
   (`ethyr host validate`).
-- **SSH and tmux sessions:** `Enter`/`s` and `A`/`S` give the terminal to
+- **SSH and tmux sessions:** `Enter`/`s` and `a`/`S` give the terminal to
   OpenSSH, then ethyr comes back where you left it, also when the connection
   failed. With `ssh.return_to_tui = false`, ethyr hands off via `exec(2)`
   instead and leaves memory, unless tunnels or background transfers are active.

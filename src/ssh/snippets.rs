@@ -458,7 +458,7 @@ pub async fn run_local_file_action(dir: &str, command: &str) -> SnippetExecStatu
         }
         Err(crate::ssh::CappedCmdError::Timeout) => SnippetExecStatus::Error {
             duration_ms: started.elapsed().as_millis(),
-            message: "Action timed out after 60s".to_string(),
+            message: "Action timed out after 60s (it cannot ask for a password here)".to_string(),
         },
         Err(err) => SnippetExecStatus::Error {
             duration_ms: started.elapsed().as_millis(),

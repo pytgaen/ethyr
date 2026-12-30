@@ -24,6 +24,7 @@ fn fixed_keys(scope: ActionScope) -> &'static [(&'static str, &'static str)] {
             ("PgUp/PgDn", "Page through hosts"),
             ("s", "Connect via SSH (same key as in Files)"),
             ("t", "Open Tunnels tab"),
+            ("A", "Attach remote tmux (same key as in Files)"),
             ("F4", "Edit selected SSH host (same as e)"),
             ("F6", "Toggle Host Inspector panel (same as I)"),
             ("Esc", "Clear search, tag filter, then marks"),
@@ -85,8 +86,7 @@ fn groups(scope: ActionScope) -> &'static [(&'static str, &'static [Key])] {
                     Action(Id::HostTagFilter),
                     Action(Id::HostMark),
                     Action(Id::HostPing),
-                    Action(Id::HostAdd),
-                    Action(Id::HostEdit),
+                    Action(Id::HostManage),
                 ],
             ),
             (
@@ -103,6 +103,7 @@ fn groups(scope: ActionScope) -> &'static [(&'static str, &'static [Key])] {
                     Action(Id::HostKeyPolicy),
                     Fixed("s"),
                     Fixed("t"),
+                    Fixed("A"),
                 ],
             ),
             (
@@ -129,6 +130,8 @@ fn groups(scope: ActionScope) -> &'static [(&'static str, &'static [Key])] {
             (
                 "~/.ssh/config",
                 &[
+                    Action(Id::HostEdit),
+                    Action(Id::HostAdd),
                     Action(Id::HostDelete),
                     Action(Id::HostEditRawConfig),
                     Fixed("F4"),

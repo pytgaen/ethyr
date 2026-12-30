@@ -3,6 +3,7 @@ pub mod keys;
 pub mod known_hosts;
 pub mod options;
 pub mod ping;
+pub mod questions;
 pub mod route;
 pub mod session;
 pub mod snippets;
@@ -31,6 +32,7 @@ pub fn background_ssh() -> Command {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "trap '' INT QUIT; exec ssh \"$@\"", "ssh"]);
         cmd.kill_on_drop(true);
+        questions::refuse(&mut cmd);
         cmd
     }
     #[cfg(not(unix))]
@@ -96,6 +98,17 @@ pub async fn run_capped_output(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if cmd.as_std().get_program() == "ssh" {
+        questions::refuse(cmd);
+    } else {
+        questions::refuse_in_terminal(cmd);
+    }
+    // Others, such as `sudo`, open the terminal themselves. In a group of its own, a program that
+    // does is stopped before it asks, until the timeout ends it.
+    #[cfg(unix)]
+    if questions::are_refused() {
+        cmd.process_group(0);
+    }
 
     let mut child = cmd.spawn().map_err(CappedCmdError::Spawn)?;
     let stdout_pipe = child.stdout.take();

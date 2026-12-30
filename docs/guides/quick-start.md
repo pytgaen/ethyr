@@ -47,7 +47,7 @@ Tailscale peers without duplicates. See `examples/ssh-config` and
 - Press `Enter` to connect with your own OpenSSH; ethyr comes back when the
   session ends (`ssh.return_to_tui = false` to leave it instead).
 - Press `f` to open a **dual-pane local ↔ remote SFTP** session on that host.
-- Press `a` to add a host to `~/.ssh/config` without disturbing comments or
+- Press `h`, then `n`, to add a host to `~/.ssh/config` without disturbing comments or
   existing directives.
 - Press `Ctrl+P` at any time to open the **Command Palette** and type an action
   or the name of a host, or `?` for the keys of the current tab.

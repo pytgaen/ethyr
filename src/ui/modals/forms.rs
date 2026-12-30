@@ -488,6 +488,82 @@ pub(super) fn render_snippet_form(frame: &mut Frame, form: &SnippetFormState) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+pub(super) fn render_host_manage_modal(
+    frame: &mut Frame,
+    app: &App,
+    state: &HostManageState,
+) -> Vec<Button> {
+    let alias = state.alias.as_deref();
+    let host = alias.and_then(|alias| app.host_by_alias(alias));
+    let file = from_home(&app.config_path);
+    let name = alias.unwrap_or("a host");
+    let discovered = host.is_some_and(SshHost::is_tailscale_discovered);
+    let included = host.filter(|host| host.is_included);
+    let in_file = host.is_some() && !discovered && included.is_none();
+    let note = if discovered {
+        Some(format!("Not in {file} yet: Tailscale found it"))
+    } else {
+        included.map(|host| format!("Read only: it is in {}", from_home(&host.source_file)))
+    };
+
+    let height = HostManageState::CHOICES.len() as u16 + 4 + if note.is_some() { 2 } else { 0 };
+    let area = centered_box(56, height, frame.area());
+    frame.render_widget(Clear, area);
+    let title = alias.map_or(" Manage hosts ".into(), |a| format!(" Manage hosts — {a} "));
+    let block = theme::window()
+        .title(truncate_end(&title, area.width.saturating_sub(4) as usize).into_owned())
+        .title_style(theme::title_style())
+        .border_style(theme::border_style(true))
+        .style(Style::default().bg(theme::bg_surface()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let room = inner.width.saturating_sub(7) as usize;
+    let mut lines = Vec::new();
+    let mut buttons = Vec::new();
+    for (row, (letter, action)) in HostManageState::CHOICES.into_iter().enumerate() {
+        let (what, possible) = match action {
+            ActionId::HostAdd => ("New host".to_string(), true),
+            ActionId::HostEdit if discovered => (format!("Save {name} in {file}"), true),
+            ActionId::HostEdit => (format!("Edit {name}"), in_file),
+            ActionId::HostDelete => (format!("Delete {name}"), in_file),
+            _ => (format!("Open {file}"), true),
+        };
+        let selected = row == state.selected;
+        let style = if selected {
+            theme::selected_row_style(true)
+        } else {
+            Style::default().fg(theme::text_primary())
+        };
+        let text = if possible {
+            style
+        } else {
+            style.fg(theme::text_muted())
+        };
+        let line = vec![
+            Span::styled(if selected { " ▸ " } else { "   " }, style),
+            Span::styled(letter.to_string(), theme::key_badge_style()),
+            Span::styled(format!("  {}", truncate_middle(&what, room)), text),
+        ];
+        lines.push(Line::from(line).style(style));
+        let place = Rect {
+            y: inner.y + row as u16,
+            height: 1,
+            ..inner
+        };
+        buttons.push((place.intersection(inner), plain_key(KeyCode::Char(letter))));
+    }
+    if let Some(note) = note {
+        lines.push(Line::raw(""));
+        let note = truncate_middle(&note, room + 4).into_owned();
+        lines.push(Line::styled(format!("   {note}"), theme::muted_style()));
+    }
+    lines.push(Line::raw(""));
+    lines.push(window_keys::host_manage().line(None, inner.width));
+    frame.render_widget(Paragraph::new(lines), inner);
+    buttons
+}
+
 pub(super) fn render_remote_tmux_modal(frame: &mut Frame, state: &RemoteTmuxModalState) {
     let full = frame.area();
     let pct_x = if full.width < 80 { 94 } else { 72 };

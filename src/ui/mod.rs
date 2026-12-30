@@ -197,22 +197,20 @@ fn tab_hints(app: &App) -> Vec<FooterHint> {
             act(ActionId::HostConnect, "SSH"),
             act(ActionId::HostSftp, "Files"),
             act(ActionId::HostAttach, "Attach"),
-            act(ActionId::HostAdd, "Add"),
-            act(ActionId::HostEdit, "Edit"),
-            act(ActionId::HostDelete, "Del"),
-            act(ActionId::HostSearch, "Search"),
             act(ActionId::HostSessions, "Sess"),
-            act(ActionId::HostUserOverride, "User"),
-            act(ActionId::History, "Hist"),
-            act(ActionId::EditEthyrConfig, "Config"),
-            act(ActionId::ToggleInspector, "Insp"),
-            act(ActionId::HostTelemetry, "Stats"),
-            act(ActionId::HostCopyKey, "Key"),
-            act(ActionId::HostMark, "Mark"),
-            act(ActionId::HostPing, "Ping"),
-            act(ActionId::HostEditRawConfig, "ssh_cfg"),
-            act(ActionId::HostPingAll, "PingAll"),
+            act(ActionId::HostSearch, "Search"),
             act(ActionId::HostTagFilter, "Tag"),
+            act(ActionId::HostMark, "Mark"),
+            act(ActionId::HostManage, "Manage"),
+            act(ActionId::EditEthyrConfig, "Config"),
+            act(ActionId::HostPing, "Ping"),
+            act(ActionId::History, "Hist"),
+            act(ActionId::HostUserOverride, "User"),
+            act(ActionId::HostTelemetry, "Stats"),
+            act(ActionId::ToggleInspector, "Insp"),
+            act(ActionId::HostPingAll, "PingAll"),
+            act(ActionId::HostEdit, "Edit"),
+            act(ActionId::HostCopyKey, "Key"),
             act(ActionId::HostGroupToggle, "Group"),
             act(ActionId::HostSort, "Sort"),
             act(ActionId::HostToggleGit, "Git"),
@@ -944,11 +942,9 @@ mod tests {
                         txt.contains("/srv/application"),
                         "expected LandingDir at {w}x{h}"
                     );
-                    // Dynamic footer reveals Add / Edit / Del / Config on wider terminals
-                    assert!(
-                        txt.contains("Add"),
-                        "expected Add in wide footer at {w}x{h}"
-                    );
+                    let footer = txt.lines().last().unwrap();
+                    assert!(footer.contains("a:Attach"), "{w}x{h}: {footer}");
+                    assert!(footer.contains("h:Manage"), "{w}x{h}: {footer}");
                     assert!(
                         txt.contains("Config"),
                         "expected Config in wide footer at {w}x{h}"
@@ -1045,7 +1041,7 @@ mod tests {
         let footer = hosts_base.lines().last().unwrap();
         assert!(footer.contains("Enter:SSH"), "footer: {footer}");
         assert!(footer.contains("Shift:More"), "footer: {footer}");
-        assert!(!footer.contains("A:Attach"), "footer: {footer}");
+        assert!(footer.contains("a:Attach"), "footer: {footer}");
         assert!(!footer.contains("P:PingAll"), "footer: {footer}");
 
         // Press LeftShift -> footer flips to Shift layer.
@@ -1059,7 +1055,7 @@ mod tests {
         let hosts_shift = buffer_text(&terminal);
         let footer = hosts_shift.lines().last().unwrap();
         assert!(footer.contains("⇧ SHIFT"), "footer: {footer}");
-        assert!(footer.contains("A:Attach"), "footer: {footer}");
+        assert!(!footer.contains("a:Attach"), "footer: {footer}");
         assert!(footer.contains("S:Sess"), "footer: {footer}");
         assert!(footer.contains("P:PingAll"), "footer: {footer}");
         assert!(footer.contains("I:Insp"), "footer: {footer}");

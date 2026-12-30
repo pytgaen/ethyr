@@ -833,7 +833,7 @@ pub fn all_setting_descriptors() -> Vec<SettingDescriptor> {
             category: "SSH",
             key: "ssh.default_session".into(),
             label: "Default tmux Session".into(),
-            description: "Remote tmux session name created/attached by Attach ('A').",
+            description: "Remote tmux session name created/attached by Attach ('a').",
             default_display: "main".into(),
             possible_values: "non-empty session name",
             kind: SettingKind::Text,

@@ -773,6 +773,23 @@ pub struct ActionOutputState {
     pub scroll: usize,
 }
 
+/// What changes `~/.ssh/config`, away from the keys used every day.
+#[derive(Debug, Clone)]
+pub struct HostManageState {
+    /// The host selected when the window was opened: the list can change order behind it.
+    pub alias: Option<String>,
+    pub selected: usize,
+}
+
+impl HostManageState {
+    pub const CHOICES: [(char, ActionId); 4] = [
+        ('n', ActionId::HostAdd),
+        ('e', ActionId::HostEdit),
+        ('d', ActionId::HostDelete),
+        ('o', ActionId::HostEditRawConfig),
+    ];
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteTmuxModalState {
     pub host_alias: String,
@@ -1719,6 +1736,7 @@ pub enum Modal {
     InteractiveAuthRetry(InteractiveAuthModalState),
     TailscaleAuth(TailscaleAuthModalState),
     HostKeyDiag(HostKeyDiagModalState),
+    HostManage(HostManageState),
     HostForm(HostFormState),
     TunnelForm(TunnelFormState),
     CopyKey(CopyKeyModalState),

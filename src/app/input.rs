@@ -416,6 +416,10 @@ impl App {
             KeyCode::Char('s') => {
                 self.execute_action(ActionId::HostConnect);
             }
+            // The key of Attach in Files, and here in v0.2.0. Not a fixed key: it can be bound.
+            KeyCode::Char('A') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+                self.execute_action(ActionId::HostAttach);
+            }
             KeyCode::Char('t') => {
                 self.active_tab = ActiveTab::Tunnels;
                 self.clamp_selections();

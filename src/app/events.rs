@@ -1084,7 +1084,10 @@ impl App {
             } => {
                 match result {
                     Ok(()) => self.set_success(message),
-                    Err(err) => self.set_error(format!("Git action failed: {err}")),
+                    Err(err) => {
+                        let lines: Vec<_> = err.lines().filter(|line| !line.is_empty()).collect();
+                        self.set_error(format!("Git action failed: {}", lines.join(" ")));
+                    }
                 }
                 match pane {
                     SftpPane::Local => {

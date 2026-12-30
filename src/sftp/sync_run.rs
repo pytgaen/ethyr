@@ -669,6 +669,7 @@ impl<F: Fn(SyncEvent)> Runner<F> {
         // Ctrl+C typed in a program ethyr has handed the terminal to is not for rsync.
         #[cfg(unix)]
         cmd.process_group(0);
+        crate::ssh::questions::refuse(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|err| Failure::Fatal(format!("rsync cannot be run on this machine: {err}")))?;
