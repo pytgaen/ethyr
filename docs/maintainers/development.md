@@ -63,12 +63,13 @@ changes.
 
 ## What CI checks
 
-CI runs on GitHub on demand (manual runs) and for release tags, never on a push
-or a pull request. It runs the tests, and verifies formatting, Clippy, the
+CI runs on GitHub when a pull request to `main` opens, on each later push to it,
+and for release tags. It runs the tests, and verifies formatting, Clippy, the
 minimum Rust version, dependency advisories and licenses (`cargo deny`),
 shellcheck on `install.sh`, the release scripts, the documentation, and the
-extracted release archives. A manual run covers Linux; its `all_platforms` option
-adds macOS and Windows, which a release tag always includes.
+extracted release archives, on Linux, macOS and Windows. It can also be run by
+hand: such a run covers Linux only, unless `all_platforms` is set, and does not
+count as a check of a pull request.
 
 ## Run the Linux CI locally with act
 

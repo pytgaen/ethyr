@@ -66,8 +66,7 @@ The documentation is published at `https://pytgaen.github.io/ethyr/`.
 
 1. In **Settings -> Pages**, select **GitHub Actions** as the build source.
 2. Run the **Documentation** workflow on `main` with **Publish to GitHub Pages**
-   enabled: it builds and publishes the site. No push starts it while the
-   repository is private.
+   enabled: it builds and publishes the site. No push starts it.
 3. To inspect the site first, run it without `deploy` and download its artifact.
 
 ## Issues and pull requests
@@ -111,8 +110,9 @@ The detailed procedure is in
    delete `notes/changelog-X.Y.Z.md`.
    `python3 scripts/release-notes.py vX.Y.Z` must pass **without `--draft`**.
 5. Commit only `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and the draft
-   deletion with subject `chore(release): X.Y.Z`, and merge via PR after green
-   CI.
+   deletion with subject `chore(release): X.Y.Z`, and open a PR with that title.
+   Opening the PR starts CI, and the maintainer merges it only after a
+   successful run on its head commit.
 6. On updated `main`, create a signed annotated tag on the squash commit
    (`git tag -s vX.Y.Z -m "ethyr X.Y.Z"`), verify it with
    `scripts/verify-release-tag.sh vX.Y.Z`, and push only that tag
