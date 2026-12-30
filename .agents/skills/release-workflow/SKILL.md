@@ -14,11 +14,13 @@ These steps belong to the maintainer. An agent prepares them, gives the exact
 commands, and checks the result read-only afterwards.
 
 - **Merging**: never merge a pull request, never run `gh pr merge --admin`, and
-  never bypass a ruleset.
-- **CI runs**: each run on GitHub (dispatch, re-run, any workflow) needs the
-  maintainer's explicit approval, with its platforms and expected duration
-  stated. Approval covers one run only. Run the CI locally with `act` first,
-  and reproduce failures there instead of iterating on GitHub.
+  never bypass a ruleset. The maintainer merges once every check of the pull
+  request is green.
+- **CI runs**: opening a pull request and pushing to its branch start CI, so a
+  request to do either covers that run. Any other run (dispatch, re-run, any
+  workflow) needs the maintainer's explicit approval, with its platforms and
+  expected duration stated; approval covers one run only. Run the CI locally
+  with `act` first, and reproduce failures there instead of iterating on GitHub.
 - **Keys and signatures**: never sign with the maintainer's key except the
   commits and tags explicitly requested. Never generate keys or modify the SSH
   agent, `~/.ssh`, or git signing configuration.
@@ -63,9 +65,8 @@ draft `notes/changelog-X.Y.Z.md`.
   `notes/changelog-X.Y.Z.md`.
 - Validate: `python3 scripts/release-notes.py vX.Y.Z` (without `--draft`).
 - Commit only `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and the draft deletion
-  with subject `chore(release): X.Y.Z`, and open the release PR.
-- CI runs only on manual dispatch: ask the maintainer for the run. After green
-  CI and squash merge into `main`, check that the repository is public,
+  with subject `chore(release): X.Y.Z`, and open the release PR, which starts CI.
+- After green CI and squash merge into `main`, check that the repository is public,
   update `main`, create the signed
   annotated tag (`git tag -s vX.Y.Z -m "ethyr X.Y.Z"`), check it with
   `scripts/verify-release-tag.sh vX.Y.Z`, and push only that tag

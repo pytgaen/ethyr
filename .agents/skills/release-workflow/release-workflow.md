@@ -58,10 +58,8 @@ The highest applicable bump wins. Moving to 1.0 is a product decision.
 4. Run the Linux CI workflow locally with `act`, from a clean checkout: see
    [development.md](../../../docs/maintainers/development.md#run-the-linux-ci-locally-with-act).
 5. Review the diff and commit, signing when configured.
-6. Push the branch and open the PR. CI runs only on manual dispatch: once the
-   maintainer approves the run, dispatch it on the branch
-   (`gh workflow run ci.yml --ref <branch>`). It covers Linux only, unless
-   `-f all_platforms=true` adds macOS and Windows, which cost many more minutes.
+6. Push the branch and open the PR, which starts CI on Linux, macOS and Windows.
+   Each later push to the branch starts it again and cancels the previous run.
    Wait for green CI and the maintainer's squash merge before preparing a
    release.
 
@@ -90,9 +88,9 @@ through its own PR, and the tag is created afterwards on the squash commit.
    deletion. Check `git diff --cached --name-status` and
    `git diff --cached --check`.
 7. Commit with subject `chore(release): X.Y.Z`, signing when configured.
-8. Push the branch and open the PR titled `chore(release): X.Y.Z`. Dispatch CI
-   on it after approval, with `all_platforms=true`. Merge only after that run
-   succeeded on the PR's head commit: a pushed tag can no longer be moved.
+8. Push the branch and open the PR titled `chore(release): X.Y.Z`, which starts
+   CI. Merge only after that run succeeded on the PR's head commit: a pushed tag
+   can no longer be moved.
 9. Check that the repository is public (`gh repo view --json visibility`): see
    [the settings](#github-repository-settings). Update `main`
    (`git switch main && git pull --ff-only`) and create a signed annotated tag
@@ -132,10 +130,8 @@ Recommended repository rulesets matching the `pytgaen` standard:
   `Test (ubuntu-latest)`, `Test (macos-latest)`, `Test (windows-latest)`,
   `Minimum Rust`, `Advisories, licenses and sources`, `Documentation`,
   `Build x86_64-unknown-linux-musl`, `Build aarch64-unknown-linux-musl`,
-  `Build aarch64-apple-darwin`, and `Build x86_64-pc-windows-msvc`. Dispatched
-  runs never satisfy a pull request's required checks: while CI is manual, the
-  maintainer merges through the bypass, after checking that CI succeeded on the
-  head commit.
+  `Build aarch64-apple-darwin`, and `Build x86_64-pc-windows-msvc`. The run of
+  the pull request satisfies them; a dispatched run never does.
 - **`release-tags-create` ruleset**: only a repository admin can create `v*`
   tags.
 - **`release-tags-immutable` ruleset**: nobody can move or delete a `v*` tag.

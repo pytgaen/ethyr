@@ -1,7 +1,7 @@
 name: Documentation
 
-# Manual only while the repository is private: GitHub Pages is not enabled, and
-# every run costs Actions minutes.
+# Manual only: the maintainer chooses when the site is published. CI builds the
+# documentation of every pull request.
 on:
   workflow_dispatch:
     inputs:
