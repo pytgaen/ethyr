@@ -63,6 +63,7 @@ pub enum ActionId {
     HostSessions,
     ToggleInspector,
     HostSearch,
+    HostManage,
     HostAdd,
     HostEdit,
     HostEditRawConfig,
@@ -172,6 +173,7 @@ impl ActionId {
             Self::HostSessions => "sessions",
             Self::ToggleInspector => "inspector",
             Self::HostSearch => "search",
+            Self::HostManage => "manage",
             Self::HostAdd => "add",
             Self::HostEdit => "edit",
             Self::HostEditRawConfig => "edit_ssh_config",
@@ -376,6 +378,7 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
             "Show Host Inspector"
         }),
         ActionId::HostSearch
+        | ActionId::HostManage
         | ActionId::HostAdd
         | ActionId::HostEditRawConfig
         | ActionId::HostPingAll
@@ -868,7 +871,7 @@ static ACTIONS: &[ActionSpec] = &[
         keywords: "tmux attach cluster panes session",
         category: "Hosts",
         scope: ActionScope::Hosts,
-        default_key: "A",
+        default_key: "a",
     },
     ActionSpec {
         id: ActionId::HostSessions,
@@ -895,12 +898,20 @@ static ACTIONS: &[ActionSpec] = &[
         default_key: "/",
     },
     ActionSpec {
+        id: ActionId::HostManage,
+        label: "Manage hosts (add, edit, delete)",
+        keywords: "manage hosts ssh config add new edit delete remove",
+        category: "Hosts",
+        scope: ActionScope::Hosts,
+        default_key: "h",
+    },
+    ActionSpec {
         id: ActionId::HostAdd,
         label: "Add new SSH host",
         keywords: "add new host create ssh config",
         category: "Hosts",
         scope: ActionScope::Hosts,
-        default_key: "a",
+        default_key: "",
     },
     ActionSpec {
         id: ActionId::HostEdit,
@@ -916,7 +927,7 @@ static ACTIONS: &[ActionSpec] = &[
         keywords: "ssh config raw file editor",
         category: "Hosts",
         scope: ActionScope::Hosts,
-        default_key: "E",
+        default_key: "",
     },
     ActionSpec {
         id: ActionId::HostDelete,
@@ -924,7 +935,7 @@ static ACTIONS: &[ActionSpec] = &[
         keywords: "delete remove host destructive",
         category: "Hosts",
         scope: ActionScope::Hosts,
-        default_key: "d",
+        default_key: "",
     },
     ActionSpec {
         id: ActionId::HostTelemetry,

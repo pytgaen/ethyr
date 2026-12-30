@@ -64,6 +64,7 @@ impl App {
         match modal {
             Modal::None => {}
             Modal::Palette(mut state) => self.handle_palette_key(&mut state, key),
+            Modal::HostManage(state) => self.handle_host_manage_key(state, key),
             Modal::Settings(mut state) => self.handle_settings_key(&mut state, key),
             Modal::Bookmarks(mut state) => self.handle_bookmarks_key(&mut state, key),
             Modal::BookmarkForm(mut form) => self.handle_bookmark_form_key(&mut form, key),

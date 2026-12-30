@@ -424,7 +424,7 @@ fn check_ssh_inventory(custom_config: Option<&Path>, default_config: &Path) -> D
             feature: "hosts",
             message: "Default SSH config (~/.ssh/config) not found".to_string(),
             hint: Some(
-                "Add a host in the Hosts tab (press 'a') or open a local folder with `ethyr file open .`."
+                "Add a host in the Hosts tab (press 'h', then 'n') or open a local folder with `ethyr file open .`."
                     .to_string(),
             ),
             local_detail: Some(format!("path: {}", default_config.display())),
@@ -449,7 +449,7 @@ fn check_ssh_inventory(custom_config: Option<&Path>, default_config: &Path) -> D
             feature: "hosts",
             message: "Default SSH config (~/.ssh/config) contains 0 host aliases".to_string(),
             hint: Some(
-                "Add a host in the Hosts tab (press 'a') or open a local folder with `ethyr file open .`."
+                "Add a host in the Hosts tab (press 'h', then 'n') or open a local folder with `ethyr file open .`."
                     .to_string(),
             ),
             local_detail: Some(format!("path: {}", default_config.display())),

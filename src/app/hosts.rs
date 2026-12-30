@@ -24,7 +24,50 @@ impl App {
         });
     }
 
-    /// Unified `A` (Attach) behavior matching `ethyr session attach` / `ethyr session cluster`:
+    /// Returns whether `alias` is in the list as it is filtered now.
+    pub(super) fn select_host(&mut self, alias: &str) -> bool {
+        let shown = self.filtered_host_indices();
+        let position = shown.iter().position(|&i| self.hosts[i].alias == alias);
+        self.host_selected = position.unwrap_or(self.host_selected);
+        position.is_some()
+    }
+
+    pub(super) fn handle_host_manage_key(&mut self, mut state: HostManageState, key: KeyEvent) {
+        let choices = HostManageState::CHOICES;
+        let action = match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return,
+            KeyCode::Enter => Some(choices[state.selected].1),
+            KeyCode::Char(c) if key.modifiers.is_empty() => {
+                let found = choices.iter().find(|(letter, _)| *letter == c);
+                found.map(|(_, action)| *action)
+            }
+            _ => None,
+        };
+        let Some(action) = action else {
+            let step = match key.code {
+                KeyCode::Down | KeyCode::Char('j') => 1,
+                KeyCode::Up | KeyCode::Char('k') => choices.len() - 1,
+                _ => 0,
+            };
+            state.selected = (state.selected + step) % choices.len();
+            self.modal = Modal::HostManage(state);
+            return;
+        };
+        if matches!(action, ActionId::HostEdit | ActionId::HostDelete) {
+            let Some(alias) = &state.alias else {
+                self.set_info("No host is selected");
+                self.modal = Modal::HostManage(state);
+                return;
+            };
+            if !self.select_host(alias) {
+                self.set_error(format!("'{alias}' is no longer in the list"));
+                return;
+            }
+        }
+        self.execute_action(action);
+    }
+
+    /// Unified `a` (Attach) behavior matching `ethyr session attach` / `ethyr session cluster`:
     /// - >= 2 marked hosts -> synchronized local tmux cluster on the marked selection
     /// - 1 marked host -> remote tmux attach (`main`) on that marked host
     /// - active tag filter (`g`) with >= 2 visible hosts -> synchronized tmux cluster on that tag

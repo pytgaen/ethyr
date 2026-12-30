@@ -279,7 +279,12 @@ pub(super) fn render_overwrite_guard_modal(frame: &mut Frame, state: &OverwriteG
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-pub(super) fn render_interactive_auth_modal(frame: &mut Frame, state: &InteractiveAuthModalState) {
+/// `jumps`: the unknown key may be the one of the jump host, which `ssh` does not say.
+pub(super) fn render_interactive_auth_modal(
+    frame: &mut Frame,
+    state: &InteractiveAuthModalState,
+    jumps: bool,
+) {
     let pct_x = if frame.area().width < 80 { 92 } else { 72 };
     let area = centered_rect(pct_x, 12, frame.area());
     frame.render_widget(Clear, area);
@@ -298,7 +303,11 @@ pub(super) fn render_interactive_auth_modal(frame: &mut Frame, state: &Interacti
 
     let (problem, detail, remedy, accept) = if state.unknown_key {
         (
-            format!(" '{}' is not in known_hosts yet.", state.target),
+            format!(
+                " '{}'{} is not in known_hosts yet.",
+                state.target,
+                if jumps { " or its jump host" } else { "" }
+            ),
             " Compare its fingerprint with one you got another way before you accept it."
                 .to_string(),
             " OpenSSH shows it and asks, then authenticates if needed.",

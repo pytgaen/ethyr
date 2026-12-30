@@ -209,6 +209,7 @@ pub async fn probe_needs_tailscale_check_mode(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    crate::ssh::questions::refuse(&mut cmd);
 
     let Ok(mut child) = cmd.spawn() else {
         return false;

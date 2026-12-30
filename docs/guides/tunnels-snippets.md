@@ -16,7 +16,7 @@ ethyr asks for confirmation before stopping active tunnels.
 
 ## Remote tmux & Multi-host Clusters
 
-From `[1] Hosts` (`A` / `S`) or the CLI:
+From `[1] Hosts` (`a` / `S`) or the CLI:
 
 ```sh
 # Attach or create a remote tmux session (applies `# dir:` on creation)
@@ -42,7 +42,8 @@ Host snippets and file actions share one catalog at
 - **File snippets (`!` in `[2] Files`):** scoped to `File` or `Any`, with
   optional extension filters, built-in archive/SHA-256/TLS presets, ad-hoc
   `!cmd` execution, and single-pass shell-quoted placeholders (`{path}`,
-  `{name}`, `{stem}`, `{dir}`, `{other_dir}`, `{files}`).
+  `{name}`, `{stem}`, `{dir}`, `{other_dir}`, `{files}`). An action cannot ask
+  for a password: one that does, such as `sudo`, is ended after 60 seconds.
 
 ### Parallel CLI execution
 

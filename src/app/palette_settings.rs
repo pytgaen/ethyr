@@ -160,6 +160,12 @@ impl App {
                 self.active_tab = ActiveTab::Hosts;
                 self.search_active = true;
             }
+            ActionId::HostManage => {
+                self.modal = Modal::HostManage(HostManageState {
+                    alias: self.selected_host().map(|host| host.alias.clone()),
+                    selected: 0,
+                });
+            }
             ActionId::HostAdd => {
                 self.modal = Modal::HostForm(HostFormState::new_host());
             }
@@ -264,13 +270,7 @@ impl App {
                 if let Some(host) = self.selected_host().cloned() {
                     let alias = host.alias.clone();
                     let pinned = self.local_state.toggle_pin(&alias);
-                    if let Some(new_pos) = self
-                        .filtered_host_indices()
-                        .iter()
-                        .position(|&idx| self.hosts.get(idx).is_some_and(|h| h.alias == alias))
-                    {
-                        self.host_selected = new_pos;
-                    }
+                    self.select_host(&alias);
                     let verb = if pinned { "Pinned" } else { "Unpinned" };
                     self.set_info(format!("{verb} '{alias}'"));
                 }

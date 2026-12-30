@@ -20,23 +20,30 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::Notify;
+use tokio::time::MissedTickBehavior;
 
 use crate::app::{App, PendingSuspend};
 use crate::config::writer;
 use crate::sftp::editor as sftp_editor;
-use crate::ssh::{control_master, keys, route, session, tmux};
+use crate::ssh::{control_master, keys, questions, route, session, tmux};
 use crate::ui;
 
 /// Run the interactive TUI lifecycle, tear down background work cleanly on exit,
 /// and hand off to any requested foreground SSH/tmux session via `exec(2)`.
 pub async fn run_tui(mut app: App, print_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    questions::refuse_from_now_on();
     restore_terminal_on_panic();
     stop_on_signals()?;
     let (mut terminal, keyboard_enhanced) =
         setup_terminal().inspect_err(|_| leave_tui(&mut io::stdout()))?;
     app.keyboard_enhanced = keyboard_enhanced;
     let run_result = run_event_loop(&mut terminal, &mut app).await;
-    leave_tui(terminal.backend_mut());
+    if run_result.is_ok() && STOP_SIGNAL.load(Ordering::Relaxed) == 0 {
+        hand_over_terminal(terminal.backend_mut());
+    } else {
+        // Perhaps a closed terminal, which must not be read.
+        leave_tui(terminal.backend_mut());
+    }
     // Dropped, it would show the cursor again and, on a closed terminal, panic on the way to say
     // that it cannot: nothing below would run.
     std::mem::forget(terminal);
@@ -173,6 +180,10 @@ impl ForegroundSession {
 }
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+/// Whether the terminal sends keys in the enhanced form now.
+static KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
+/// Whether the terminal answers questions about itself.
+static TERMINAL_ANSWERS: AtomicBool = AtomicBool::new(false);
 /// Whether the terminal shows the TUI, not the shell or a program started from ethyr.
 static IN_TUI: AtomicBool = AtomicBool::new(false);
 /// The signal that asked ethyr to stop, 0 before that.
@@ -189,7 +200,9 @@ fn keyboard_enhancement_flags() -> KeyboardEnhancementFlags {
 fn setup_terminal() -> anyhow::Result<(Terminal<CrosstermBackend<io::Stdout>>, bool)> {
     IN_TUI.store(true, Ordering::Relaxed);
     enable_raw_mode()?;
-    let enhanced = supports_keyboard_enhancement().unwrap_or(false);
+    let answer = supports_keyboard_enhancement();
+    TERMINAL_ANSWERS.store(answer.is_ok(), Ordering::Relaxed);
+    let enhanced = answer.unwrap_or(false);
     KEYBOARD_ENHANCED.store(enhanced, Ordering::Relaxed);
     let mut stdout = io::stdout();
     execute!(
@@ -200,17 +213,77 @@ fn setup_terminal() -> anyhow::Result<(Terminal<CrosstermBackend<io::Stdout>>, b
         Clear(ClearType::All),
         MoveTo(0, 0)
     )?;
-    if enhanced {
-        let _ = execute!(
-            stdout,
-            PushKeyboardEnhancementFlags(keyboard_enhancement_flags()),
-            EnableFocusChange
-        );
-    }
+    push_keyboard(&mut stdout);
     stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
     let terminal = Terminal::new(backend)?;
     Ok((terminal, enhanced))
+}
+
+fn push_keyboard(out: &mut impl Write) {
+    if KEYBOARD_ENHANCED.load(Ordering::Relaxed) {
+        KEYBOARD_PUSHED.store(true, Ordering::Relaxed);
+        let _ = execute!(
+            out,
+            PushKeyboardEnhancementFlags(keyboard_enhancement_flags()),
+            EnableFocusChange
+        );
+    }
+}
+
+/// Make the terminal send plain text only: no enhanced keys, mouse, focus or paste marks.
+fn restore_input(out: &mut impl Write) {
+    // Once: the terminal keeps a stack, and what is under belongs to the shell.
+    if KEYBOARD_PUSHED.swap(false, Ordering::Relaxed) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags, DisableFocusChange);
+    }
+    // One by one: `execute!` stops at the first command that fails.
+    let _ = execute!(out, DisableMouseCapture);
+    let _ = execute!(out, DisableBracketedPaste);
+}
+
+/// [`leave_tui`] for a program, or the shell, that reads the keyboard next. What was typed until
+/// now was meant for ethyr: `ssh` would send it to the server.
+fn hand_over_terminal(out: &mut impl Write) {
+    restore_input(out);
+    forget_typed();
+    leave_tui(out);
+}
+
+/// Drop what was typed until now. Needs raw mode.
+fn forget_typed() {
+    if TERMINAL_ANSWERS.load(Ordering::Relaxed) {
+        // The answer comes after all that was sent before, such as the release of the key that
+        // opens a session, still in the previous mode of the terminal.
+        let _ = supports_keyboard_enhancement();
+    }
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        let _ = event::read();
+    }
+}
+
+/// Plain colours, a visible cursor, plain arrow keys, and no mouse, focus or paste marks.
+#[cfg(unix)]
+const PLAIN_TERMINAL: &str = "\x1b[0m\x1b[?25h\x1b[?1l\x1b>\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?2004l";
+
+/// Only for terminals that know the enhanced keyboard. Sets the mode instead of popping it: how many
+/// were pushed is unknown.
+const PLAIN_KEYBOARD: &str = "\x1b[=0u";
+
+/// Undo what a program left on, such as the remote editor of a session that was cut, and drop what
+/// was typed for it. Otherwise even Enter and Ctrl+C may come as escape codes, in ethyr and in the
+/// shell after it. Leaves the terminal in raw mode.
+fn take_back_terminal(out: &mut impl Write) -> io::Result<()> {
+    // On Windows, the console has the modes, and ethyr sets them again.
+    #[cfg(unix)]
+    out.write_all(PLAIN_TERMINAL.as_bytes())?;
+    if KEYBOARD_ENHANCED.load(Ordering::Relaxed) {
+        out.write_all(PLAIN_KEYBOARD.as_bytes())?;
+    }
+    out.flush()?;
+    enable_raw_mode()?;
+    forget_typed();
+    Ok(())
 }
 
 /// Give the terminal back as it was found. Does nothing when the TUI is not on it.
@@ -218,14 +291,9 @@ fn leave_tui(out: &mut impl Write) {
     if !IN_TUI.swap(false, Ordering::Relaxed) {
         return;
     }
-    if KEYBOARD_ENHANCED.load(Ordering::Relaxed) {
-        let _ = execute!(out, PopKeyboardEnhancementFlags, DisableFocusChange);
-    }
     // Before raw mode: on Windows, this puts back the input mode it found, which was raw.
-    let _ = execute!(out, DisableMouseCapture);
+    restore_input(out);
     let _ = disable_raw_mode();
-    // One by one: `execute!` stops at the first command that fails.
-    let _ = execute!(out, DisableBracketedPaste);
     let _ = execute!(out, LeaveAlternateScreen);
     let _ = execute!(out, Show);
     let _ = out.flush();
@@ -293,7 +361,9 @@ async fn run_event_loop(
     app: &mut App,
 ) -> anyhow::Result<Option<ForegroundSession>> {
     survive_keyboard_signals()?;
-    let tick_rate = Duration::from_millis(250);
+    // Not a `sleep` in the loop: each reading of the keyboard, every 100 ms, would start it again.
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut dirty = true;
     // Reuse at most one blocking stdin reader task at a time and always join it before
     // suspending or exiting so child processes (`ssh`, `$EDITOR`, `tmux`) get exclusive tty access.
@@ -345,6 +415,20 @@ async fn run_event_loop(
             if let Some(handle) = reading.take() {
                 let _ = handle.await;
             }
+            typed.clear();
+            let destination = match &suspend {
+                PendingSuspend::Ssh { alias, .. }
+                | PendingSuspend::RemoteTmuxAttach { alias, .. } => Some(format!("'{alias}'")),
+                PendingSuspend::TmuxCluster { targets, .. } => {
+                    Some(format!("{} hosts", targets.len()))
+                }
+                _ => None,
+            };
+            if let Some(destination) = destination {
+                // Finding the route and asking Tailscale can take a few seconds.
+                app.set_info(format!("Connecting to {destination}…"));
+                terminal.draw(|frame| ui::render(frame, app))?;
+            }
             let opened = match suspend {
                 PendingSuspend::Ssh {
                     alias,
@@ -364,6 +448,8 @@ async fn run_event_loop(
                         )
                         .await
                     {
+                        // Meant for the session, not for the window that opens instead.
+                        forget_typed();
                         app.start_tailscale_auth(
                             alias.clone(),
                             final_target.clone(),
@@ -403,6 +489,8 @@ async fn run_event_loop(
                         )
                         .await
                     {
+                        // Meant for the session, not for the window that opens instead.
+                        forget_typed();
                         app.start_tailscale_auth(
                             alias.clone(),
                             final_target.clone(),
@@ -473,7 +561,7 @@ async fn run_event_loop(
                     dirty = true;
                 }
             }
-            _ = tokio::time::sleep(tick_rate), if needs_tick => {
+            _ = tick.tick(), if needs_tick => {
                 if app.on_tick() {
                     dirty = true;
                 }
@@ -505,7 +593,7 @@ fn run_session_and_return(
 ) -> anyhow::Result<()> {
     let label = opened.label();
     app.clear_modifier_state();
-    leave_tui(terminal.backend_mut());
+    hand_over_terminal(terminal.backend_mut());
     let outcome = opened.command(app).and_then(|command| {
         command
             .map(|mut cmd| cmd.status().context("Failed to launch the session"))
@@ -514,6 +602,8 @@ fn run_session_and_return(
     if let Ok(Some(status)) = &outcome
         && opened.failed(*status)
     {
+        take_back_terminal(terminal.backend_mut())?;
+        disable_raw_mode()?;
         eprint!("\nethyr: {label} ended with {status} — press Enter to go back ");
         let _ = io::stdin().read_line(&mut String::new());
     }
@@ -540,7 +630,7 @@ async fn handle_suspend(
     suspend: PendingSuspend,
 ) -> anyhow::Result<()> {
     app.clear_modifier_state();
-    leave_tui(terminal.backend_mut());
+    hand_over_terminal(terminal.backend_mut());
 
     match suspend {
         PendingSuspend::Ssh { .. }
@@ -668,12 +758,8 @@ async fn handle_suspend(
 
 fn reenter_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow::Result<()> {
     IN_TUI.store(true, Ordering::Relaxed);
-    enable_raw_mode()?;
-    // Drain any stray escape/key bytes left in stdin after a child process exits
-    while event::poll(Duration::ZERO).unwrap_or(false) {
-        let _ = event::read();
-    }
     let mut stdout = io::stdout();
+    take_back_terminal(&mut stdout)?;
     execute!(
         stdout,
         EnterAlternateScreen,
@@ -682,13 +768,7 @@ fn reenter_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow:
         Clear(ClearType::All),
         MoveTo(0, 0)
     )?;
-    if KEYBOARD_ENHANCED.load(Ordering::Relaxed) {
-        let _ = execute!(
-            stdout,
-            PushKeyboardEnhancementFlags(keyboard_enhancement_flags()),
-            EnableFocusChange
-        );
-    }
+    push_keyboard(&mut stdout);
     stdout.flush()?;
     // Replace the Terminal instance so Ratatui's diff buffer starts fresh without calling
     // `Terminal::clear()` (which queries cursor position via DSR `\x1b[6n`).
@@ -725,6 +805,8 @@ mod tests {
         assert!(out.is_empty(), "a program started from ethyr has it");
 
         IN_TUI.store(true, Ordering::Relaxed);
+        KEYBOARD_PUSHED.store(true, Ordering::Relaxed);
+        restore_input(&mut out);
         leave_tui(&mut out);
         let sent = String::from_utf8(std::mem::take(&mut out)).unwrap();
         // Alternate screen and bracketed paste off, cursor back, mouse off.
@@ -733,7 +815,30 @@ mod tests {
         for sequence in &sequences[..if cfg!(windows) { 3 } else { 4 }] {
             assert!(sent.contains(sequence), "{sequence:?} in {sent:?}");
         }
+        #[cfg(unix)]
+        {
+            // A second one would undo what the shell asked for. In the alternate screen, which has
+            // its own keyboard mode.
+            let keyboard: Vec<_> = sent.match_indices("\x1b[<1u").collect();
+            assert_eq!(keyboard.len(), 1, "{sent:?}");
+            assert!(
+                keyboard[0].0 < sent.find("\x1b[?1049l").unwrap(),
+                "{sent:?}"
+            );
+        }
         leave_tui(&mut out);
         assert!(out.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_was_cut_leaves_no_mode_behind() {
+        // What a remote editor turns on, and ethyr itself.
+        let left_on = ["1", "1000", "1002", "1003", "1004", "1006", "1015", "2004"];
+        for mode in left_on {
+            assert!(PLAIN_TERMINAL.contains(&format!("\x1b[?{mode}l")), "{mode}");
+        }
+        // Popping would need to know how often the keyboard mode was pushed.
+        assert_eq!(PLAIN_KEYBOARD, "\x1b[=0u");
     }
 }

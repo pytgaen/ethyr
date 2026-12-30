@@ -208,11 +208,8 @@ fn render_host_table(frame: &mut Frame, area: Rect, app: &mut App, beside_inspec
                 Line::raw(""),
                 Line::from(vec![
                     Span::styled("  • Press ", theme::muted_style()),
-                    Span::styled(kb.label_for(ActionId::HostAdd), theme::key_badge_style()),
-                    Span::styled(
-                        " to add your first SSH host to ~/.ssh/config",
-                        theme::muted_style(),
-                    ),
+                    Span::styled(kb.label_for(ActionId::HostManage), theme::key_badge_style()),
+                    Span::styled(", then n, to add your first SSH host", theme::muted_style()),
                 ]),
                 Line::from(vec![
                     Span::styled("  • Press ", theme::muted_style()),
@@ -654,8 +651,8 @@ fn render_host_details(frame: &mut Frame, area: Rect, app: &App) -> (usize, usiz
                 Line::raw(""),
                 Line::from(vec![
                     Span::styled("  Press ", theme::muted_style()),
-                    Span::styled(kb.label_for(ActionId::HostAdd), theme::key_badge_style()),
-                    Span::styled(" to add your first SSH host.", theme::muted_style()),
+                    Span::styled(kb.label_for(ActionId::HostManage), theme::key_badge_style()),
+                    Span::styled(", then n, to add.", theme::muted_style()),
                 ]),
             ]
         } else {

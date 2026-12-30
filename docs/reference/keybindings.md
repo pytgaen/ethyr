@@ -28,15 +28,15 @@ automatically.
 | --- | --- |
 | `Enter` / `s` | Connect via SSH, then come back to ethyr |
 | `f` | Open dual-pane SFTP on selected host |
-| `A` / `S` | Attach or pick remote `tmux` session |
+| `a` / `S` | Attach or pick remote `tmux` session |
 | `/` | Filter (`tag:`, `user:`, `host:`, `ts:on\|off`) |
 | `g` | Filter by tag |
 | `*` | Pin / unpin host |
 | `Space` | Mark host for batch snippet runs |
 | `p` / `P` | Ping selected / ping all hosts |
 | `i` | Fetch live host telemetry |
-| `a` / `e` (`F4`) / `d` | Add / edit / delete host in `~/.ssh/config` |
-| `E` | Edit raw `~/.ssh/config` |
+| `e` (`F4`) | Edit the selected host in `~/.ssh/config` |
+| `h` | Manage hosts: `n` new, `e` edit, `d` delete, `o` open `~/.ssh/config` itself |
 | `c` | Copy SSH public key (`ssh-copy-id`) |
 | `L` / `R` | Cycle global / per-host route policy |
 | `o` / `O` / `I` (`F6`) | Sort / group / fold Inspector |
@@ -77,7 +77,8 @@ the bottom, as many as fit. `?` lists all of them, or `F1` where you type text.
 ## Actions without a default key
 
 Some actions are only in the Command Palette (`Ctrl+P`), and you can give them a
-key. In Hosts: hide or show Git forges, run snippets, host key policy, Tailscale
+key. In Hosts: add or delete a host and open `~/.ssh/config` (also behind `h`),
+hide or show Git forges, run snippets, host key policy, Tailscale
 re-authentication. In Files: select or clear all, size of the selected directory,
 stop trusting a Git repository.
 

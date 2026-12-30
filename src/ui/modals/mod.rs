@@ -15,19 +15,21 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 
+use crate::actions::ActionId;
 use crate::app::{
     ActionOutputState, App, Button, ConfirmGuard, CopyKeyModalState, CopyOptionsState,
     FileActionPickerState, FilePreviewState, FindModalState, HostFormState, HostKeyDiagModalState,
-    InputAction, InputModalState, InteractiveAuthModalState, Modal, ModalListRect,
+    HostManageState, InputAction, InputModalState, InteractiveAuthModalState, Modal, ModalListRect,
     OverwriteGuardState, PaneHostPickerState, RemoteTmuxModalState, SftpPane, SnippetFormState,
     StagingModalState, TailscaleAuthModalState, TailscaleAuthStatus, TunnelFormState,
 };
+use crate::config::SshHost;
 use crate::sftp::diff::{DiffRow, FileDiffState, SideKind};
 use crate::sftp::format_size;
 use crate::sftp::sync::{RsyncJob, SyncDirection};
 use crate::ssh::snippets::{SnippetExecStatus, SnippetKind, expand_file_command};
 use crate::ui::editor_view::highlight_line_spans;
-use crate::ui::text::{truncate_end, truncate_middle, width, wrapped_rows};
+use crate::ui::text::{from_home, truncate_end, truncate_middle, width, wrapped_rows};
 use crate::ui::{bookmarks, help, history, palette, settings, sync, theme, window_keys};
 
 pub fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
@@ -128,7 +130,11 @@ pub fn render_modal(
             Vec::new()
         }
         Modal::InteractiveAuthRetry(state) => {
-            render_interactive_auth_modal(frame, state);
+            let jumps = app
+                .hosts
+                .iter()
+                .any(|host| host.alias == state.alias && host.proxy_jump.is_some());
+            render_interactive_auth_modal(frame, state, jumps);
             Vec::new()
         }
         Modal::TailscaleAuth(state) => {
@@ -194,6 +200,7 @@ pub fn render_modal(
             Vec::new()
         }
         Modal::MiniEditor(_) => Vec::new(),
+        Modal::HostManage(state) => render_host_manage_modal(frame, app, state),
         Modal::RemoteTmux(state) => {
             render_remote_tmux_modal(frame, state);
             Vec::new()
