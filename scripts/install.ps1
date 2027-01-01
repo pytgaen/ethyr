@@ -161,6 +161,11 @@ function Install-Ethyr {
         Write-Host 'To type `ety` instead of `ethyr`, and complete hosts with Tab, add this line'
         Write-Host 'at the end of your PowerShell profile (notepad $PROFILE):'
         Write-Host '  ethyr setup shell powershell | Out-String | Invoke-Expression'
+        if ((Get-ExecutionPolicy -Scope CurrentUser) -eq 'Undefined' -and
+            (Get-ExecutionPolicy -Scope LocalMachine) -in 'Undefined', 'Restricted') {
+            Write-Host 'Windows PowerShell only reads a profile once scripts are allowed:'
+            Write-Host '  Set-ExecutionPolicy -Scope CurrentUser RemoteSigned'
+        }
     } finally {
         Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
     }

@@ -172,6 +172,7 @@ pub struct SftpConnectPayload {
     pub client: RemoteSftpClient,
     pub start_dir: String,
     pub entries: Vec<FileEntry>,
+    pub hidden: Vec<FileEntry>,
     pub preselect_name: Option<String>,
     pub warning: Option<String>,
 }
@@ -233,11 +234,12 @@ pub enum AppEvent {
         pane: SftpPane,
         path: String,
         entries: Vec<FileEntry>,
+        hidden: Vec<FileEntry>,
     },
     RemoteDirLoaded {
         pane: SftpPane,
         path: String,
-        result: Result<Vec<FileEntry>, String>,
+        result: Result<(Vec<FileEntry>, Vec<FileEntry>), String>,
     },
     RemoteBookmarkJumpFailed {
         pane: SftpPane,
@@ -268,12 +270,15 @@ pub enum AppEvent {
     },
     RemoteOpFinished {
         pane: SftpPane,
+        /// Paths created, renamed or removed.
+        changed: Vec<String>,
         result: Result<String, String>,
     },
     RemoteEditReady {
         result: Result<RemoteEditTemp, String>,
     },
     RemoteEditUploaded {
+        path: String,
         result: Result<String, String>,
     },
     RemoteMiniEditorReady {
@@ -297,18 +302,24 @@ pub enum AppEvent {
     },
     DirSizeComputed {
         pane: SftpPane,
+        generation: u64,
         path: String,
         size: Option<u64>,
+        subdirs: Vec<(String, u64)>,
     },
+    /// End of a measurement on a host: each size came with its own [`Self::DirSizeComputed`].
     DirSizeBatchFinished {
         pane: SftpPane,
-        paths: Vec<String>,
-        result: Result<Vec<(String, u64)>, String>,
+        generation: u64,
+        quiet: bool,
+        /// How many directories were measured.
+        result: Result<usize, String>,
     },
     FileDiffLoaded {
         result: Result<FileDiffState, String>,
     },
     LocalDeleteFinished {
+        paths: Vec<String>,
         count: usize,
         errors: Vec<String>,
     },

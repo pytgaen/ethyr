@@ -791,7 +791,17 @@ if (-not $__ety -or "$($__ety.Definition)" -match 'ethyr') {
     function ety {
         # PowerShell drops the `--` of `ety run HOST -- COMMAND`: put it back.
         $words = $args
-        $line = $MyInvocation.Line.Substring($MyInvocation.OffsetInLine - 1)
+        $line = $MyInvocation.Line.Substring($MyInvocation.OffsetInLine - 1).TrimEnd()
+        # Only the whole script has the next lines of a command that goes on after a backtick.
+        $caller = @(Get-PSCallStack)[1]
+        if ($caller -and $caller.Position) {
+            $script = "$($caller.Position.StartScriptPosition.GetFullScript())"
+            $rest = @($script -split '\r?\n', $MyInvocation.ScriptLineNumber)[-1]
+            if ($rest.Length -ge $MyInvocation.OffsetInLine) {
+                $rest = $rest.Substring($MyInvocation.OffsetInLine - 1)
+                if ($rest.StartsWith($line, [System.StringComparison]::Ordinal)) { $line = $rest }
+            }
+        }
         $ast = [System.Management.Automation.Language.Parser]::ParseInput($line, [ref]$null, [ref]$null)
         $call = $ast.Find({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true)
         $typed = @($call.CommandElements | ForEach-Object { $_.Extent.Text })
@@ -804,7 +814,7 @@ if (-not $__ety -or "$($__ety.Definition)" -match 'ethyr') {
         $tmp = [System.IO.Path]::GetTempFileName()
         try {
             & ethyr --print-dir $tmp @words
-            $dir = "$(Get-Content -LiteralPath $tmp -Raw -ErrorAction SilentlyContinue)".Trim()
+            $dir = "$(Get-Content -LiteralPath $tmp -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)".Trim()
             if ($dir -and (Test-Path -LiteralPath $dir -PathType Container)) {
                 Set-Location -LiteralPath $dir
             }

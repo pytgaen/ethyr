@@ -72,8 +72,10 @@ connections, so each of these commands opens its own.
 - **Recursive find (`f`):** search by filename glob and/or
   content grep locally or over SSH; results populate the active pane (`Enter`
   jumps to parent directory, `Esc` goes back to the directory).
-- **Disk usage (`w`):** measures the folders in the background (`du`, cancellable
-  with `Ctrl+X`), adds proportional bars and puts the largest first.
+- **Disk usage (`w`):** measures the space that folders take on the disk, like
+  `du`, in the background (`Ctrl+X` stops it), adds proportional bars and puts
+  the largest first. Hidden files that are not shown are added up in a
+  `[hidden]` line; `≥` marks a total where some folders are not counted.
 
 ## Transfers & Rsync sync / watch
 

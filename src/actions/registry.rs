@@ -487,19 +487,19 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
             }
         }
         ActionId::FilesPreview => match active_entry {
-            Some(e) if !e.is_dir => {
+            Some(e) if !e.is_dir && !e.is_special() => {
                 ActionAvailability::available_with(format!("Preview {}", e.name))
             }
             _ => ActionAvailability::unavailable("Select a file in Files tab"),
         },
         ActionId::FilesMiniEdit => match active_entry {
-            Some(e) if !e.is_dir => {
+            Some(e) if !e.is_dir && !e.is_special() => {
                 ActionAvailability::available_with(format!("Edit {} (built-in editor)", e.name))
             }
             _ => ActionAvailability::unavailable("Select a file in Files tab"),
         },
         ActionId::FilesExternalEdit => match active_entry {
-            Some(e) if !e.is_dir => {
+            Some(e) if !e.is_dir && !e.is_special() => {
                 ActionAvailability::available_with(format!("Edit {} ($EDITOR)", e.name))
             }
             _ => ActionAvailability::unavailable("Select a file in Files tab"),
@@ -507,7 +507,7 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
         ActionId::FilesTransfer | ActionId::FilesTransferOptions | ActionId::FilesMove => {
             if remote_alias.is_none() && !app.sftp.is_local_dual_pane() {
                 ActionAvailability::unavailable("Connect SFTP or open local dual-pane ('p') first")
-            } else if active_entry.is_some_and(|e| !e.is_parent) {
+            } else if active_entry.is_some_and(|e| !e.is_special()) {
                 let is_move = spec.id == ActionId::FilesMove;
                 let suffix = if spec.id == ActionId::FilesTransferOptions {
                     " (options…)"
@@ -569,7 +569,7 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
         ActionId::FilesCancelOp => {
             if app.sftp.transfer_cancel.is_some()
                 || app.sftp.find_cancel.is_some()
-                || app.sftp.dir_size_cancel.is_some()
+                || app.sftp.has_active_dir_size()
                 || app.sync.is_some()
             {
                 ActionAvailability::available()
@@ -588,7 +588,7 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
             }
         }
         ActionId::FilesRename | ActionId::FilesChmod => match active_entry {
-            Some(e) if !e.is_parent => {
+            Some(e) if !e.is_special() => {
                 let verb = if spec.id == ActionId::FilesRename {
                     "Rename"
                 } else {
@@ -648,7 +648,7 @@ pub fn evaluate_availability(spec: &ActionSpec, app: &App) -> ActionAvailability
                 ActionAvailability::available()
             } else if let Some(entry) = active_entry
                 && !entry.is_dir
-                && !entry.is_parent
+                && !entry.is_special()
                 && app
                     .active_git_radar()
                     .and_then(|r| r.rel_path_for(&entry.path))

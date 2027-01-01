@@ -26,6 +26,29 @@ pub fn ethyr_config_dir() -> PathBuf {
     DIR.with(|dir| dir.path().join("ethyr"))
 }
 
+/// The real path of `path`, as [`fs::canonicalize`] gives it, without the `\\\\?\\` that Windows
+/// puts before it: shells and other programs do not accept it.
+pub fn real_path(path: &Path) -> io::Result<PathBuf> {
+    let real = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(short) = real.to_str().and_then(without_verbatim_prefix)
+        // Some paths, such as the longest ones, only work with it.
+        && fs::canonicalize(&short).is_ok_and(|again| again == real)
+    {
+        return Ok(short);
+    }
+    Ok(real)
+}
+
+#[cfg(any(windows, test))]
+fn without_verbatim_prefix(path: &str) -> Option<PathBuf> {
+    let path = path.strip_prefix(r"\\?\")?;
+    if let Some(share) = path.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{share}").into());
+    }
+    (path.as_bytes().get(1) == Some(&b':')).then(|| path.into())
+}
+
 /// Permissions of a file written by [`atomic_write`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteMode {
@@ -225,6 +248,16 @@ mod tests {
         assert!(fs::symlink_metadata(&middle).unwrap().is_symlink());
         assert_eq!(fs::read(&real).unwrap(), b"new");
         assert_eq!(mode_of(&real), 0o600);
+    }
+
+    #[test]
+    fn windows_paths_lose_the_prefix_that_shells_refuse() {
+        let short = |path| without_verbatim_prefix(path).map(|p| p.display().to_string());
+        assert_eq!(short(r"\\?\C:\Users").as_deref(), Some(r"C:\Users"));
+        assert_eq!(short(r"\\?\UNC\nas\x").as_deref(), Some(r"\\nas\x"));
+        for path in [r"C:\Users", r"\\nas\x", r"\\?\Volume{1}\x"] {
+            assert_eq!(short(path), None, "{path}");
+        }
     }
 
     #[test]

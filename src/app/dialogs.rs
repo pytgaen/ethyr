@@ -226,6 +226,10 @@ impl App {
             },
             DeleteAction::LocalEntries { entries } => {
                 let count = entries.len();
+                let deleted: Vec<String> = entries
+                    .iter()
+                    .map(|(path, ..)| path.to_string_lossy().into_owned())
+                    .collect();
                 self.sftp.local_marked.clear();
                 if self.sftp.is_local_dual_pane() {
                     self.sftp.remote_marked.clear();
@@ -233,6 +237,7 @@ impl App {
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
                     let tx = self.event_tx.clone();
                     self.sftp.busy_label = Some(format!("Deleting {count} local item(s)..."));
+                    let paths = deleted;
                     rt.spawn(async move {
                         let errors = tokio::task::spawn_blocking(move || {
                             let mut errors = Vec::new();
@@ -245,7 +250,11 @@ impl App {
                         })
                         .await
                         .unwrap_or_else(|e| vec![format!("Delete worker failed: {e}")]);
-                        let _ = tx.send(AppEvent::LocalDeleteFinished { count, errors });
+                        let _ = tx.send(AppEvent::LocalDeleteFinished {
+                            paths,
+                            count,
+                            errors,
+                        });
                     });
                 } else {
                     let mut errors = Vec::new();
@@ -254,6 +263,7 @@ impl App {
                             errors.push(format!("{name}: {err}"));
                         }
                     }
+                    self.sftp.forget_local_dir_sizes(&deleted);
                     let _ = self.sftp.refresh_all_local();
                     if errors.is_empty() {
                         self.set_success(format!("Deleted {count} local item(s)"));
@@ -286,14 +296,18 @@ impl App {
                 self.sftp.busy_label = Some(format!("Deleting {count} remote item(s)..."));
                 tokio::spawn(async move {
                     let result = async {
-                        for (path, _name) in entries {
-                            client.remove(&path).await?;
+                        for (path, _name) in &entries {
+                            client.remove(path).await?;
                         }
                         Ok::<String, anyhow::Error>(format!("Deleted {count} remote item(s)"))
                     }
                     .await
                     .map_err(|e| e.to_string());
-                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished { pane, result }));
+                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished {
+                        pane,
+                        changed: entries.into_iter().map(|(path, _)| path).collect(),
+                        result,
+                    }));
                 });
             }
             DeleteAction::Tunnel { entry } => {
@@ -380,7 +394,9 @@ impl App {
                     SftpPane::Remote => self.sftp.right_local_dir.clone(),
                 };
                 match local::mkdir(&base_dir, &value) {
-                    Ok(_) => {
+                    Ok(path) => {
+                        self.sftp
+                            .forget_local_dir_sizes(&[path.to_string_lossy().into_owned()]);
                         let _ = self.sftp.refresh_all_local();
                         self.set_success(format!("Created local directory '{value}'"));
                     }
@@ -401,7 +417,11 @@ impl App {
                         .await
                         .map(|()| format!("Created remote directory '{value}'"))
                         .map_err(|e| e.to_string());
-                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished { pane, result }));
+                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished {
+                        pane,
+                        changed: vec![target],
+                        result,
+                    }));
                 });
             }
             InputAction::NewFileLocal(pane) => {
@@ -410,10 +430,12 @@ impl App {
                     SftpPane::Remote => self.sftp.right_local_dir.clone(),
                 };
                 match local::create_file(&base_dir, &value) {
-                    Ok(_) => {
+                    Ok(path) => {
                         if value.starts_with('.') {
                             self.sftp.show_hidden = true;
                         }
+                        self.sftp
+                            .forget_local_dir_sizes(&[path.to_string_lossy().into_owned()]);
                         let _ = self.sftp.refresh_all_local();
                         match pane {
                             SftpPane::Local => {
@@ -470,11 +492,17 @@ impl App {
                         .await
                         .map(|()| format!("Created remote file '{value}' (press 'e' to edit)"))
                         .map_err(|e| e.to_string());
-                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished { pane, result }));
+                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished {
+                        pane,
+                        changed: vec![remote_path],
+                        result,
+                    }));
                 });
             }
             InputAction::RenameLocal { old_path } => match local::rename(&old_path, &value) {
-                Ok(_) => {
+                Ok(new_path) => {
+                    let changed = [old_path, new_path].map(|p| p.to_string_lossy().into_owned());
+                    self.sftp.forget_local_dir_sizes(&changed);
                     let _ = self.sftp.refresh_all_local();
                     self.set_success(format!("Renamed to '{value}'"));
                 }
@@ -506,7 +534,11 @@ impl App {
                         .await
                         .map(|()| format!("Renamed remote entry to '{new_name}'"))
                         .map_err(|e| e.to_string());
-                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished { pane, result }));
+                    let _ = tx.send(client.tag(AppEvent::RemoteOpFinished {
+                        pane,
+                        changed: vec![old_path, new_path],
+                        result,
+                    }));
                 });
             }
             InputAction::GoToLocalPath(pane) => {
@@ -537,6 +569,7 @@ impl App {
                         if let Err(err) = res {
                             self.set_error(err.to_string());
                         } else {
+                            self.ensure_whale_sizes_current();
                             self.set_info(format!("Local dir: {}", dir.display()));
                         }
                     }
@@ -557,7 +590,7 @@ impl App {
                     match client.resolve_dir(&current_dir, &value).await {
                         Ok(resolved) => {
                             let result = client
-                                .list_dir(&resolved, show_hidden, sort)
+                                .list_dir_split(&resolved, show_hidden, sort)
                                 .await
                                 .map_err(|e| e.to_string());
                             let _ = tx.send(client.tag(AppEvent::RemoteDirLoaded {
@@ -600,7 +633,11 @@ impl App {
                             .await
                             .map(|()| format!("chmod {:04o} on remote '{name}'", mode))
                             .map_err(|e| e.to_string());
-                        let _ = tx.send(client.tag(AppEvent::RemoteOpFinished { pane, result }));
+                        let _ = tx.send(client.tag(AppEvent::RemoteOpFinished {
+                            pane,
+                            changed: vec![path],
+                            result,
+                        }));
                     });
                 }
                 Err(err) => self.set_error(err),

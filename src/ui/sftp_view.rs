@@ -12,8 +12,7 @@ use crate::git::{GitFileBadge, GitRadar};
 use crate::sftp::sync::{DiffStatus, PaneDiffSummary};
 use crate::sftp::sync_run::SyncState;
 use crate::sftp::{
-    FileEntry, FileTotal, TransferOp, TransferProgress, TransferSize, effective_entry_size,
-    format_size,
+    FileEntry, FileTotal, TransferOp, TransferProgress, TransferSize, entry_disk_usage, format_size,
 };
 use crate::ui::text::{column_widths, from_home, truncate_middle, width};
 use crate::ui::{one_line_bar, theme};
@@ -108,28 +107,22 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             chunks[1].width / 2
         };
-        let local_whale_badge = if app.sftp.whale_mode {
-            let total: u64 = app
-                .sftp
-                .local_entries
-                .iter()
-                .map(|e| effective_entry_size(e, &app.sftp.local_dir_sizes))
-                .sum();
-            format!(" [USAGE • {}]", format_size(total))
-        } else {
-            String::new()
-        };
-        let remote_whale_badge = if app.sftp.whale_mode {
-            let total: u64 = app
-                .sftp
-                .remote_entries
-                .iter()
-                .map(|e| effective_entry_size(e, &app.sftp.remote_dir_sizes))
-                .sum();
-            format!(" [USAGE • {}]", format_size(total))
-        } else {
-            String::new()
-        };
+        let local_hidden_state = app.sftp.hidden_pending_and_unmeasured(SftpPane::Local);
+        let remote_hidden_state = app.sftp.hidden_pending_and_unmeasured(SftpPane::Remote);
+        let local_whale_badge = whale_badge(
+            app.sftp.whale_mode,
+            &local_entries,
+            &app.sftp.local_dir_sizes,
+            &app.sftp.local_dir_size_pending,
+            local_hidden_state,
+        );
+        let remote_whale_badge = whale_badge(
+            app.sftp.whale_mode,
+            &remote_entries,
+            &app.sftp.remote_dir_sizes,
+            &app.sftp.remote_dir_size_pending,
+            remote_hidden_state,
+        );
         let local_git_badge = app
             .sftp
             .local_git
@@ -283,7 +276,8 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         &app.sftp.local_marked,
                         &local_staged_paths,
                         &app.sftp.local_dir_sizes,
-                        &app.sftp.dir_size_pending,
+                        &app.sftp.local_dir_size_pending,
+                        local_hidden_state,
                         diff_summary.as_ref().map(|d| &d.local),
                         app.sftp.local_git.as_ref(),
                         app.sftp.whale_mode,
@@ -305,7 +299,8 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                         &app.sftp.remote_marked,
                         &remote_staged_paths,
                         &app.sftp.remote_dir_sizes,
-                        &app.sftp.dir_size_pending,
+                        &app.sftp.remote_dir_size_pending,
+                        remote_hidden_state,
                         diff_summary.as_ref().map(|d| &d.remote),
                         app.sftp.remote_git.as_ref(),
                         app.sftp.whale_mode,
@@ -376,7 +371,8 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 &app.sftp.local_marked,
                 &local_staged_paths,
                 &app.sftp.local_dir_sizes,
-                &app.sftp.dir_size_pending,
+                &app.sftp.local_dir_size_pending,
+                local_hidden_state,
                 diff_summary.as_ref().map(|d| &d.local),
                 app.sftp.local_git.as_ref(),
                 app.sftp.whale_mode,
@@ -394,7 +390,8 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
                 &app.sftp.remote_marked,
                 &remote_staged_paths,
                 &app.sftp.remote_dir_sizes,
-                &app.sftp.dir_size_pending,
+                &app.sftp.remote_dir_size_pending,
+                remote_hidden_state,
                 diff_summary.as_ref().map(|d| &d.remote),
                 app.sftp.remote_git.as_ref(),
                 app.sftp.whale_mode,
@@ -418,17 +415,14 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
         app.ui_rects.sftp_remote = Rect::default();
         app.ui_rects.sftp_remote_offset = 0;
 
-        let whale_badge = if app.sftp.whale_mode {
-            let total: u64 = app
-                .sftp
-                .local_entries
-                .iter()
-                .map(|e| effective_entry_size(e, &app.sftp.local_dir_sizes))
-                .sum();
-            format!(" [USAGE • {}]", format_size(total))
-        } else {
-            String::new()
-        };
+        let local_hidden_state = app.sftp.hidden_pending_and_unmeasured(SftpPane::Local);
+        let whale_badge = whale_badge(
+            app.sftp.whale_mode,
+            &local_entries,
+            &app.sftp.local_dir_sizes,
+            &app.sftp.local_dir_size_pending,
+            local_hidden_state,
+        );
         let local_git_badge = app
             .sftp
             .local_git
@@ -470,7 +464,8 @@ pub fn render_sftp(frame: &mut Frame, area: Rect, app: &mut App) {
             &app.sftp.local_marked,
             &local_staged_paths,
             &app.sftp.local_dir_sizes,
-            &app.sftp.dir_size_pending,
+            &app.sftp.local_dir_size_pending,
+            local_hidden_state,
             None,
             app.sftp.local_git.as_ref(),
             app.sftp.whale_mode,
@@ -633,6 +628,41 @@ fn size_cell(text: &str) -> Cell<'static> {
     Cell::from(Line::from(format!("{text}{gap}")).right_aligned())
 }
 
+/// `partial`: some directories are not counted in `bytes`.
+fn usage_size(bytes: u64, partial: bool) -> String {
+    let size = format_size(bytes);
+    if !partial {
+        return size;
+    }
+    let size = format!("≥{size}");
+    if width(&size) > SIZE_WIDTH as usize {
+        size.replace(' ', "")
+    } else {
+        size
+    }
+}
+
+fn whale_badge(
+    whale_mode: bool,
+    entries: &[&FileEntry],
+    dir_sizes: &HashMap<String, u64>,
+    pending: &HashSet<String>,
+    (hidden_pending, hidden_unmeasured): (bool, bool),
+) -> String {
+    if !whale_mode {
+        return String::new();
+    }
+    let total: u64 = entries.iter().map(|e| entry_disk_usage(e, dir_sizes)).sum();
+    let any_pending = hidden_pending
+        || entries
+            .iter()
+            .any(|e| e.is_dir && !e.is_special() && !e.is_symlink && pending.contains(&e.path));
+    let suffix = if any_pending { "…" } else { "" };
+    let partial = hidden_unmeasured && entries.iter().any(|e| e.is_hidden_summary);
+    let total = usage_size(total, partial && !any_pending);
+    format!(" [USAGE • {total}{suffix}]")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_pane(
     frame: &mut Frame,
@@ -643,6 +673,7 @@ fn render_pane(
     staged: &HashSet<String>,
     dir_sizes: &HashMap<String, u64>,
     dir_size_pending: &HashSet<String>,
+    hidden_state: (bool, bool),
     diff_map: Option<&HashMap<String, DiffStatus>>,
     git: Option<&GitRadar>,
     whale_mode: bool,
@@ -658,15 +689,13 @@ fn render_pane(
         return 0;
     }
 
+    let (hidden_pending, hidden_unmeasured) = hidden_state;
     let show_modified = area.width >= 60;
     let show_whale_bar = whale_mode && area.width >= 48;
     let show_perms = !whale_mode && area.width >= 48;
     let show_size = area.width >= 36;
     let pane_total_bytes: u64 = if show_whale_bar {
-        entries
-            .iter()
-            .map(|e| effective_entry_size(e, dir_sizes))
-            .sum()
+        entries.iter().map(|e| entry_disk_usage(e, dir_sizes)).sum()
     } else {
         0
     };
@@ -713,10 +742,14 @@ fn render_pane(
     let rows: Vec<Row> = entries[offset..end]
         .iter()
         .map(|e| {
-            let is_marked = !e.is_parent && marked.contains(&e.path);
-            let is_staged = !e.is_parent && staged.contains(&e.path);
-            let diff_status = diff_map.and_then(|m| m.get(&e.path).copied());
-            let git_badge = if e.is_parent {
+            let is_marked = !e.is_special() && marked.contains(&e.path);
+            let is_staged = !e.is_special() && staged.contains(&e.path);
+            let diff_status = if e.is_special() {
+                None
+            } else {
+                diff_map.and_then(|m| m.get(&e.path).copied())
+            };
+            let git_badge = if e.is_special() {
                 None
             } else {
                 git.and_then(|g| g.badge_for_path(&e.path))
@@ -767,6 +800,16 @@ fn render_pane(
                     "↩ ..".to_string(),
                     Style::default().fg(theme::accent_yellow()),
                 )
+            } else if e.is_hidden_summary {
+                (
+                    format!(
+                        "▸ {}",
+                        truncate_middle(&e.name, name_width.saturating_sub(2))
+                    ),
+                    Style::default()
+                        .fg(theme::accent_yellow())
+                        .add_modifier(Modifier::BOLD),
+                )
             } else if e.is_dir {
                 (
                     format!(
@@ -810,6 +853,28 @@ fn render_pane(
 
             let (size_str, size_style) = if e.is_parent {
                 ("<DIR>".to_string(), theme::muted_style())
+            } else if e.is_hidden_summary {
+                if hidden_pending {
+                    ("…".to_string(), Style::default().fg(theme::accent_yellow()))
+                } else if e.size == 0 && hidden_unmeasured {
+                    ("—".to_string(), theme::muted_style())
+                } else {
+                    (
+                        usage_size(e.size, hidden_unmeasured),
+                        Style::default().fg(theme::accent_teal()),
+                    )
+                }
+            } else if e.is_symlink {
+                if whale_mode {
+                    (
+                        format_size(entry_disk_usage(e, dir_sizes)),
+                        theme::muted_style(),
+                    )
+                } else if e.is_dir {
+                    ("<DIR>".to_string(), theme::muted_style())
+                } else {
+                    (format_size(e.size), theme::muted_style())
+                }
             } else if e.is_dir {
                 if let Some(&sz) = dir_sizes.get(&e.path) {
                     (format_size(sz), Style::default().fg(theme::accent_teal()))
@@ -818,6 +883,11 @@ fn render_pane(
                 } else {
                     ("<DIR>".to_string(), theme::muted_style())
                 }
+            } else if whale_mode {
+                (
+                    format_size(entry_disk_usage(e, dir_sizes)),
+                    theme::muted_style(),
+                )
             } else {
                 (format_size(e.size), theme::muted_style())
             };
@@ -831,10 +901,19 @@ fn render_pane(
             if show_whale_bar {
                 let usage_cell = if e.is_parent {
                     Cell::from("").style(theme::muted_style())
+                } else if e.is_hidden_summary && hidden_pending {
+                    Cell::from("counting…").style(Style::default().fg(theme::accent_yellow()))
+                } else if e.is_hidden_summary && hidden_unmeasured {
+                    let label = if e.size == 0 { "—" } else { "incomplete" };
+                    Cell::from(label).style(theme::muted_style())
+                } else if e.is_symlink {
+                    Cell::from("symlink").style(theme::muted_style())
                 } else if e.is_dir && dir_size_pending.contains(&e.path) {
                     Cell::from("counting…").style(Style::default().fg(theme::accent_yellow()))
+                } else if e.is_dir && !dir_sizes.contains_key(&e.path) {
+                    Cell::from("—").style(theme::muted_style())
                 } else {
-                    let sz = effective_entry_size(e, dir_sizes);
+                    let sz = entry_disk_usage(e, dir_sizes);
                     let ratio = if pane_total_bytes > 0 {
                         (sz as f64 / pane_total_bytes as f64).clamp(0.0, 1.0)
                     } else {
@@ -989,39 +1068,87 @@ fn render_transfer_bar(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_selected_entry_bar(frame: &mut Frame, area: Rect, app: &App) {
     let local_dual = app.sftp.is_local_dual_pane();
-    let (pane_label, entry) = match app.sftp.active_pane {
-        SftpPane::Local if local_dual => ("Local (L)", app.sftp.selected_local()),
-        SftpPane::Local => ("Local", app.sftp.selected_local()),
-        SftpPane::Remote if local_dual => ("Local (R)", app.sftp.selected_remote()),
-        SftpPane::Remote => ("Remote", app.sftp.selected_remote()),
-    };
+    let (pane_label, entry, dir_sizes, (hidden_pending, hidden_unmeasured)) =
+        match app.sftp.active_pane {
+            SftpPane::Local if local_dual => (
+                "Local (L)",
+                app.sftp.selected_local(),
+                &app.sftp.local_dir_sizes,
+                app.sftp.hidden_pending_and_unmeasured(SftpPane::Local),
+            ),
+            SftpPane::Local => (
+                "Local",
+                app.sftp.selected_local(),
+                &app.sftp.local_dir_sizes,
+                app.sftp.hidden_pending_and_unmeasured(SftpPane::Local),
+            ),
+            SftpPane::Remote if local_dual => (
+                "Local (R)",
+                app.sftp.selected_remote(),
+                &app.sftp.remote_dir_sizes,
+                app.sftp.hidden_pending_and_unmeasured(SftpPane::Remote),
+            ),
+            SftpPane::Remote => (
+                "Remote",
+                app.sftp.selected_remote(),
+                &app.sftp.remote_dir_sizes,
+                app.sftp.hidden_pending_and_unmeasured(SftpPane::Remote),
+            ),
+        };
 
     let line = if let Some(e) = entry {
-        let size = if e.is_dir {
-            "<DIR>".to_string()
+        if e.is_hidden_summary {
+            let size = if hidden_pending {
+                "counting…".to_string()
+            } else {
+                usage_size(e.size, hidden_unmeasured)
+            };
+            let label = format!(" {pane_label}: ");
+            let details = format!("  •  {size}  •  Enter or '.' to show hidden files");
+            Line::from(vec![
+                Span::styled(
+                    label,
+                    Style::default()
+                        .fg(theme::accent_blue())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(e.name.clone(), Style::default().fg(theme::accent_yellow())),
+                Span::styled(details, theme::muted_style()),
+            ])
         } else {
-            format_size(e.size)
-        };
-        let modified = e
-            .modified
-            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_else(|| "—".to_string());
-        let label = format!(" {pane_label}: ");
-        let details = format!("  •  {size}  •  {}  •  {modified}", e.permissions);
-        let room = (area.width as usize).saturating_sub(width(&label) + width(&details));
-        Line::from(vec![
-            Span::styled(
-                label,
-                Style::default()
-                    .fg(theme::accent_blue())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                truncate_middle(&e.path, room.max(12)),
-                Style::default().fg(theme::text_primary()),
-            ),
-            Span::styled(details, theme::muted_style()),
-        ])
+            let size = if e.is_parent {
+                "<DIR>".to_string()
+            } else if e.is_dir && !e.is_symlink {
+                dir_sizes
+                    .get(&e.path)
+                    .map(|&sz| format_size(sz))
+                    .unwrap_or_else(|| "<DIR>".to_string())
+            } else if app.sftp.whale_mode {
+                format_size(entry_disk_usage(e, dir_sizes))
+            } else {
+                format_size(e.size)
+            };
+            let modified = e
+                .modified
+                .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "—".to_string());
+            let label = format!(" {pane_label}: ");
+            let details = format!("  •  {size}  •  {}  •  {modified}", e.permissions);
+            let room = (area.width as usize).saturating_sub(width(&label) + width(&details));
+            Line::from(vec![
+                Span::styled(
+                    label,
+                    Style::default()
+                        .fg(theme::accent_blue())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate_middle(&e.path, room.max(12)),
+                    Style::default().fg(theme::text_primary()),
+                ),
+                Span::styled(details, theme::muted_style()),
+            ])
+        }
     } else {
         Line::from(Span::styled(
             format!(" {pane_label}: (empty)"),

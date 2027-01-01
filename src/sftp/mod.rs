@@ -20,7 +20,11 @@ pub struct FileEntry {
     pub is_dir: bool,
     pub is_symlink: bool,
     pub is_parent: bool,
+    /// Synthetic `[hidden]` rollup row shown in Disk Usage (`w`) mode when dotfiles are hidden.
+    pub is_hidden_summary: bool,
     pub size: u64,
+    /// Actual allocated disk bytes (`st_blocks * 512` on Unix) when known locally.
+    pub disk_usage: Option<u64>,
     pub modified: Option<DateTime<Local>>,
     pub mode: u32,
     pub permissions: String,
@@ -29,6 +33,11 @@ pub struct FileEntry {
 impl FileEntry {
     pub fn octal_mode(&self) -> String {
         format!("{:04o}", self.mode & 0o7777)
+    }
+
+    /// True for synthetic rows (`..` and `[hidden]`) that are not real filesystem entries.
+    pub fn is_special(&self) -> bool {
+        self.is_parent || self.is_hidden_summary
     }
 }
 
@@ -60,10 +69,34 @@ impl SftpSort {
 pub fn effective_entry_size(entry: &FileEntry, dir_sizes: &HashMap<String, u64>) -> u64 {
     if entry.is_parent {
         0
+    } else if entry.is_hidden_summary {
+        entry.size
+    } else if entry.is_symlink && entry.is_dir {
+        0
     } else if entry.is_dir {
         dir_sizes.get(&entry.path).copied().unwrap_or(0)
     } else {
         entry.size
+    }
+}
+
+/// Allocated disk space for an entry in Disk Usage (`w`) mode:
+/// - `..` -> 0
+/// - `[hidden]` summary -> its precomputed rollup bytes
+/// - symlinks (to file or dir) -> own link blocks (typically 0), never their target
+/// - directories -> measured recursive disk usage from `dir_sizes`
+/// - regular files -> `disk_usage` (`st_blocks * 512` locally) or `size` when unavailable
+pub fn entry_disk_usage(entry: &FileEntry, dir_sizes: &HashMap<String, u64>) -> u64 {
+    if entry.is_parent {
+        0
+    } else if entry.is_hidden_summary {
+        entry.size
+    } else if entry.is_symlink {
+        entry.disk_usage.unwrap_or(0)
+    } else if entry.is_dir {
+        dir_sizes.get(&entry.path).copied().unwrap_or(0)
+    } else {
+        entry.disk_usage.unwrap_or(entry.size)
     }
 }
 
@@ -75,10 +108,16 @@ pub fn sort_entries_with_sizes(
     entries: &mut [FileEntry],
     sort: SftpSort,
     dir_sizes: &HashMap<String, u64>,
-    mix_dirs_in_size_sort: bool,
+    whale_mode: bool,
 ) {
-    let use_measured =
-        sort == SftpSort::SizeDesc && (mix_dirs_in_size_sort || !dir_sizes.is_empty());
+    let use_measured = sort == SftpSort::SizeDesc && (whale_mode || !dir_sizes.is_empty());
+    let size_of = |e: &FileEntry| {
+        if whale_mode {
+            entry_disk_usage(e, dir_sizes)
+        } else {
+            effective_entry_size(e, dir_sizes)
+        }
+    };
     entries.sort_by(|a, b| {
         b.is_parent
             .cmp(&a.is_parent)
@@ -86,13 +125,16 @@ pub fn sort_entries_with_sizes(
                 if use_measured {
                     std::cmp::Ordering::Equal
                 } else {
-                    b.is_dir.cmp(&a.is_dir)
+                    b.is_hidden_summary
+                        .cmp(&a.is_hidden_summary)
+                        .then_with(|| b.is_dir.cmp(&a.is_dir))
                 }
             })
             .then_with(|| match sort {
                 SftpSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                SftpSort::SizeDesc => effective_entry_size(b, dir_sizes)
-                    .cmp(&effective_entry_size(a, dir_sizes))
+                SftpSort::SizeDesc => size_of(b)
+                    .cmp(&size_of(a))
+                    .then_with(|| b.is_hidden_summary.cmp(&a.is_hidden_summary))
                     .then_with(|| b.is_dir.cmp(&a.is_dir))
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
                 SftpSort::ModifiedDesc => b
@@ -522,7 +564,9 @@ mod tests {
             is_dir,
             is_symlink: false,
             is_parent,
+            is_hidden_summary: false,
             size,
+            disk_usage: None,
             modified: None,
             mode: 0o644,
             permissions: "-rw-r--r--".into(),
@@ -576,7 +620,9 @@ mod tests {
             is_dir,
             is_symlink: false,
             is_parent: false,
+            is_hidden_summary: false,
             size,
+            disk_usage: None,
             modified: None,
             mode: 0o644,
             permissions: "-rw-r--r--".into(),
