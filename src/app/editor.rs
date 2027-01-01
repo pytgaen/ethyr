@@ -67,7 +67,7 @@ impl App {
             let Some(entry) = entry else {
                 return;
             };
-            if entry.is_dir {
+            if entry.is_dir || entry.is_special() {
                 self.set_info("Cannot open a directory in editor");
                 return;
             }
@@ -81,7 +81,7 @@ impl App {
         let Some(entry) = entry else {
             return;
         };
-        if entry.is_dir {
+        if entry.is_dir || entry.is_special() {
             self.set_info("Cannot open a directory in editor");
             return;
         }
@@ -290,7 +290,7 @@ impl App {
             let Some(entry) = entry else {
                 return;
             };
-            if entry.is_dir {
+            if entry.is_dir || entry.is_special() {
                 self.set_info("Cannot open a directory in $EDITOR");
                 return;
             }
@@ -306,7 +306,7 @@ impl App {
         let Some(entry) = entry else {
             return;
         };
-        if entry.is_dir {
+        if entry.is_dir || entry.is_special() {
             self.set_info("Cannot open a directory in $EDITOR");
             return;
         }

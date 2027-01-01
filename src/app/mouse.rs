@@ -710,7 +710,9 @@ impl App {
                         if idx < self.sftp.visible_local_entries().len() {
                             self.sftp.local_selected = idx;
                             if is_double && let Some(entry) = self.sftp.selected_local().cloned() {
-                                if !entry.is_dir {
+                                if entry.is_hidden_summary {
+                                    self.execute_action(ActionId::FilesToggleHidden);
+                                } else if !entry.is_dir {
                                     self.execute_action(ActionId::FilesPreview);
                                 } else if self.sftp.has_left_remote() {
                                     self.load_remote_dir_on(SftpPane::Local, entry.path);
@@ -731,7 +733,9 @@ impl App {
                         if idx < self.sftp.visible_remote_entries().len() {
                             self.sftp.remote_selected = idx;
                             if is_double && let Some(entry) = self.sftp.selected_remote().cloned() {
-                                if !entry.is_dir {
+                                if entry.is_hidden_summary {
+                                    self.execute_action(ActionId::FilesToggleHidden);
+                                } else if !entry.is_dir {
                                     self.execute_action(ActionId::FilesPreview);
                                 } else if self.sftp.is_local_dual_pane() {
                                     let dir = PathBuf::from(&entry.path);

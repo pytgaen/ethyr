@@ -17,9 +17,9 @@ use std::io;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 /// `ssh` for a process that lives behind the TUI: a tunnel or the SFTP transport.
 ///
@@ -94,23 +94,7 @@ pub async fn run_capped_output(
     max_stdout: usize,
     max_stderr: usize,
 ) -> Result<Output, CappedCmdError> {
-    cmd.kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if cmd.as_std().get_program() == "ssh" {
-        questions::refuse(cmd);
-    } else {
-        questions::refuse_in_terminal(cmd);
-    }
-    // Others, such as `sudo`, open the terminal themselves. In a group of its own, a program that
-    // does is stopped before it asks, until the timeout ends it.
-    #[cfg(unix)]
-    if questions::are_refused() {
-        cmd.process_group(0);
-    }
-
-    let mut child = cmd.spawn().map_err(CappedCmdError::Spawn)?;
+    let mut child = spawn_captured(cmd)?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -143,4 +127,65 @@ pub async fn run_capped_output(
     tokio::time::timeout(timeout_dur, work)
         .await
         .map_err(|_| CappedCmdError::Timeout)?
+}
+
+/// Like [`run_capped_output`], for a command whose answers are worth having one by one: `on_line`
+/// gets each line of its output as it comes, and `timeout_dur` is how long to wait for the next.
+/// The output returned only has the errors.
+pub async fn run_reading_lines(
+    cmd: &mut Command,
+    timeout_dur: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+    mut on_line: impl FnMut(&[u8]),
+) -> Result<Output, CappedCmdError> {
+    let mut child = spawn_captured(cmd)?;
+    let stderr_pipe = child.stderr.take();
+    let read_err = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(max_stderr as u64).read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    if let Some(pipe) = child.stdout.take() {
+        let mut lines = BufReader::new(pipe.take(max_stdout as u64)).split(b'\n');
+        while let Ok(Some(line)) = tokio::time::timeout(timeout_dur, lines.next_segment())
+            .await
+            .map_err(|_| CappedCmdError::Timeout)?
+        {
+            on_line(&line);
+        }
+    }
+    let status = tokio::time::timeout(timeout_dur, child.wait())
+        .await
+        .map_err(|_| CappedCmdError::Timeout)?
+        .map_err(CappedCmdError::Wait)?;
+    // A shared connection left behind by `ssh` may keep the pipe open.
+    let stderr = tokio::time::timeout(Duration::from_secs(1), read_err).await;
+    Ok(Output {
+        status,
+        stdout: Vec::new(),
+        stderr: stderr.ok().and_then(Result::ok).unwrap_or_default(),
+    })
+}
+
+fn spawn_captured(cmd: &mut Command) -> Result<Child, CappedCmdError> {
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if cmd.as_std().get_program() == "ssh" {
+        questions::refuse(cmd);
+    } else {
+        questions::refuse_in_terminal(cmd);
+    }
+    // Others, such as `sudo`, open the terminal themselves. In a group of its own, a program that
+    // does is stopped before it asks, until the timeout ends it.
+    #[cfg(unix)]
+    if questions::are_refused() {
+        cmd.process_group(0);
+    }
+
+    cmd.spawn().map_err(CappedCmdError::Spawn)
 }

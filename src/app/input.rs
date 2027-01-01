@@ -556,7 +556,7 @@ impl App {
                 SftpPane::Local => {
                     let vis_len = self.sftp.visible_local_entries().len();
                     if let Some(entry) = self.sftp.selected_local().cloned()
-                        && !entry.is_parent
+                        && !entry.is_special()
                     {
                         if !self.sftp.local_marked.remove(&entry.path) {
                             self.sftp.local_marked.insert(entry.path);
@@ -569,7 +569,7 @@ impl App {
                 SftpPane::Remote => {
                     let vis_len = self.sftp.visible_remote_entries().len();
                     if let Some(entry) = self.sftp.selected_remote().cloned()
-                        && !entry.is_parent
+                        && !entry.is_special()
                     {
                         if !self.sftp.remote_marked.remove(&entry.path) {
                             self.sftp.remote_marked.insert(entry.path);
@@ -583,7 +583,9 @@ impl App {
             KeyCode::Enter => match self.sftp.active_pane {
                 SftpPane::Local if self.sftp.has_left_remote() => {
                     if let Some(entry) = self.sftp.selected_local().cloned() {
-                        if entry.is_dir {
+                        if entry.is_hidden_summary {
+                            self.execute_action(ActionId::FilesToggleHidden);
+                        } else if entry.is_dir {
                             self.sftp.local_panelized = None;
                             self.load_remote_dir_on(SftpPane::Local, entry.path);
                         } else if self.sftp.local_panelized.is_some() {
@@ -598,7 +600,9 @@ impl App {
                 }
                 SftpPane::Local => {
                     if let Some(entry) = self.sftp.selected_local().cloned() {
-                        if entry.is_dir {
+                        if entry.is_hidden_summary {
+                            self.execute_action(ActionId::FilesToggleHidden);
+                        } else if entry.is_dir {
                             self.open_local_dir(SftpPane::Local, PathBuf::from(&entry.path));
                         } else if self.sftp.local_panelized.is_some() {
                             let target_path = PathBuf::from(&entry.path);
@@ -626,7 +630,9 @@ impl App {
                 }
                 SftpPane::Remote if right_local => {
                     if let Some(entry) = self.sftp.selected_remote().cloned() {
-                        if entry.is_dir {
+                        if entry.is_hidden_summary {
+                            self.execute_action(ActionId::FilesToggleHidden);
+                        } else if entry.is_dir {
                             self.open_local_dir(SftpPane::Remote, PathBuf::from(&entry.path));
                         } else if self.sftp.remote_panelized.is_some() {
                             let target_path = PathBuf::from(&entry.path);
@@ -654,7 +660,9 @@ impl App {
                 }
                 SftpPane::Remote => {
                     if let Some(entry) = self.sftp.selected_remote().cloned() {
-                        if entry.is_dir {
+                        if entry.is_hidden_summary {
+                            self.execute_action(ActionId::FilesToggleHidden);
+                        } else if entry.is_dir {
                             self.sftp.remote_panelized = None;
                             self.load_remote_dir(entry.path);
                         } else if self.sftp.remote_panelized.is_some() {
@@ -672,6 +680,8 @@ impl App {
                 SftpPane::Local if self.sftp.has_left_remote() => {
                     if self.sftp.local_panelized.take().is_some() {
                         self.sftp.local_selected = 0;
+                        self.sftp.rebuild_hidden_summary(SftpPane::Local);
+                        self.ensure_whale_sizes_current();
                         self.set_info("Exited Find view");
                     } else if self.sftp.pane_remote_client(SftpPane::Local).is_some()
                         && self.sftp.pane_remote_dir(SftpPane::Local) != "/"
@@ -683,6 +693,8 @@ impl App {
                 SftpPane::Local => {
                     if self.sftp.local_panelized.take().is_some() {
                         self.sftp.local_selected = 0;
+                        self.sftp.rebuild_hidden_summary(SftpPane::Local);
+                        self.ensure_whale_sizes_current();
                         self.set_info("Exited Find view");
                     } else if let Some(parent) = self.sftp.local_dir.parent() {
                         self.open_local_dir(SftpPane::Local, parent.to_path_buf());
@@ -691,6 +703,8 @@ impl App {
                 SftpPane::Remote if right_local => {
                     if self.sftp.remote_panelized.take().is_some() {
                         self.sftp.remote_selected = 0;
+                        self.sftp.rebuild_hidden_summary(SftpPane::Remote);
+                        self.ensure_whale_sizes_current();
                         self.set_info("Exited Find view");
                     } else if let Some(parent) = self.sftp.right_local_dir.parent() {
                         self.open_local_dir(SftpPane::Remote, parent.to_path_buf());
@@ -699,6 +713,8 @@ impl App {
                 SftpPane::Remote => {
                     if self.sftp.remote_panelized.take().is_some() {
                         self.sftp.remote_selected = 0;
+                        self.sftp.rebuild_hidden_summary(SftpPane::Remote);
+                        self.ensure_whale_sizes_current();
                         self.set_info("Exited Find view");
                     } else if self.sftp.remote_client.is_some() && self.sftp.remote_dir != "/" {
                         let parent = parent_remote_path(&self.sftp.remote_dir);

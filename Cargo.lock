@@ -512,6 +512,7 @@ dependencies = [
  "fuzzy-matcher",
  "ratatui",
  "russh-sftp",
+ "rustix",
  "serde",
  "serde_json",
  "shlex",

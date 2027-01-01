@@ -97,6 +97,9 @@ jobs:
       - run: cargo build --locked
       - name: Verify CLI reference
         run: python scripts/generate-cli-reference.py --check
+      - name: Run `ety` and the completion (Windows PowerShell and PowerShell 7)
+        if: runner.os == 'Windows'
+        run: python scripts/smoke-powershell.py target/debug/ethyr.exe powershell pwsh
 
   msrv:
     # Stable name: the main branch ruleset requires this check by name.

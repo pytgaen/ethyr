@@ -39,8 +39,40 @@ impl App {
         }
         if self.active_tab == ActiveTab::Sftp {
             self.ensure_git_radar_current();
+            self.ensure_whale_sizes_current();
         }
         changed
+    }
+
+    /// Before the panes are read again: what a transfer changed, even when it failed halfway. On
+    /// a host the panes have left, there is nothing to forget.
+    fn forget_transferred_sizes(&mut self, direction: TransferDirection, same_connection: bool) {
+        let TransferChanges { from, to } = std::mem::take(&mut self.sftp.transfer_changes);
+        let (src, dst) = match direction {
+            TransferDirection::Upload => (None, Some(SftpPane::Remote)),
+            TransferDirection::UploadToLeft => (None, Some(SftpPane::Local)),
+            TransferDirection::Download => (Some(SftpPane::Remote), None),
+            TransferDirection::RemoteLeftToRight => (Some(SftpPane::Local), Some(SftpPane::Remote)),
+            TransferDirection::RemoteRightToLeft => (Some(SftpPane::Remote), Some(SftpPane::Local)),
+            _ => (None, None),
+        };
+        for (remote_pane, changed) in [(src, from), (dst, to)] {
+            match remote_pane {
+                _ if changed.is_empty() => {}
+                None => self.sftp.forget_local_dir_sizes(&changed),
+                Some(pane) if same_connection => {
+                    self.sftp.forget_remote_dir_sizes(pane, &changed);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn forget_remote_file_size(&mut self, path: String) {
+        let changed = [path];
+        self.sftp
+            .forget_remote_dir_sizes(SftpPane::Remote, &changed);
+        self.sftp.forget_remote_dir_sizes(SftpPane::Local, &changed);
     }
 
     pub(super) fn poll_preview_follow(&mut self) -> bool {
@@ -419,7 +451,8 @@ impl App {
                         let SftpConnectPayload {
                             client,
                             start_dir,
-                            entries,
+                            mut entries,
+                            hidden,
                             preselect_name,
                             warning,
                         } = *payload;
@@ -450,7 +483,16 @@ impl App {
                                     connecting: false,
                                     failure: None,
                                 });
+                                sort_entries_with_sizes(
+                                    &mut entries,
+                                    self.sftp.sort,
+                                    &self.sftp.local_dir_sizes,
+                                    self.sftp.whale_mode,
+                                );
                                 self.sftp.local_entries = entries;
+                                self.sftp.local_hidden_entries = hidden;
+                                self.sftp.local_whale_measured = None;
+                                self.sftp.rebuild_hidden_summary(SftpPane::Local);
                                 self.sftp.local_filter.clear();
                                 self.sftp.local_marked.clear();
                                 self.sftp.local_selected = preselect_name
@@ -469,7 +511,16 @@ impl App {
                                 self.sftp.remote_target = Some(target);
                                 self.sftp.remote_client = Some(client);
                                 self.sftp.remote_dir = start_dir.clone();
+                                sort_entries_with_sizes(
+                                    &mut entries,
+                                    self.sftp.sort,
+                                    &self.sftp.remote_dir_sizes,
+                                    self.sftp.whale_mode,
+                                );
                                 self.sftp.remote_entries = entries;
+                                self.sftp.remote_hidden_entries = hidden;
+                                self.sftp.remote_whale_measured = None;
+                                self.sftp.rebuild_hidden_summary(SftpPane::Remote);
                                 self.sftp.remote_filter.clear();
                                 self.sftp.remote_marked.clear();
                                 self.sftp.remote_selected = preselect_name
@@ -504,6 +555,7 @@ impl App {
                                 "SFTP connected to {alias} ({start_dir}){focus_note}"
                             ));
                         }
+                        self.ensure_whale_sizes_current();
                     }
                     Err(err) => {
                         let failure = Some(ConnectFailure {
@@ -621,8 +673,9 @@ impl App {
             }
             AppEvent::RemoteDirLoaded { pane, path, result } => {
                 self.sftp.busy_label = None;
+                self.sftp.listing_arrived(pane);
                 match result {
-                    Ok(entries) => match pane {
+                    Ok((mut entries, hidden)) => match pane {
                         SftpPane::Local => {
                             let same = self
                                 .sftp
@@ -630,34 +683,54 @@ impl App {
                                 .as_ref()
                                 .is_some_and(|l| l.dir == path);
                             if same {
-                                self.sftp.update_left_remote_entries(entries);
+                                self.sftp.update_left_remote_entries(entries, hidden);
                             } else {
                                 let from = match self.sftp.left_remote.as_mut() {
                                     Some(left) => std::mem::replace(&mut left.dir, path),
                                     None => String::new(),
                                 };
+                                sort_entries_with_sizes(
+                                    &mut entries,
+                                    self.sftp.sort,
+                                    &self.sftp.local_dir_sizes,
+                                    self.sftp.whale_mode,
+                                );
                                 self.sftp.local_entries = entries;
+                                self.sftp.local_hidden_entries = hidden;
+                                self.sftp.rebuild_hidden_summary(SftpPane::Local);
                                 self.sftp.arrive_from(pane, &from);
                             }
+                            self.sftp.local_whale_measured = None;
                         }
                         SftpPane::Remote => {
                             if self.sftp.remote_dir == path {
-                                self.sftp.update_remote_entries(entries);
+                                self.sftp.update_remote_entries(entries, hidden);
                             } else {
                                 let from = std::mem::replace(&mut self.sftp.remote_dir, path);
+                                sort_entries_with_sizes(
+                                    &mut entries,
+                                    self.sftp.sort,
+                                    &self.sftp.remote_dir_sizes,
+                                    self.sftp.whale_mode,
+                                );
                                 self.sftp.remote_entries = entries;
+                                self.sftp.remote_hidden_entries = hidden;
+                                self.sftp.rebuild_hidden_summary(SftpPane::Remote);
                                 self.sftp.arrive_from(pane, &from);
                             }
+                            self.sftp.remote_whale_measured = None;
                         }
                     },
                     Err(err) => self.set_error(err),
                 }
+                self.ensure_whale_sizes_current();
             }
             // The user may have gone elsewhere meanwhile.
             AppEvent::RemoteDirRefreshed {
                 pane,
                 path,
                 entries,
+                hidden,
             } => match pane {
                 SftpPane::Local => {
                     if self
@@ -666,12 +739,17 @@ impl App {
                         .as_ref()
                         .is_some_and(|l| l.dir == path)
                     {
-                        self.sftp.update_left_remote_entries(entries);
+                        self.sftp.update_left_remote_entries(entries, hidden);
+                        self.sftp.local_whale_measured = None;
+                        self.ensure_whale_sizes_current();
                     }
                 }
                 SftpPane::Remote => {
                     if self.sftp.remote_dir == path {
-                        self.sftp.update_remote_entries(entries);
+                        self.sftp.invalidate_pane_dir_sizes(SftpPane::Remote);
+                        self.sftp.update_remote_entries(entries, hidden);
+                        self.sftp.remote_whale_measured = None;
+                        self.ensure_whale_sizes_current();
                     }
                 }
             },
@@ -709,6 +787,9 @@ impl App {
                 self.sftp.transfer_op = TransferOp::Copy;
                 self.sftp.transfer_cancel = None;
                 self.sftp.busy_label = None;
+                let same_connection =
+                    direction.is_local() || self.is_current_connection(connection);
+                self.forget_transferred_sizes(direction, same_connection);
                 if direction.is_local() {
                     match result {
                         Ok(msg) => {
@@ -728,7 +809,7 @@ impl App {
                     let _ = self.sftp.refresh_all_local();
                     return;
                 }
-                if !self.is_current_connection(connection) {
+                if !same_connection {
                     if direction == TransferDirection::Download || was_move {
                         let _ = self.sftp.refresh_all_local();
                     }
@@ -773,7 +854,9 @@ impl App {
                             TransferDirection::Upload
                             | TransferDirection::UploadToLeft
                             | TransferDirection::RemoteLeftToRight
-                            | TransferDirection::RemoteRightToLeft => self.trigger_remote_refresh(),
+                            | TransferDirection::RemoteRightToLeft => {
+                                self.trigger_remote_refresh();
+                            }
                             TransferDirection::Download => {
                                 let _ = self.sftp.refresh_all_local();
                             }
@@ -782,8 +865,13 @@ impl App {
                     }
                 }
             }
-            AppEvent::RemoteOpFinished { pane, result } => {
+            AppEvent::RemoteOpFinished {
+                pane,
+                changed,
+                result,
+            } => {
                 self.sftp.busy_label = None;
+                self.sftp.forget_remote_dir_sizes(pane, &changed);
                 match result {
                     Ok(msg) => {
                         self.set_success(msg);
@@ -805,11 +893,12 @@ impl App {
                     Err(err) => self.set_error(err),
                 }
             }
-            AppEvent::RemoteEditUploaded { result } => {
+            AppEvent::RemoteEditUploaded { path, result } => {
                 self.finish_remote_write();
                 match result {
                     Ok(msg) => {
                         self.set_success(msg);
+                        self.forget_remote_file_size(path);
                         self.trigger_remote_refresh();
                     }
                     Err(err) => self.set_error(err),
@@ -851,6 +940,9 @@ impl App {
                             ed.status_hint = Some("Saved ✓".to_string());
                         }
                         self.set_success(format!("Saved {label}"));
+                        if let EditorTarget::RemoteSftp { remote_path, .. } = target {
+                            self.forget_remote_file_size(remote_path);
+                        }
                         self.trigger_remote_refresh();
                     }
                     Ok(EditSave::Conflict(found)) => {
@@ -911,45 +1003,82 @@ impl App {
                     }
                 }
             }
-            AppEvent::DirSizeComputed { pane, path, size } => {
-                self.sftp.dir_size_pending.remove(&path);
-                if let Some(sz) = size {
-                    self.sftp
-                        .insert_dir_size(pane == SftpPane::Remote, path, sz);
-                    if self.sftp.whale_mode || self.sftp.sort == SftpSort::SizeDesc {
-                        self.sftp.apply_sort();
-                    }
+            AppEvent::DirSizeComputed {
+                pane,
+                generation,
+                path,
+                size,
+                subdirs,
+            } => {
+                let current_gen = match pane {
+                    SftpPane::Local => self.sftp.local_dir_size_gen,
+                    SftpPane::Remote => self.sftp.remote_dir_size_gen,
+                };
+                if generation != current_gen {
+                    return;
                 }
-                if self.sftp.dir_size_pending.is_empty() {
-                    self.sftp.dir_size_cancel = None;
+                let is_empty = match pane {
+                    SftpPane::Local => {
+                        self.sftp.local_dir_size_pending.remove(&path);
+                        self.sftp.local_dir_size_pending.is_empty()
+                    }
+                    SftpPane::Remote => {
+                        self.sftp.remote_dir_size_pending.remove(&path);
+                        self.sftp.remote_dir_size_pending.is_empty()
+                    }
+                };
+                let is_remote = pane == SftpPane::Remote;
+                self.sftp.keeping_selection(|sftp| {
+                    sftp.insert_extra_dir_sizes(is_remote, subdirs);
+                    if let Some(sz) = size {
+                        sftp.insert_dir_size(is_remote, path, sz);
+                        sftp.rebuild_hidden_summary(pane);
+                        if sftp.whale_mode || sftp.sort == SftpSort::SizeDesc {
+                            sftp.apply_sort();
+                        }
+                    }
+                });
+                if is_empty {
+                    match pane {
+                        SftpPane::Local => {
+                            self.sftp.local_dir_size_cancel = None;
+                            self.sftp.local_dir_size_tasks.clear();
+                        }
+                        SftpPane::Remote => {
+                            self.sftp.remote_dir_size_cancel = None;
+                            self.sftp.remote_dir_size_tasks.clear();
+                        }
+                    }
                 }
             }
             AppEvent::DirSizeBatchFinished {
                 pane,
-                paths,
+                generation,
+                quiet,
                 result,
             } => {
-                for p in &paths {
-                    self.sftp.dir_size_pending.remove(p);
+                let current_gen = match pane {
+                    SftpPane::Local => self.sftp.local_dir_size_gen,
+                    SftpPane::Remote => self.sftp.remote_dir_size_gen,
+                };
+                if generation != current_gen {
+                    return;
                 }
-                if self.sftp.dir_size_pending.is_empty() {
-                    self.sftp.dir_size_cancel = None;
-                }
+                // Those still pending will not be measured.
+                self.sftp.cancel_dir_size_pane(pane);
                 match result {
-                    Ok(entries) => {
-                        let is_remote = pane == SftpPane::Remote;
-                        let count = entries.len();
-                        for (path, sz) in entries {
-                            self.sftp.insert_dir_size(is_remote, path, sz);
-                        }
-                        if count > 0 {
-                            if self.sftp.whale_mode || self.sftp.sort == SftpSort::SizeDesc {
-                                self.sftp.apply_sort();
-                            }
+                    Ok(count) => {
+                        self.sftp.dir_size_error = None;
+                        if count > 0 && !quiet {
                             self.set_success(format!("Computed size for {count} directory(ies)"));
                         }
                     }
-                    Err(err) => self.set_error(format!("Dir size failed: {err}")),
+                    Err(err) => {
+                        if !quiet || self.sftp.dir_size_error.as_ref() != Some(&err) {
+                            self.set_error(format!("Dir size failed: {err}"));
+                        }
+                        self.sftp.dir_size_error = Some(err);
+                    }
                 }
             }
             AppEvent::FileDiffLoaded { result } => {
@@ -961,8 +1090,13 @@ impl App {
                     Err(err) => self.set_error(err),
                 }
             }
-            AppEvent::LocalDeleteFinished { count, errors } => {
+            AppEvent::LocalDeleteFinished {
+                paths,
+                count,
+                errors,
+            } => {
                 self.sftp.busy_label = None;
+                self.sftp.forget_local_dir_sizes(&paths);
                 let _ = self.sftp.refresh_all_local();
                 if errors.is_empty() {
                     self.set_success(format!("Deleted {count} local item(s)"));
@@ -1122,13 +1256,13 @@ impl App {
                         };
                         match pane {
                             SftpPane::Local => {
-                                self.sftp.local_panelized = Some(view);
+                                self.sftp.set_panelized(pane, view);
                                 self.sftp.local_filter.clear();
                                 self.sftp.local_marked.clear();
                                 self.sftp.local_selected = 0;
                             }
                             SftpPane::Remote => {
-                                self.sftp.remote_panelized = Some(view);
+                                self.sftp.set_panelized(pane, view);
                                 self.sftp.remote_filter.clear();
                                 self.sftp.remote_marked.clear();
                                 self.sftp.remote_selected = 0;
@@ -1183,7 +1317,10 @@ impl App {
                             "Upload of '{file_name}' failed ({err}): your version is in {local_copy}"
                         )),
                     };
-                    let _ = tx.send(AppEvent::RemoteEditUploaded { result });
+                    let _ = tx.send(AppEvent::RemoteEditUploaded {
+                        path: temp.remote_path.clone(),
+                        result,
+                    });
                 });
             }
             Ok(None) => {

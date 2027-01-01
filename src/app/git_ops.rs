@@ -650,7 +650,9 @@ impl App {
                     is_dir,
                     is_symlink: false,
                     is_parent: false,
+                    is_hidden_summary: false,
                     size,
+                    disk_usage: None,
                     modified: None,
                     mode: 0o644,
                     permissions: f.status.to_string(),
@@ -665,12 +667,12 @@ impl App {
         };
         match pane {
             SftpPane::Local => {
-                self.sftp.local_panelized = Some(view);
+                self.sftp.set_panelized(pane, view);
                 self.sftp.local_filter.clear();
                 self.sftp.local_selected = 0;
             }
             SftpPane::Remote => {
-                self.sftp.remote_panelized = Some(view);
+                self.sftp.set_panelized(pane, view);
                 self.sftp.remote_filter.clear();
                 self.sftp.remote_selected = 0;
             }
@@ -778,7 +780,9 @@ impl App {
                     is_dir: p.is_dir(),
                     is_symlink: false,
                     is_parent: false,
+                    is_hidden_summary: false,
                     size,
+                    disk_usage: None,
                     modified: None,
                     mode: 0o644,
                     permissions: format!("{}{}", f.index_status, f.worktree_status),
@@ -793,12 +797,12 @@ impl App {
         };
         match pane {
             SftpPane::Local => {
-                self.sftp.local_panelized = Some(view);
+                self.sftp.set_panelized(pane, view);
                 self.sftp.local_filter.clear();
                 self.sftp.local_selected = 0;
             }
             SftpPane::Remote => {
-                self.sftp.remote_panelized = Some(view);
+                self.sftp.set_panelized(pane, view);
                 self.sftp.remote_filter.clear();
                 self.sftp.remote_selected = 0;
             }

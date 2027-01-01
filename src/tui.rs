@@ -38,6 +38,8 @@ pub async fn run_tui(mut app: App, print_dir: Option<PathBuf>) -> anyhow::Result
         setup_terminal().inspect_err(|_| leave_tui(&mut io::stdout()))?;
     app.keyboard_enhanced = keyboard_enhanced;
     let run_result = run_event_loop(&mut terminal, &mut app).await;
+    // The end of the program waits for the threads that count.
+    app.sftp.cancel_all_dir_sizes();
     if run_result.is_ok() && STOP_SIGNAL.load(Ordering::Relaxed) == 0 {
         hand_over_terminal(terminal.backend_mut());
     } else {
@@ -396,6 +398,7 @@ async fn run_event_loop(
         if dirty {
             if app.active_tab == crate::app::ActiveTab::Sftp {
                 app.ensure_git_radar_current();
+                app.ensure_whale_sizes_current();
             }
             terminal.draw(|frame| ui::render(frame, app))?;
             dirty = false;

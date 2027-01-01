@@ -124,6 +124,10 @@ ethyr setup shell fish | source
 ethyr setup shell powershell | Out-String | Invoke-Expression
 ```
 
+Windows PowerShell 5.1 does not read your profile until scripts are allowed. If it
+says that running scripts is disabled, run this once:
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
 It adds:
 
 - **Completion:** `Tab` completes commands, options, and your hosts and tags.

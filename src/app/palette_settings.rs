@@ -516,7 +516,7 @@ impl App {
                         .sftp
                         .visible_local_entries()
                         .into_iter()
-                        .filter(|e| !e.is_parent)
+                        .filter(|e| !e.is_special())
                         .map(|e| e.path.clone())
                         .collect();
                     let all_selected = !visible_paths.is_empty()
@@ -538,7 +538,7 @@ impl App {
                         .sftp
                         .visible_remote_entries()
                         .into_iter()
-                        .filter(|e| !e.is_parent)
+                        .filter(|e| !e.is_special())
                         .map(|e| e.path.clone())
                         .collect();
                     let all_selected = !visible_paths.is_empty()
@@ -609,7 +609,7 @@ impl App {
                     SftpPane::Remote => self.sftp.selected_remote().cloned(),
                 };
                 if let Some(entry) = entry
-                    && !entry.is_parent
+                    && !entry.is_special()
                 {
                     if self.sftp.pane_is_remote(pane) {
                         self.modal = Modal::input_selected(
@@ -689,7 +689,7 @@ impl App {
                     SftpPane::Remote => self.sftp.selected_remote().cloned(),
                 };
                 if let Some(entry) = entry
-                    && !entry.is_parent
+                    && !entry.is_special()
                 {
                     if self.sftp.pane_is_remote(pane) {
                         self.modal = Modal::input_selected(
@@ -724,7 +724,9 @@ impl App {
                     if self.sftp.local_panelized.take().is_some() {
                         self.sftp.local_marked.clear();
                         self.sftp.local_selected = 0;
+                        self.sftp.rebuild_hidden_summary(SftpPane::Local);
                         self.sftp.clamp_selections();
+                        self.ensure_whale_sizes_current();
                         self.set_info("Exited Find view");
                     }
                 }
@@ -732,7 +734,9 @@ impl App {
                     if self.sftp.remote_panelized.take().is_some() {
                         self.sftp.remote_marked.clear();
                         self.sftp.remote_selected = 0;
+                        self.sftp.rebuild_hidden_summary(SftpPane::Remote);
                         self.sftp.clamp_selections();
+                        self.ensure_whale_sizes_current();
                         self.set_info("Exited Find view");
                     }
                 }
@@ -745,9 +749,8 @@ impl App {
                     cancel.store(true, Ordering::Relaxed);
                     self.sftp.busy_label = None;
                     self.set_info("Cancelled recursive search");
-                } else if let Some(cancel) = self.sftp.dir_size_cancel.take() {
-                    cancel.store(true, Ordering::Relaxed);
-                    self.sftp.dir_size_pending.clear();
+                } else if self.sftp.has_active_dir_size() {
+                    self.sftp.cancel_all_dir_sizes();
                     self.set_info("Cancelled directory size calculation");
                 } else {
                     self.stop_sync();
@@ -782,14 +785,22 @@ impl App {
                 }
             }
             ActionId::FilesSort => {
-                self.sftp.sort = self.sftp.sort.next();
-                self.sftp.apply_sort();
+                self.sftp.sort_before_whale = None;
+                self.sftp.keeping_selection(|sftp| {
+                    sftp.sort = sftp.sort.next();
+                    sftp.apply_sort();
+                });
                 self.set_info(format!("Files sort: {}", self.sftp.sort.label()));
             }
             ActionId::FilesToggleHidden => {
-                self.sftp.show_hidden = !self.sftp.show_hidden;
-                let _ = self.sftp.refresh_all_local();
+                self.sftp.keeping_selection(|sftp| {
+                    sftp.show_hidden = !sftp.show_hidden;
+                    let _ = sftp.refresh_all_local();
+                    sftp.rebuild_hidden_summary(SftpPane::Local);
+                    sftp.rebuild_hidden_summary(SftpPane::Remote);
+                });
                 self.trigger_remote_refresh();
+                self.ensure_whale_sizes_current();
                 self.set_info(if self.sftp.show_hidden {
                     "Showing hidden files"
                 } else {
@@ -1008,12 +1019,13 @@ impl App {
                     self.connect_sftp(&host);
                     self.sftp.used_while_connecting = true;
                 } else {
-                    self.sftp.local_dir_sizes.clear();
-                    self.sftp.remote_dir_sizes.clear();
+                    self.sftp.invalidate_pane_dir_sizes(SftpPane::Local);
+                    self.sftp.invalidate_pane_dir_sizes(SftpPane::Remote);
                     self.sftp.local_panelized = None;
                     self.sftp.remote_panelized = None;
                     let _ = self.sftp.refresh_all_local();
                     self.trigger_remote_refresh();
+                    self.ensure_whale_sizes_current();
                     self.refresh_git_radar(SftpPane::Local);
                     if self.sftp.is_dual_pane() {
                         self.refresh_git_radar(SftpPane::Remote);
@@ -2120,6 +2132,7 @@ impl App {
                     if let Err(err) = res {
                         self.set_error(err.to_string());
                     } else {
+                        self.ensure_whale_sizes_current();
                         self.set_success(format!(
                             "Opened bookmark '{}': {}",
                             bm.name,
@@ -2164,7 +2177,7 @@ impl App {
                 match client.resolve_dir(&current_dir, &bm_path).await {
                     Ok(resolved) => {
                         let result = client
-                            .list_dir(&resolved, show_hidden, sort)
+                            .list_dir_split(&resolved, show_hidden, sort)
                             .await
                             .map_err(|e| e.to_string());
                         let _ = tx.send(client.tag(AppEvent::RemoteDirLoaded {

@@ -784,7 +784,9 @@ mod tests {
                 is_dir: false,
                 is_symlink: false,
                 is_parent: false,
+                is_hidden_summary: false,
                 size: 42,
+                disk_usage: None,
                 modified: None,
                 mode: 0o644,
                 permissions: "-rw-r--r--".into(),
@@ -2619,5 +2621,84 @@ mod tests {
             "{}",
             app.status.text
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whale_mode_renders_hidden_rollup_symlink_unmeasured_dash_and_filtered_total() {
+        let root = tempfile::tempdir().unwrap();
+        let measured = root.path().join("measured_dir");
+        let unmeasured = root.path().join("unmeasured_dir");
+        let hidden_dir = root.path().join(".cache");
+        std::fs::create_dir(&measured).unwrap();
+        std::fs::create_dir(&unmeasured).unwrap();
+        std::fs::create_dir(&hidden_dir).unwrap();
+        std::fs::write(root.path().join("plain.txt"), vec![b'x'; 4096]).unwrap();
+        std::os::unix::fs::symlink(&measured, root.path().join("alias_dir")).unwrap();
+
+        let cfg = root.path().join("config");
+        std::fs::write(&cfg, "Host web\n    HostName 10.0.0.1\n").unwrap();
+        let mut app = App::new(Some(cfg)).unwrap();
+        app.active_tab = ActiveTab::Sftp;
+        app.sftp.local_dir = root.path().to_path_buf();
+        app.sftp.refresh_local().unwrap();
+
+        app.sftp
+            .local_dir_sizes
+            .insert(measured.display().to_string(), 200 * 1024);
+        app.sftp
+            .local_dir_sizes
+            .insert(hidden_dir.display().to_string(), 100 * 1024);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+
+        // Select `measured_dir` to also verify the bottom selected-entry bar shows its measured size.
+        let measured_idx = app
+            .sftp
+            .visible_local_entries()
+            .iter()
+            .position(|e| e.name == "measured_dir")
+            .unwrap();
+        app.sftp.local_selected = measured_idx;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let txt = buffer_text(&terminal);
+        assert!(txt.contains("[hidden] (1)"), "{txt}");
+        assert!(txt.contains("symlink"), "{txt}");
+        assert!(txt.contains("200.0 KB"), "{txt}");
+        assert!(txt.contains("100.0 KB"), "{txt}");
+        // Unmeasured dir shows `—` in Usage instead of a misleading `0%`.
+        assert!(
+            txt.contains("unmeasured_dir/") && txt.contains("—"),
+            "{txt}"
+        );
+        // Bottom bar shows measured size instead of `<DIR>`.
+        let bottom_line = txt.lines().rev().nth(2).unwrap_or("");
+        assert!(
+            bottom_line.contains("200.0 KB") && !bottom_line.contains("<DIR>"),
+            "bottom bar should display measured dir size: {bottom_line}\nfull:\n{txt}"
+        );
+
+        // `[hidden]` says when something in it is not counted.
+        let uncounted = root.path().join(".uncounted");
+        std::fs::create_dir(&uncounted).unwrap();
+        app.sftp.refresh_local().unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let partial_txt = buffer_text(&terminal);
+        assert!(partial_txt.contains("≥100.0 KB"), "{partial_txt}");
+        assert!(partial_txt.contains("incomplete"), "{partial_txt}");
+        assert!(partial_txt.contains("[USAGE • ≥"), "{partial_txt}");
+        std::fs::remove_dir(&uncounted).unwrap();
+        app.sftp.refresh_local().unwrap();
+
+        // With an active filter, `[USAGE • ...]` matches only filtered rows and omits `[hidden]`.
+        app.sftp.local_filter = "measured".to_string();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let filtered_txt = buffer_text(&terminal);
+        assert!(
+            filtered_txt.contains("[USAGE • 200.0 KB]"),
+            "{filtered_txt}"
+        );
+        assert!(!filtered_txt.contains("[hidden]"), "{filtered_txt}");
     }
 }

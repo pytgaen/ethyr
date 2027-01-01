@@ -55,6 +55,8 @@ Inside the TUI:
 
   # PowerShell ($PROFILE)
   ethyr setup shell powershell | Out-String | Invoke-Expression
+  # If Windows says that running scripts is disabled, run this once:
+  # Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
   With `ety`, Alt+Enter in Files quits and moves your shell to the directory shown.
 

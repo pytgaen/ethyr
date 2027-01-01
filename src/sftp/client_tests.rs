@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, Status,
+    StatusCode, Version,
 };
 use russh_sftp::server::{Handler, StatusReply};
 use tokio::sync::mpsc;
@@ -24,6 +25,9 @@ struct Faults {
     dates_refused: AtomicBool,
     /// Never answer a read with more than this (0: no limit).
     max_read: AtomicUsize,
+    /// Files written to disk, by a server that offers to do so.
+    offers_fsync: AtomicBool,
+    fsyncs: AtomicUsize,
 }
 
 enum Node {
@@ -112,6 +116,21 @@ impl Handler for OpenSshLike {
 
     fn unimplemented(&self) -> StatusReply {
         StatusCode::OpUnsupported.into()
+    }
+
+    async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Reply<Version> {
+        let mut version = Version::new();
+        if self.faults.offers_fsync.load(Ordering::Relaxed) {
+            let name = "fsync@openssh.com".to_string();
+            version.extensions.insert(name, "1".to_string());
+        }
+        Ok(version)
+    }
+
+    async fn extended(&mut self, id: u32, request: String, _: Vec<u8>) -> Reply<Packet> {
+        assert_eq!(request, "fsync@openssh.com");
+        self.faults.fsyncs.fetch_add(1, Ordering::Relaxed);
+        Ok(Packet::Status(ok(id)))
     }
 
     async fn open(
@@ -270,12 +289,16 @@ struct Bench {
 
 impl Bench {
     async fn new() -> Self {
+        Self::with(Faults::default()).await
+    }
+
+    async fn with(faults: Faults) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (remote, local) = (root.join("remote"), root.join("local"));
         fs::create_dir(&remote).unwrap();
         fs::create_dir(&local).unwrap();
-        let faults = Arc::new(Faults::default());
+        let faults = Arc::new(faults);
         let (ours, theirs) = tokio::io::duplex(256 * 1024);
         russh_sftp::server::run(
             theirs,
@@ -1214,7 +1237,9 @@ async fn download_refuses_path_traversal_entry_names() {
             is_dir: false,
             is_symlink: false,
             is_parent: false,
+            is_hidden_summary: false,
             size: 10,
+            disk_usage: None,
             modified: None,
             mode: 0o644,
             permissions: "-rw-r--r--".into(),
@@ -1265,7 +1290,9 @@ async fn remote_to_remote_copy_and_move_same_and_cross_host_and_rename_no_overwr
         is_dir: true,
         is_symlink: false,
         is_parent: false,
+        is_hidden_summary: false,
         size: 0,
+        disk_usage: None,
         modified: None,
         mode: 0o755,
         permissions: "drwxr-xr-x".into(),
@@ -1293,7 +1320,9 @@ async fn remote_to_remote_copy_and_move_same_and_cross_host_and_rename_no_overwr
         is_dir: false,
         is_symlink: false,
         is_parent: false,
+        is_hidden_summary: false,
         size: 12,
+        disk_usage: None,
         modified: None,
         mode: 0o644,
         permissions: "-rw-r--r--".into(),
@@ -1323,7 +1352,9 @@ async fn remote_to_remote_copy_and_move_same_and_cross_host_and_rename_no_overwr
         is_dir: true,
         is_symlink: false,
         is_parent: false,
+        is_hidden_summary: false,
         size: 0,
+        disk_usage: None,
         modified: None,
         mode: 0o755,
         permissions: "drwxr-xr-x".into(),
@@ -1349,4 +1380,134 @@ async fn remote_to_remote_copy_and_move_same_and_cross_host_and_rename_no_overwr
         !a.remote.join("dir2/nested").exists(),
         "source directory on host A must be removed after cross-host move"
     );
+}
+
+#[test]
+fn parse_du_output_and_chunking_handle_posix_kb_spaces_and_large_lists() {
+    let raw = "4\t/srv/empty\n1024\t/srv/my logs\n  512 /srv/space_sep\nbogus line\n";
+    let parsed = parse_du_output(raw);
+    assert_eq!(
+        parsed,
+        vec![
+            ("/srv/empty".to_string(), 4 * 1024),
+            ("/srv/my logs".to_string(), 1024 * 1024),
+            ("/srv/space_sep".to_string(), 512 * 1024),
+        ]
+    );
+
+    let small = vec!["/a".to_string(), "/b".to_string()];
+    assert_eq!(chunk_paths_for_du(&small).len(), 1);
+
+    let huge: Vec<String> = (0..500)
+        .map(|i| format!("/var/lib/very_long_directory_name_prefix/item_{i:04}"))
+        .collect();
+    let chunks = chunk_paths_for_du(&huge);
+    assert!(chunks.len() > 1, "large path list should be chunked");
+    let flattened: Vec<String> = chunks.into_iter().flatten().collect();
+    assert_eq!(flattened, huge);
+}
+
+#[tokio::test]
+async fn a_move_waits_for_the_disk_before_the_originals_are_removed() {
+    let b = Bench::with(Faults {
+        offers_fsync: true.into(),
+        ..Faults::default()
+    })
+    .await;
+    fs::create_dir(b.local.join("photos")).unwrap();
+    for i in 0..5 {
+        fs::write(b.local.join(format!("photos/{i}")), "x").unwrap();
+    }
+    for (moving, synced) in [(false, 0), (true, 5)] {
+        let batch = TransferBatch::new(TransferDirection::Upload, Arc::default(), |_| {});
+        b.faults.fsyncs.store(0, Ordering::Relaxed);
+        b.upload_batch("photos", &batch.moving(moving))
+            .await
+            .unwrap();
+        assert_eq!(b.faults.fsyncs.load(Ordering::Relaxed), synced);
+    }
+
+    let to = b.remote.join("elsewhere");
+    fs::create_dir(&to).unwrap();
+    // The fast path of a move within a host renames: there is nothing to copy.
+    let batch = TransferBatch::new(TransferDirection::RemoteLeftToRight, Arc::default(), |_| {});
+    b.faults.fsyncs.store(0, Ordering::Relaxed);
+    let items = b.remote_items("photos").await;
+    RemoteSftpClient::transfer_remote_to_remote(
+        &b.client,
+        &b.client,
+        &items,
+        to.to_str().unwrap(),
+        false,
+        &batch.moving(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b.faults.fsyncs.load(Ordering::Relaxed), 5);
+}
+
+fn local_shell(script: String) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c").arg(script);
+    cmd
+}
+
+#[tokio::test]
+async fn remote_sizes_are_those_of_each_directory_on_its_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = |name: &str| tmp.path().join(name).display().to_string();
+    for name in ["it's one", "two", "two/inside", "new\nline"] {
+        fs::create_dir(dir(name)).unwrap();
+    }
+    fs::write(dir("it's one/f"), vec![1u8; 300 * 1024]).unwrap();
+    fs::hard_link(dir("it's one/f"), dir("two/inside/f")).unwrap();
+    let paths = ["it's one", "gone", "two", "two/inside", "new\nline"].map(dir);
+
+    let mut sizes = Vec::new();
+    measure_dirs(
+        |paths| local_shell(du_command(paths)),
+        Duration::from_secs(20),
+        &paths,
+        |path, size| sizes.push((path.to_string(), size)),
+    )
+    .await
+    .unwrap();
+    let never = AtomicBool::new(false);
+    let expected = paths.map(|path| {
+        let size = crate::sftp::local::dir_size(Path::new(&path), &never).ok();
+        (path, size)
+    });
+    assert_eq!(sizes, expected);
+}
+
+#[tokio::test]
+async fn a_remote_directory_too_long_to_count_does_not_hide_the_others() {
+    let paths = ["/a", "/slow", "/b"].map(String::from);
+    let mut sizes = Vec::new();
+    let result = measure_dirs(
+        |paths| {
+            let du = paths.iter().map(|path| match path.as_str() {
+                "/slow" => "exec sleep 60; ".to_string(),
+                _ => format!("echo '4 {path}'; echo {DU_DONE}; "),
+            });
+            local_shell(du.collect())
+        },
+        Duration::from_millis(500),
+        &paths,
+        |path, size| sizes.push((path.to_string(), size)),
+    )
+    .await;
+    assert!(result.unwrap_err().contains("/slow"));
+    let [a, slow, b] = paths;
+    assert_eq!(sizes, [(a, Some(4096)), (slow, None), (b, Some(4096))]);
+
+    // What `ssh` says when it cannot connect.
+    let result = measure_dirs(
+        |_| local_shell("echo >&2; echo 'Permission denied' >&2; exit 255".into()),
+        Duration::from_secs(20),
+        &["/a".to_string()],
+        |_, _| panic!("nothing was measured"),
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), "Permission denied");
 }

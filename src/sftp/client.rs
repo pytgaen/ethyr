@@ -345,6 +345,8 @@ fn listed_size(entry: &FileEntry) -> u64 {
 pub struct TransferBatch {
     direction: TransferDirection,
     preserve: PreserveAttrs,
+    /// The originals are removed afterwards: every copy must be on disk before that.
+    moving: bool,
     cancel: Arc<AtomicBool>,
     on_progress: Box<dyn Fn(TransferProgress) + Send + Sync>,
     started: Instant,
@@ -392,6 +394,7 @@ impl TransferBatch {
         Self {
             direction,
             preserve: PreserveAttrs::default(),
+            moving: false,
             cancel,
             on_progress: Box::new(on_progress),
             started: Instant::now(),
@@ -408,11 +411,19 @@ impl TransferBatch {
         self
     }
 
-    fn is_multi_file(&self) -> bool {
-        !matches!(
-            self.size.get(),
-            Some(TransferSize::Known(FileTotal { files: 1, .. }))
-        )
+    pub fn moving(mut self, moving: bool) -> Self {
+        self.moving = moving;
+        self
+    }
+
+    /// Whether to wait for the disk after each file. Copying a directory tree does not: on
+    /// thousands of small files it would take most of the time, and the originals are still there.
+    fn syncs_each_file(&self) -> bool {
+        self.moving
+            || matches!(
+                self.size.get(),
+                Some(TransferSize::Known(FileTotal { files: 1, .. }))
+            )
     }
 
     fn copied(&self) -> FileTotal {
@@ -735,13 +746,24 @@ impl RemoteSftpClient {
         }
     }
 
+    #[cfg(test)]
     pub async fn list_dir(
         &self,
         path: &str,
         show_hidden: bool,
         sort: SftpSort,
     ) -> anyhow::Result<Vec<FileEntry>> {
-        self.until_lost(self.list_dir_inner(path, show_hidden, sort))
+        let (entries, _) = self.list_dir_split(path, show_hidden, sort).await?;
+        Ok(entries)
+    }
+
+    pub async fn list_dir_split(
+        &self,
+        path: &str,
+        show_hidden: bool,
+        sort: SftpSort,
+    ) -> anyhow::Result<(Vec<FileEntry>, Vec<FileEntry>)> {
+        self.until_lost(self.list_dir_inner_split(path, show_hidden, sort))
             .await
     }
 
@@ -751,6 +773,16 @@ impl RemoteSftpClient {
         show_hidden: bool,
         sort: SftpSort,
     ) -> anyhow::Result<Vec<FileEntry>> {
+        let (entries, _) = self.list_dir_inner_split(path, show_hidden, sort).await?;
+        Ok(entries)
+    }
+
+    async fn list_dir_inner_split(
+        &self,
+        path: &str,
+        show_hidden: bool,
+        sort: SftpSort,
+    ) -> anyhow::Result<(Vec<FileEntry>, Vec<FileEntry>)> {
         let listed = self
             .session
             .read_dir(path)
@@ -758,22 +790,25 @@ impl RemoteSftpClient {
             .with_context(|| format!("Failed to list remote directory '{path}'"))?;
 
         let mut entries = Vec::new();
+        let mut hidden = Vec::new();
         for (name, meta) in listed {
             if validate_single_entry_name(&name).is_err() {
                 continue;
             }
-            if !show_hidden && name.starts_with('.') {
-                continue;
-            }
+            let is_hidden = name.starts_with('.');
             let is_symlink = meta.is_symlink();
             let full_path = join_remote_path(path, &name);
 
             let is_dir = if is_symlink {
-                self.session
-                    .metadata(&full_path)
-                    .await
-                    .map(|m| is_real_dir(&m))
-                    .unwrap_or(false)
+                if !show_hidden && is_hidden {
+                    false
+                } else {
+                    self.session
+                        .metadata(&full_path)
+                        .await
+                        .map(|m| is_real_dir(&m))
+                        .unwrap_or(false)
+                }
             } else {
                 is_real_dir(&meta)
             };
@@ -781,17 +816,24 @@ impl RemoteSftpClient {
             let mode = meta.permissions.unwrap_or(0);
             let modified = meta.modified().ok().map(DateTime::from);
 
-            entries.push(FileEntry {
+            let entry = FileEntry {
                 name,
                 path: full_path,
                 is_dir,
                 is_symlink,
                 is_parent: false,
+                is_hidden_summary: false,
                 size: meta.len(),
+                disk_usage: None,
                 modified,
                 mode,
                 permissions: format_unix_mode(mode, is_dir, is_symlink),
-            });
+            };
+            if !show_hidden && is_hidden {
+                hidden.push(entry);
+            } else {
+                entries.push(entry);
+            }
         }
 
         if path != "/" {
@@ -801,7 +843,9 @@ impl RemoteSftpClient {
                 is_dir: true,
                 is_symlink: false,
                 is_parent: true,
+                is_hidden_summary: false,
                 size: 0,
+                disk_usage: Some(0),
                 modified: None,
                 mode: 0o755,
                 permissions: "drwxr-xr-x".to_string(),
@@ -809,7 +853,7 @@ impl RemoteSftpClient {
         }
 
         sort_entries(&mut entries, sort);
-        Ok(entries)
+        Ok((entries, hidden))
     }
 
     /// Returns the links left out because they lead back to a directory being copied.
@@ -1018,7 +1062,9 @@ impl RemoteSftpClient {
                 remote_file.write_all(&buf[..n]).await?;
                 copy.advance(n);
             }
-            remote_file.sync_all().await?;
+            if ctx.syncs_each_file() {
+                remote_file.sync_all().await?;
+            }
             Ok(())
         }
         .await;
@@ -1289,9 +1335,7 @@ impl RemoteSftpClient {
                 copy.advance(block.len());
             }
             local_file.flush().await?;
-            // Skip per-file fsync when downloading a directory tree to avoid crippling throughput
-            // on thousands of small files; single-file downloads remain fsynced before rename.
-            if !ctx.is_multi_file() {
+            if ctx.syncs_each_file() {
                 local_file.sync_all().await?;
             }
             Ok(())
@@ -1406,76 +1450,73 @@ impl RemoteSftpClient {
             None
         };
 
-        // Measure total size upfront in the background for progress bar accuracy.
-        let src_count = src.clone();
-        let items_for_count = entries.to_vec();
-        let cancel_count = Arc::clone(&ctx.cancel);
-        let total = src_count
-            .remote_entries_total(&items_for_count, &cancel_count)
-            .await;
-        let _ = ctx.size.set(total);
+        let copy = async {
+            let (mut finder, found) = Finder::new();
+            let find = async move {
+                let mut copied = Vec::new();
+                for entry in entries {
+                    ctx.check_cancelled()?;
+                    let safe_name = validate_single_entry_name(&entry.name)?;
+                    let dest_path = join_remote_path(dest_dir, safe_name);
 
-        let (mut finder, found) = Finder::new();
-        let find = async move {
-            let mut copied = Vec::new();
-            for entry in entries {
-                ctx.check_cancelled()?;
-                let safe_name = validate_single_entry_name(&entry.name)?;
-                let dest_path = join_remote_path(dest_dir, safe_name);
-
-                if same_host {
-                    let src_real = src.session.canonicalize(&entry.path).await.ok();
-                    if let (Some(sr), Some(dr)) = (&src_real, &dest_real) {
-                        let sr_norm = sr.trim_end_matches('/');
-                        let dr_norm = dr.trim_end_matches('/');
-                        let src_parent = parent_remote_path(sr_norm);
-                        if src_parent == dr_norm {
-                            bail!("Source and destination are the same directory");
-                        }
-                        if entry.is_dir
-                            && (dr_norm == sr_norm || dr_norm.starts_with(&format!("{sr_norm}/")))
-                        {
-                            bail!("Cannot transfer directory '{}' into itself", entry.name);
+                    if same_host {
+                        let src_real = src.session.canonicalize(&entry.path).await.ok();
+                        if let (Some(sr), Some(dr)) = (&src_real, &dest_real) {
+                            let sr_norm = sr.trim_end_matches('/');
+                            let dr_norm = dr.trim_end_matches('/');
+                            let src_parent = parent_remote_path(sr_norm);
+                            if src_parent == dr_norm {
+                                bail!("Source and destination are the same directory");
+                            }
+                            if entry.is_dir
+                                && (dr_norm == sr_norm
+                                    || dr_norm.starts_with(&format!("{sr_norm}/")))
+                            {
+                                bail!("Cannot transfer directory '{}' into itself", entry.name);
+                            }
                         }
                     }
-                }
 
-                // Fast path: same-session Move into a non-existing target uses atomic SFTP rename.
-                if move_items
-                    && src.id == dst.id
-                    && remote_lstat(&dst.session, &dest_path).await?.is_none()
-                    && dst.session.rename(&entry.path, &dest_path).await.is_ok()
-                {
-                    ctx.file_done(entry.size);
-                    continue;
-                }
+                    // Fast path: same-session Move into a non-existing target uses atomic SFTP rename.
+                    if move_items
+                        && src.id == dst.id
+                        && remote_lstat(&dst.session, &dest_path).await?.is_none()
+                        && dst.session.rename(&entry.path, &dest_path).await.is_ok()
+                    {
+                        ctx.file_done(entry.size);
+                        continue;
+                    }
 
-                if entry.is_dir {
-                    let real = src.real_dir_path(entry, None).await?;
-                    Self::find_copies_in(src, dst, entry, real, &dest_path, ctx, &mut finder)
-                        .await?;
-                } else {
-                    let size = listed_size(entry);
-                    finder.file((entry.path.clone(), dest_path), size).await?;
+                    if entry.is_dir {
+                        let real = src.real_dir_path(entry, None).await?;
+                        Self::find_copies_in(src, dst, entry, real, &dest_path, ctx, &mut finder)
+                            .await?;
+                    } else {
+                        let size = listed_size(entry);
+                        finder.file((entry.path.clone(), dest_path), size).await?;
+                    }
+                    copied.push(entry);
                 }
-                copied.push(entry);
-            }
-            Ok((finder.done(), copied))
+                Ok((finder.done(), copied))
+            };
+            let ((loops, dirs), copied) = copy_files(
+                find,
+                found,
+                &ctx.reading,
+                |(from, to): (String, String)| async move {
+                    Self::copy_file_between_remotes(src, dst, &from, &to, ctx).await
+                },
+            )
+            .await?;
+            // The content of a directory comes before it: it may not be reachable afterwards.
+            run_all(dirs.into_iter().map(|(dir, attrs)| async move {
+                let _ = dst.session.set_metadata(&dir, attrs).await;
+            }))
+            .await;
+            Ok::<_, anyhow::Error>((loops, copied))
         };
-        let ((loops, dirs), copied) = copy_files(
-            find,
-            found,
-            &ctx.reading,
-            |(from, to): (String, String)| async move {
-                Self::copy_file_between_remotes(src, dst, &from, &to, ctx).await
-            },
-        )
-        .await?;
-        // The content of a directory comes before it: it may not be reachable afterwards.
-        run_all(dirs.into_iter().map(|(dir, attrs)| async move {
-            let _ = dst.session.set_metadata(&dir, attrs).await;
-        }))
-        .await;
+
+        let (loops, copied) = ctx.run(copy, src.count_remote(entries)).await?;
 
         if move_items {
             for entry in copied {
@@ -1489,70 +1530,6 @@ impl RemoteSftpClient {
             }
         }
         Ok(loops)
-    }
-
-    async fn remote_entries_total(
-        &self,
-        entries: &[FileEntry],
-        cancel: &AtomicBool,
-    ) -> TransferSize {
-        let mut total = FileTotal::default();
-        let mut walk = TreeWalk::default();
-        for entry in entries {
-            if cancel.load(Ordering::Relaxed) {
-                return TransferSize::Unknown;
-            }
-            if entry.is_dir {
-                let Ok(real) = self.real_dir_path(entry, None).await else {
-                    return TransferSize::Unknown;
-                };
-                if self
-                    .measure_remote_dir_recursive(entry, real, &mut total, &mut walk, cancel)
-                    .await
-                    .is_err()
-                {
-                    return TransferSize::Unknown;
-                }
-            } else {
-                let sz = self.remote_file_size(entry).await.unwrap_or(entry.size);
-                total.add(sz);
-            }
-        }
-        TransferSize::Known(total)
-    }
-
-    fn measure_remote_dir_recursive<'a>(
-        &'a self,
-        dir: &'a FileEntry,
-        real: String,
-        total: &'a mut FileTotal,
-        walk: &'a mut TreeWalk,
-        cancel: &'a AtomicBool,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("cancelled");
-            }
-            if !walk.enter(&dir.path, real.clone()) {
-                return Ok(());
-            }
-            let children = self.list_dir_inner(&dir.path, true, SftpSort::Name).await?;
-            for child in children {
-                if child.is_parent {
-                    continue;
-                }
-                if child.is_dir {
-                    let child_real = self.real_dir_path(&child, Some(&real)).await?;
-                    self.measure_remote_dir_recursive(&child, child_real, total, walk, cancel)
-                        .await?;
-                } else {
-                    let sz = self.remote_file_size(&child).await.unwrap_or(child.size);
-                    total.add(sz);
-                }
-            }
-            walk.leave();
-            Ok(())
-        })
     }
 
     async fn copy_file_between_remotes(
@@ -1599,6 +1576,9 @@ impl RemoteSftpClient {
                 };
                 dst_file.write_all(&block).await?;
                 copy.advance(block.len());
+            }
+            if ctx.moving {
+                dst_file.sync_all().await?;
             }
             Ok(())
         }
@@ -2157,63 +2137,138 @@ pub(super) fn compute_speed_eta(
     (speed, eta)
 }
 
-/// Compute remote directory sizes via a single lightweight SSH `du` call (`du -sb` with `-sk` fallback).
+/// Split path lists into safe command chunks so remote `du -sk` never exceeds `ARG_MAX`.
+pub fn chunk_paths_for_du(paths: &[String]) -> Vec<Vec<String>> {
+    const MAX_CHUNK_BYTES: usize = 16 * 1024;
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+
+    for path in paths {
+        let quoted_len = crate::ssh::sh_quote(path).len() + 1;
+        if !current.is_empty() && current_bytes + quoted_len > MAX_CHUNK_BYTES {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes += quoted_len;
+        current.push(path.clone());
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// How long a remote directory may take to be measured.
+const DU_TIMEOUT: Duration = Duration::from_secs(300);
+/// After this many directories that take longer, the others are left alone.
+const DU_TIMEOUTS: usize = 3;
+/// Said after each directory. No line of `du` is the same: a path never has two `/` in a row.
+const DU_DONE: &str = "//";
+
+/// Measure `paths` one after the other, in any login shell. A single `du` would count a file with
+/// several links only in the first directory that has it, and skip a directory inside another one.
+/// Once ethyr is gone, saying that a directory is done fails, which ends the loop.
+fn du_command(paths: &[String]) -> String {
+    let script = format!("for d do du -sk -- \"$d\" 2>/dev/null; echo {DU_DONE} || exit; done");
+    let quoted: Vec<String> = paths.iter().map(|p| crate::ssh::sh_quote(p)).collect();
+    format!(
+        "sh -c {} sh {}",
+        crate::ssh::sh_quote(&script),
+        quoted.join(" ")
+    )
+}
+
+/// Compute remote allocated disk usage in bytes via POSIX `du -sk` (1024-byte blocks × 1024).
+/// Works identically across GNU/Linux, macOS, BSD, and BusyBox/Alpine.
+///
+/// `on_size` gets each directory as soon as it is measured, without a size when it cannot be:
+/// what comes before an error is kept.
 pub async fn remote_dir_sizes(
     config_path: Option<&Path>,
     ssh_target: &crate::ssh::route::SshTarget,
     host_key_policy: HostKeyPolicy,
     shared: Option<&SharedConnection>,
     paths: &[String],
-) -> Result<Vec<(String, u64)>, String> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    let quoted: Vec<String> = paths.iter().map(|p| crate::ssh::sh_quote(p)).collect();
-    let args_str = quoted.join(" ");
-    // Probe GNU `du -sb` support on `/dev/null` once so partial permission errors in `du -sb`
-    // never trigger a second `du -sk` pass mixing bytes and kilobytes.
-    let script = format!(
-        "if du -sb /dev/null >/dev/null 2>&1; then du -sb -- {args_str} 2>/dev/null; else echo '__ETHYR_KB__'; du -sk -- {args_str} 2>/dev/null; fi"
-    );
-
-    let mut cmd = tokio::process::Command::new("ssh");
-    if let Some(cfg) = config_path {
-        cmd.arg("-F").arg(cfg);
-    }
-    ssh_target.apply_tokio_option(&mut cmd);
-    cmd.args(crate::ssh::options::NO_FORWARDS);
-    cmd.args(host_key_policy.ssh_args());
-    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
-    if let Some(shared) = shared {
-        cmd.arg("-o")
-            .arg("ControlMaster=auto")
-            .arg("-o")
-            .arg(format!("ControlPath={}", shared.socket().display()));
-    }
-    cmd.arg("--").arg(&ssh_target.dest).arg(script);
-
-    let output = match crate::ssh::run_capped_output(
-        &mut cmd,
-        Duration::from_secs(30),
-        1024 * 1024,
-        64 * 1024,
-    )
-    .await
-    {
-        Ok(out) => out,
-        Err(crate::ssh::CappedCmdError::Timeout) => {
-            return Err("Remote dir size timed out".to_string());
+    on_size: impl FnMut(&str, Option<u64>),
+) -> Result<(), String> {
+    let command = |paths: &[String]| {
+        let mut cmd = tokio::process::Command::new("ssh");
+        if let Some(cfg) = config_path {
+            cmd.arg("-F").arg(cfg);
         }
-        Err(err) => return Err(format!("ssh error: {err}")),
+        ssh_target.apply_tokio_option(&mut cmd);
+        cmd.args(crate::ssh::options::NO_FORWARDS);
+        cmd.args(host_key_policy.ssh_args());
+        cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
+        if let Some(shared) = shared {
+            cmd.arg("-o")
+                .arg("ControlMaster=auto")
+                .arg("-o")
+                .arg(format!("ControlPath={}", shared.socket().display()));
+        }
+        cmd.arg("--").arg(&ssh_target.dest).arg(du_command(paths));
+        cmd
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let parsed = parse_du_output(&stdout);
-    if parsed.is_empty() && !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let first = stderr.lines().next().unwrap_or("du failed").trim();
-        return Err(first.to_string());
+    measure_dirs(command, DU_TIMEOUT, paths, on_size).await
+}
+
+async fn measure_dirs(
+    command: impl Fn(&[String]) -> tokio::process::Command,
+    timeout_dur: Duration,
+    paths: &[String],
+    mut on_size: impl FnMut(&str, Option<u64>),
+) -> Result<(), String> {
+    let mut too_long: Vec<String> = Vec::new();
+    for chunk in chunk_paths_for_du(paths) {
+        let mut rest = chunk.as_slice();
+        while let Some(first) = rest.first() {
+            let (mut done, mut size) = (0, None);
+            let ended = crate::ssh::run_reading_lines(
+                &mut command(rest),
+                timeout_dur,
+                1024 * 1024,
+                64 * 1024,
+                |line| {
+                    let line = String::from_utf8_lossy(line);
+                    if line == DU_DONE {
+                        if let Some(path) = rest.get(done) {
+                            on_size(path, size.take());
+                        }
+                        done += 1;
+                    } else if size.is_none() {
+                        size = parse_du_output(&line).first().map(|(_, bytes)| *bytes);
+                    }
+                },
+            )
+            .await;
+            let slow = rest.get(done).unwrap_or(first);
+            match ended {
+                Ok(_) if done >= rest.len() => break,
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let first = stderr.lines().find(|l| !l.trim().is_empty());
+                    return Err(first.unwrap_or("du failed").trim().to_string());
+                }
+                // Everything was measured, only the connection did not end.
+                Err(crate::ssh::CappedCmdError::Timeout) if done >= rest.len() => break,
+                Err(crate::ssh::CappedCmdError::Timeout) => {
+                    on_size(slow, None);
+                    too_long.push(slow.clone());
+                    if too_long.len() == DU_TIMEOUTS {
+                        return Err(format!("too long to count: {}…", too_long.join(", ")));
+                    }
+                    rest = &rest[done + 1..];
+                }
+                Err(err) => return Err(format!("ssh error: {err}")),
+            }
+        }
     }
-    Ok(parsed)
+    if too_long.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("too long to count: {}", too_long.join(", ")))
+    }
 }
 
 /// Validate that an SFTP entry name is a single normal path component,
@@ -2235,20 +2290,26 @@ pub(crate) fn validate_single_entry_name(name: &str) -> anyhow::Result<&str> {
     }
 }
 
+/// Parse POSIX `du -sk` output (`<KiB>\t<path>`) into `(path, bytes)` pairs.
 pub fn parse_du_output(raw: &str) -> Vec<(String, u64)> {
-    let mut mult: u64 = 1;
     let mut out = Vec::new();
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed == "__ETHYR_KB__" {
-            mult = 1024;
-            continue;
-        }
-        let Some((size_str, path)) = line.split_once('\t') else {
+        let pair = if let Some((size_str, path)) = line.split_once('\t') {
+            Some((size_str.trim(), path))
+        } else {
+            let trimmed = line.trim_start();
+            let split = trimmed.find(|c: char| !c.is_ascii_digit());
+            split.and_then(|idx| {
+                let (num, rest) = trimmed.split_at(idx);
+                let path = rest.trim_start();
+                (!num.is_empty() && !path.is_empty()).then_some((num, path))
+            })
+        };
+        let Some((size_str, path)) = pair else {
             continue;
         };
-        if let Ok(val) = size_str.trim().parse::<u64>() {
-            out.push((path.to_string(), val.saturating_mul(mult)));
+        if let Ok(kb) = size_str.parse::<u64>() {
+            out.push((path.to_string(), kb.saturating_mul(1024)));
         }
     }
     out

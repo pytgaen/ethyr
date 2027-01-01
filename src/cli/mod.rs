@@ -241,7 +241,7 @@ async fn dispatch_file_open(
                     .unwrap_or_else(|_| PathBuf::from("."))
                     .join(path)
             };
-            let canonical = match std::fs::canonicalize(&abs) {
+            let canonical = match crate::fsutil::real_path(&abs) {
                 Ok(c) => c,
                 Err(err) => {
                     eprintln!("ethyr file open: cannot open '{}': {err}", abs.display());
